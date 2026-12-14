@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
 import { normalizeContext } from '@earendil-works/pi-ai';
+import { initTheme } from '@earendil-works/pi-coding-agent';
 import agyLgsvrExtension, { PROVIDER_API, PROVIDER_ID } from '../index.ts';
 import { createFakeLgsvr } from './fake-lgsvr.mjs';
 
@@ -100,6 +101,7 @@ describe('L5 Pi Coding Agent Extension Lifecycle & /agy-lgsvr Suite (100% offlin
       assert.doesNotMatch(line, /\/connect-client\.ts|\/doorstop\.ts|\/mcp-bridge\.ts/);
       assert.doesNotMatch(line, /\/server-process\.ts|\/catalog\.ts|\/turn-coordinator\.ts/);
       assert.doesNotMatch(line, /@earendil-works\/pi-ai/);
+      assert.doesNotMatch(line, /['"]node:fs['"]/);
     }
   });
 
@@ -460,7 +462,7 @@ describe('L5 Pi Coding Agent Extension Lifecycle & /agy-lgsvr Suite (100% offlin
       assert.match(status0.notifications[0].message, /running: no/);
       assert.match(status0.notifications[0].message, /activeTurns: 0/);
 
-      // First /agy-lgsvr quota populates TTL cache via 1 GetAvailableModels call
+      // First /agy-lgsvr quota forces live GetAvailableModels call
       const quota1 = createMockCommandContext();
       await cmd.handler('quota', quota1.ctx);
       assert.equal(startCount, 1);
@@ -471,15 +473,15 @@ describe('L5 Pi Coding Agent Extension Lifecycle & /agy-lgsvr Suite (100% offlin
         1,
       );
 
-      // Second /agy-lgsvr quota used serves from TTL cache (still 1 GetAvailableModels call!)
+      // Second /agy-lgsvr quota used forces fresh GetAvailableModels call and persists 'used' mode
       const quota2 = createMockCommandContext();
       await cmd.handler('quota used', quota2.ctx);
       assert.match(quota2.notifications[0].message, /15% used/);
       assert.match(quota2.notifications[0].message, /40% used/);
       assert.equal(
         fake.rpcLog.filter((r) => r.method === 'GetAvailableModels').length,
-        1,
-        '/agy-lgsvr quota must use ModelCatalogCache TTL without forcing GetAvailableModels',
+        2,
+        'manual /agy-lgsvr quota must pass force: true to GetAvailableModels',
       );
 
       // Invalid quota mode
@@ -493,7 +495,7 @@ describe('L5 Pi Coding Agent Extension Lifecycle & /agy-lgsvr Suite (100% offlin
       await cmd.handler('refresh', refreshOut.ctx);
       assert.equal(
         fake.rpcLog.filter((r) => r.method === 'GetAvailableModels').length,
-        2,
+        3,
         '/agy-lgsvr refresh must force GetAvailableModels({ force: true })',
       );
       assert.equal(mockPi.providers.get(PROVIDER_ID).models.length, 3);
@@ -556,6 +558,9 @@ describe('L5 Pi Coding Agent Extension Lifecycle & /agy-lgsvr Suite (100% offlin
       await mockPi.emit('session_shutdown', { type: 'session_shutdown', reason: 'quit' });
       assert.equal(disposeCount, 1);
     } finally {
+      if (disposeCount === 0) {
+        await mockPi.emit('session_shutdown', { type: 'session_shutdown', reason: 'quit' });
+      }
       if (fake) {
         await fake.close();
       }
@@ -1884,6 +1889,478 @@ describe('L5 Pi Coding Agent Extension Lifecycle & /agy-lgsvr Suite (100% offlin
       );
       await uiPi.emit('session_shutdown', { type: 'session_shutdown', reason: 'quit' }, uiCtx);
       assert.equal(sharedState.runtime.getStatus().disposed, true);
+    } finally {
+      await cleanupGlobalSingleton();
+      if (fake) {
+        await fake.close();
+      }
+    }
+  });
+
+  it('updates status bar pill on session_start, model_select, and /agy-lgsvr commands, clears on other providers, and handles headless ctx.ui cleanly', async () => {
+    let fake = null;
+    const mockPi = createMockPi();
+    agyLgsvrExtension(mockPi.api, {
+      async startServer(mcpUrl, mcpToken) {
+        fake = await createFakeLgsvr({ mcpUrl, mcpToken });
+        return fake.toServerHandle();
+      },
+    });
+
+    try {
+      const statusCalls = [];
+      const notifications = [];
+      const uiCtx = {
+        ...createSessionCtx('pill-sess-1', true, PROVIDER_ID),
+        ui: {
+          notify(message, type = 'info') {
+            notifications.push({ message, type });
+          },
+          setStatus(key, text) {
+            statusCalls.push({ key, text });
+          },
+        },
+      };
+
+      // Cold session_start: no cached models yet -> pill is undefined
+      await mockPi.emit('session_start', { type: 'session_start', reason: 'startup' }, uiCtx);
+      assert.deepEqual(statusCalls.at(-1), { key: 'agy-lgsvr-quota', text: undefined });
+
+      // /agy-lgsvr quota populates cache and updates pill to AGY 85%
+      await mockPi.commands.get('agy-lgsvr').handler('quota', uiCtx);
+      assert.deepEqual(statusCalls.at(-1), { key: 'agy-lgsvr-quota', text: 'AGY 85%' });
+
+      // Switching to a non-antigravity-lgsvr provider clears the pill
+      const otherProviderCtx = {
+        ...uiCtx,
+        model: { id: 'gpt-5', provider: 'openai', api: 'openai-responses' },
+      };
+      await mockPi.emit('model_select', { type: 'model_select' }, otherProviderCtx);
+      assert.deepEqual(statusCalls.at(-1), { key: 'agy-lgsvr-quota', text: undefined });
+
+      // Switching back restores the pill
+      await mockPi.emit('model_select', { type: 'model_select' }, uiCtx);
+      assert.deepEqual(statusCalls.at(-1), { key: 'agy-lgsvr-quota', text: 'AGY 85%' });
+
+      // /agy-lgsvr quota used updates pill to AGY 15%
+      await mockPi.commands.get('agy-lgsvr').handler('quota used', uiCtx);
+      assert.deepEqual(statusCalls.at(-1), { key: 'agy-lgsvr-quota', text: 'AGY 15%' });
+
+      // Headless ctx without setStatus or custom works cleanly
+      const headlessOut = createMockCommandContext();
+      const headlessCtx = {
+        ...createSessionCtx('headless-pill', false, PROVIDER_ID),
+        ui: headlessOut.ctx.ui,
+      };
+      await mockPi.emit('session_start', { type: 'session_start', reason: 'startup' }, headlessCtx);
+      await mockPi.emit('model_select', { type: 'model_select' }, headlessCtx);
+      await mockPi.commands.get('agy-lgsvr').handler('refresh', headlessOut.ctx);
+      assert.equal(headlessOut.notifications.at(-1).type, 'info');
+
+      await mockPi.emit('session_shutdown', { type: 'session_shutdown', reason: 'quit' }, headlessCtx);
+      await mockPi.emit('session_shutdown', { type: 'session_shutdown', reason: 'quit' }, uiCtx);
+    } finally {
+      if (fake) {
+        await fake.close();
+      }
+    }
+  });
+
+  it('emits singleton-scoped <=20% and <=5% proactive alerts once per reset window on agent_settled, never cold-starts, and re-checks provider after async resolve', async () => {
+    await cleanupGlobalSingleton();
+    let fake = null;
+    let startCount = 0;
+
+    try {
+      const uiPi1 = createMockPi();
+      agyLgsvrExtension(uiPi1.api);
+      const sharedState = globalThis[SINGLETON_KEY];
+      await sharedState.runtime.dispose();
+
+      const mutableModels = {
+        'gemini-3-flash': {
+          displayName: 'Gemini 3 Flash',
+          model: 'MODEL_M18',
+          maxTokens: 1_048_576,
+          maxOutputTokens: 65_536,
+          supportsImages: true,
+          supportsThinking: true,
+          thinkingLevel: 'medium',
+          quotaInfo: { remainingFraction: 0.15, resetTime: '2026-12-15T00:00:00Z' },
+        },
+      };
+      const { LgsvrRuntime } = await import('../src/runtime.ts');
+      sharedState.runtime = new LgsvrRuntime(
+        { quotaTtlMs: 0 },
+        {
+          async startServer(mcpUrl, mcpToken) {
+            startCount += 1;
+            fake = await createFakeLgsvr({
+              mcpUrl,
+              mcpToken,
+              models: mutableModels,
+            });
+            return fake.toServerHandle();
+          },
+        },
+      );
+
+      const statusCalls = [];
+      const notifications = [];
+      const uiCtx = {
+        ...createSessionCtx('proactive-sess', true, PROVIDER_ID),
+        ui: {
+          notify(message, type = 'info') {
+            notifications.push({ message, type });
+          },
+          setStatus(key, text) {
+            statusCalls.push({ key, text });
+          },
+        },
+      };
+
+      // 1. Cold runtime: agent_settled MUST NOT cold-start the server
+      await uiPi1.emit('agent_settled', { type: 'agent_settled' }, uiCtx);
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(startCount, 0);
+      assert.equal(notifications.length, 0);
+
+      // 2. Warm up runtime via listModels
+      await sharedState.runtime.listModels({ force: true });
+      assert.equal(startCount, 1);
+
+      // 3. First agent_settled at 15% emits warning once and sets pill
+      await uiPi1.emit('agent_settled', { type: 'agent_settled' }, uiCtx);
+      await new Promise((r) => setTimeout(r, 40));
+      assert.deepEqual(statusCalls.at(-1), { key: 'agy-lgsvr-quota', text: 'AGY 15%' });
+      assert.equal(notifications.length, 1);
+      assert.equal(notifications[0].type, 'warning');
+
+      // 4. Second agent_settled at same resetTime does NOT re-emit
+      await uiPi1.emit('agent_settled', { type: 'agent_settled' }, uiCtx);
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(notifications.length, 1);
+
+      // 5. After /reload (new mount sharing singleton warnedQuotaKeys), still does NOT re-emit
+      await uiPi1.emit('session_shutdown', { type: 'session_shutdown', reason: 'reload' }, uiCtx);
+      const uiPi2 = createMockPi();
+      agyLgsvrExtension(uiPi2.api);
+      await uiPi2.emit('session_start', { type: 'session_start', reason: 'reload' }, uiCtx);
+      await uiPi2.emit('agent_settled', { type: 'agent_settled' }, uiCtx);
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(notifications.length, 1);
+
+      // 6. Drop to 4% in same reset window -> emits error once
+      mutableModels['gemini-3-flash'].quotaInfo.remainingFraction = 0.04;
+      fake.setModels(mutableModels);
+      await uiPi2.emit('agent_settled', { type: 'agent_settled' }, uiCtx);
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(notifications.length, 2);
+      assert.equal(notifications[1].type, 'error');
+      assert.deepEqual(statusCalls.at(-1), { key: 'agy-lgsvr-quota', text: 'AGY 4%' });
+
+      // 7. New reset window jumping straight to 3% -> emits ONLY error (no separate warning)
+      mutableModels['gemini-3-flash'].quotaInfo.resetTime = '2026-12-16T00:00:00Z';
+      mutableModels['gemini-3-flash'].quotaInfo.remainingFraction = 0.03;
+      fake.setModels(mutableModels);
+      await uiPi2.emit('agent_settled', { type: 'agent_settled' }, uiCtx);
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(notifications.length, 3);
+      assert.equal(notifications[2].type, 'error');
+
+      // 8. Provider switches away while getQuota is in flight -> no status/notify after resolve
+      mutableModels['gemini-3-flash'].quotaInfo.resetTime = '2026-12-17T00:00:00Z';
+      fake.setModels(mutableModels);
+      const origGetQuota = sharedState.runtime.getQuota.bind(sharedState.runtime);
+      let releaseQuota;
+      sharedState.runtime.getQuota = (opts) =>
+        new Promise((resolve) => {
+          releaseQuota = () => resolve(origGetQuota(opts));
+        });
+      const statusCountBefore = statusCalls.length;
+      const notifyCountBefore = notifications.length;
+      await uiPi2.emit('agent_settled', { type: 'agent_settled' }, uiCtx);
+      uiCtx.model = { id: 'gpt-5', provider: 'openai', api: 'openai-responses' };
+      releaseQuota();
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(statusCalls.length, statusCountBefore);
+      assert.equal(notifications.length, notifyCountBefore);
+
+      await uiPi2.emit('session_shutdown', { type: 'session_shutdown', reason: 'quit' }, uiCtx);
+    } finally {
+      await cleanupGlobalSingleton();
+      if (fake) {
+        await fake.close();
+      }
+    }
+  });
+
+  it('wraps /agy-lgsvr quota and /agy-lgsvr refresh in guarded BorderedLoader when ctx.hasUI && ctx.ui.custom', async () => {
+    initTheme(undefined, false);
+    let fake = null;
+    const mockPi = createMockPi();
+    agyLgsvrExtension(mockPi.api, {
+      async startServer(mcpUrl, mcpToken) {
+        fake = await createFakeLgsvr({ mcpUrl, mcpToken });
+        return fake.toServerHandle();
+      },
+    });
+
+    try {
+      let customCallCount = 0;
+      const notifications = [];
+      const mockTui = { requestRender() {} };
+      const mockTheme = { fg(_color, text) { return text; } };
+
+      const makeUiCommandCtx = (abortImmediately = false) => ({
+        hasUI: true,
+        model: { id: 'gemini-3-flash', provider: PROVIDER_ID, api: PROVIDER_API },
+        ui: {
+          notify(message, type = 'info') {
+            notifications.push({ message, type });
+          },
+          setStatus() {},
+          async custom(factory) {
+            customCallCount += 1;
+            return await new Promise((resolve) => {
+              const component = factory(mockTui, mockTheme, {}, (result) => {
+                component.dispose?.();
+                resolve(result);
+              });
+              if (abortImmediately) {
+                component.handleInput('\x1b');
+              }
+            });
+          },
+        },
+      });
+
+      await mockPi.commands.get('agy-lgsvr').handler('quota', makeUiCommandCtx(false));
+      await mockPi.commands.get('agy-lgsvr').handler('refresh', makeUiCommandCtx(false));
+      assert.equal(customCallCount, 2);
+      assert.equal(notifications.length, 2);
+      assert.equal(notifications[0].type, 'info');
+      assert.equal(notifications[1].type, 'info');
+
+      // Canceling via BorderedLoader onAbort exits silently without error notification
+      await mockPi.commands.get('agy-lgsvr').handler('quota', makeUiCommandCtx(true));
+      assert.equal(customCallCount, 3);
+      assert.equal(notifications.length, 2);
+    } finally {
+      await mockPi.emit('session_shutdown', { type: 'session_shutdown', reason: 'quit' });
+      if (fake) {
+        await fake.close();
+      }
+    }
+  });
+
+  it('auto-registers provider models via onModelsChanged and unsubscribes only on mount teardown', async () => {
+    await cleanupGlobalSingleton();
+    let fake = null;
+
+    try {
+      const basePi = createMockPi();
+      agyLgsvrExtension(basePi.api);
+      const sharedState = globalThis[SINGLETON_KEY];
+      await sharedState.runtime.dispose();
+
+      const { LgsvrRuntime } = await import('../src/runtime.ts');
+      sharedState.runtime = new LgsvrRuntime(undefined, {
+        async startServer(mcpUrl, mcpToken) {
+          fake = await createFakeLgsvr({ mcpUrl, mcpToken });
+          return fake.toServerHandle();
+        },
+      });
+
+      const uiPi = createMockPi();
+      agyLgsvrExtension(uiPi.api);
+      const uiCtx = createSessionCtx('auto-reg-sid', true, PROVIDER_ID);
+      await uiPi.emit('session_start', { type: 'session_start', reason: 'startup' }, uiCtx);
+
+      const historyBefore = uiPi.providerHistory.length;
+      await sharedState.runtime.listModels({ force: true });
+      assert.equal(uiPi.providerHistory.length, historyBefore + 1);
+      assert.equal(uiPi.providers.get(PROVIDER_ID).models.length, 3);
+
+      // In-place session replacement ('new') must keep subscription active
+      await uiPi.emit('session_shutdown', { type: 'session_shutdown', reason: 'new' }, uiCtx);
+      const historyAfterNew = uiPi.providerHistory.length;
+      await sharedState.runtime.listModels({ force: true });
+      assert.equal(uiPi.providerHistory.length, historyAfterNew + 1);
+
+      // Mount teardown ('reload') must unsubscribe cleanly
+      await uiPi.emit('session_shutdown', { type: 'session_shutdown', reason: 'reload' }, uiCtx);
+      const historyAfterReload = uiPi.providerHistory.length;
+      await sharedState.runtime.listModels({ force: true });
+      assert.equal(uiPi.providerHistory.length, historyAfterReload);
+    } finally {
+      await cleanupGlobalSingleton();
+      if (fake) {
+        await fake.close();
+      }
+    }
+  });
+
+  it('tears down parked turns on session_tree and session_compact while respecting subagent runner isolation', async () => {
+    await cleanupGlobalSingleton();
+    let fake = null;
+
+    try {
+      const seedPi = createMockPi();
+      agyLgsvrExtension(seedPi.api);
+      const sharedState = globalThis[SINGLETON_KEY];
+      await sharedState.runtime.dispose();
+
+      const { LgsvrRuntime } = await import('../src/runtime.ts');
+      sharedState.runtime = new LgsvrRuntime(
+        { microSettleMs: 15, sseKeepaliveMs: 5_000 },
+        {
+          async startServer(mcpUrl, mcpToken) {
+            fake = await createFakeLgsvr({ mcpUrl, mcpToken });
+            return fake.toServerHandle();
+          },
+        },
+      );
+
+      const uiPi = createMockPi();
+      agyLgsvrExtension(uiPi.api);
+      const subPi = createMockPi();
+      agyLgsvrExtension(subPi.api);
+
+      const uiCtx = { ...createSessionCtx('shared-tree-sid', true, PROVIDER_ID), modelRegistry: {} };
+      const subCtx = { ...createSessionCtx('shared-tree-sid', false, PROVIDER_ID), modelRegistry: {} };
+
+      await uiPi.emit('session_start', { type: 'session_start', reason: 'startup' }, uiCtx);
+      await subPi.emit('session_start', { type: 'session_start', reason: 'startup' }, subCtx);
+      await sharedState.runtime.listModels({ force: true });
+
+      const model = {
+        id: 'gemini-3-flash',
+        name: 'Gemini 3 Flash',
+        api: PROVIDER_API,
+        provider: PROVIDER_ID,
+        baseUrl: 'lgsvr://local',
+        input: ['text', 'image'],
+        reasoning: true,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: 1_048_576,
+        maxTokens: 65_536,
+      };
+      const toolDef = {
+        name: 'read_file',
+        description: 'Read a file',
+        parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
+      };
+
+      const makeOnPayload = (piHarness, ctx) => async (payload) => {
+        const res = await piHarness.emit('before_provider_request', { payload }, ctx);
+        return res.find((r) => r !== undefined) ?? payload;
+      };
+
+      // Park UI turn
+      fake.enqueueScenario({
+        toolBatches: [[{ id: 'tc-ui-tree', name: 'read_file', args: { path: 'ui.txt' } }]],
+        postToolText: ['UI resumed after subagent session_tree'],
+      });
+      const uiPrompt = { role: 'user', content: 'UI parked turn', timestamp: 800 };
+      const uiTurn1 = await uiPi.providers
+        .get(PROVIDER_ID)
+        .streamSimple(model, normalizeContext({ tools: [toolDef], messages: [uiPrompt] }), {
+          sessionId: 'shared-tree-sid',
+          onPayload: makeOnPayload(uiPi, uiCtx),
+        })
+        .result();
+      assert.equal(uiTurn1.stopReason, 'toolUse');
+
+      // Park subagent turn sharing the same raw sessionId
+      fake.enqueueScenario({
+        toolBatches: [[{ id: 'tc-sub-tree', name: 'read_file', args: { path: 'sub.txt' } }]],
+        postToolText: ['Subagent unused'],
+      });
+      const subPrompt = { role: 'user', content: 'Subagent parked turn', timestamp: 801 };
+      const subTurn1 = await subPi.providers
+        .get(PROVIDER_ID)
+        .streamSimple(model, normalizeContext({ tools: [toolDef], messages: [subPrompt] }), {
+          sessionId: 'shared-tree-sid',
+          onPayload: makeOnPayload(subPi, subCtx),
+        })
+        .result();
+      assert.equal(subTurn1.stopReason, 'toolUse');
+      assert.equal(sharedState.runtime.getStatus().parkedSessionCount, 2);
+
+      // Subagent emits session_tree -> tears down ONLY subagent's namespaced parked turn!
+      await subPi.emit('session_tree', { type: 'session_tree' }, subCtx);
+      assert.equal(sharedState.runtime.getStatus().parkedSessionCount, 1);
+
+      // UI resumes Step 1 on its intact parked turn
+      const uiTurn2 = await uiPi.providers
+        .get(PROVIDER_ID)
+        .streamSimple(
+          model,
+          normalizeContext({
+            tools: [toolDef],
+            messages: [
+              uiPrompt,
+              uiTurn1,
+              {
+                role: 'toolResult',
+                toolCallId: 'tc-ui-tree',
+                toolName: 'read_file',
+                content: [{ type: 'text', text: 'ui.txt content' }],
+                isError: false,
+                timestamp: 802,
+              },
+            ],
+          }),
+          {
+            sessionId: 'shared-tree-sid',
+            onPayload: makeOnPayload(uiPi, uiCtx),
+          },
+        )
+        .result();
+      assert.equal(uiTurn2.stopReason, 'stop');
+      assert.equal(sharedState.runtime.getStatus().parkedSessionCount, 0);
+
+      // Park another UI turn and emit session_compact -> tears down UI parked turn
+      fake.enqueueScenario({
+        toolBatches: [[{ id: 'tc-ui-compact', name: 'read_file', args: { path: 'c.txt' } }]],
+        postToolText: ['unused'],
+      });
+      const uiTurn3 = await uiPi.providers
+        .get(PROVIDER_ID)
+        .streamSimple(
+          model,
+          normalizeContext({
+            tools: [toolDef],
+            messages: [
+              uiPrompt,
+              uiTurn1,
+              {
+                role: 'toolResult',
+                toolCallId: 'tc-ui-tree',
+                toolName: 'read_file',
+                content: [{ type: 'text', text: 'ui.txt content' }],
+                isError: false,
+                timestamp: 802,
+              },
+              uiTurn2,
+              { role: 'user', content: 'Park before compact', timestamp: 803 },
+            ],
+          }),
+          {
+            sessionId: 'shared-tree-sid',
+            onPayload: makeOnPayload(uiPi, uiCtx),
+          },
+        )
+        .result();
+      assert.equal(uiTurn3.stopReason, 'toolUse');
+      assert.equal(sharedState.runtime.getStatus().parkedSessionCount, 1);
+
+      await uiPi.emit('session_compact', { type: 'session_compact' }, uiCtx);
+      assert.equal(sharedState.runtime.getStatus().parkedSessionCount, 0);
+
+      await subPi.emit('session_shutdown', { type: 'session_shutdown', reason: 'quit' }, subCtx);
+      await uiPi.emit('session_shutdown', { type: 'session_shutdown', reason: 'quit' }, uiCtx);
     } finally {
       await cleanupGlobalSingleton();
       if (fake) {

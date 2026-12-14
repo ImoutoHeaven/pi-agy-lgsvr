@@ -16,6 +16,7 @@
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { BorderedLoader } from '@earendil-works/pi-coding-agent';
 import type {
   ExtensionAPI,
   ExtensionCommandContext,
@@ -34,12 +35,13 @@ import {
 } from './src/pi-adapter.ts';
 import { LgsvrRuntime } from './src/runtime.ts';
 import type { RuntimeStatus } from './src/runtime.ts';
-import { redactSecrets } from './src/types.ts';
+import { isPlainRecord, redactSecrets } from './src/types.ts';
 import type { CatalogModel, TestHostOverrides } from './src/types.ts';
 
 export { PROVIDER_API, PROVIDER_ID };
 
 const SINGLETON_KEY = Symbol.for('pi-agy-lgsvr.singleton');
+const QUOTA_STATUS_KEY = 'agy-lgsvr-quota';
 const lgsvrOnPayloadAls = new AsyncLocalStorage<LgsvrSingletonState>();
 const COMMAND_NAME = 'agy-lgsvr';
 const SUBCOMMANDS = ['status', 'quota', 'refresh', 'models', 'reset', 'help'] as const;
@@ -47,7 +49,7 @@ const SUBCOMMANDS = ['status', 'quota', 'refresh', 'models', 'reset', 'help'] as
 const COMMAND_USAGE = [
   'Usage: /agy-lgsvr <subcommand>',
   '  status                   Show runtime, server, MCP bridge, and live session status',
-  '  quota [remaining|used]   Display model quota (TTL-cached; default: remaining)',
+  '  quota [remaining|used]   Display live model quota (persists mode; default: remaining)',
   '  refresh                  Force-refresh live model catalog from language_server.exe',
   '  models                   List available models and capabilities',
   '  reset [sessionId]        Reset one session (or all live sessions if omitted)',
@@ -83,15 +85,8 @@ interface LgsvrSingletonState {
   runnerByMountHasUI: Map<string, symbol>;
   contextTokens: WeakMap<object, string>;
   lgsvrPayloads: WeakSet<object>;
+  warnedQuotaKeys: Set<string>;
   nextSeq: number;
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    return false;
-  }
-  const proto: unknown = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
 }
 
 function createSingletonState(testHost?: TestHostOverrides): LgsvrSingletonState {
@@ -108,6 +103,7 @@ function createSingletonState(testHost?: TestHostOverrides): LgsvrSingletonState
     runnerByMountHasUI: new Map<string, symbol>(),
     contextTokens: new WeakMap<object, string>(),
     lgsvrPayloads: new WeakSet<object>(),
+    warnedQuotaKeys: new Set<string>(),
     nextSeq: 1,
   };
 }
@@ -479,6 +475,43 @@ function clearAllSingletonTracking(state: LgsvrSingletonState): void {
   state.runnerByMountHasUI.clear();
   state.uiOwnerByRawSessionId.clear();
   state.rawSessionOwners.clear();
+  state.warnedQuotaKeys.clear();
+}
+
+function resolveRunnerOwnedSessionIdForTeardown(
+  state: LgsvrSingletonState,
+  mountId: symbol,
+  ctx: Partial<ExtensionContext> | undefined,
+): string | undefined {
+  const rawSid = extractRawSessionId(ctx);
+  if (rawSid === undefined) {
+    return undefined;
+  }
+  const runner = findRunnerForShutdown(state, mountId, ctx);
+  const hasUI = readCtxHasUI(ctx);
+
+  if (runner !== undefined) {
+    const namespacedSid = `${runner.prefix}:${rawSid}`;
+    if (runner.subagentNamespacedSessionIds.has(namespacedSid)) {
+      return namespacedSid;
+    }
+    const uiOwner = state.uiOwnerByRawSessionId.get(rawSid);
+    if (uiOwner !== undefined && uiOwner !== runner.runnerId) {
+      return namespacedSid;
+    }
+    if (runner.ownedRawSessionIds.has(rawSid) || uiOwner === runner.runnerId) {
+      return rawSid;
+    }
+    if (hasUI === false || runner.hasUI === false) {
+      return undefined;
+    }
+    return rawSid;
+  }
+
+  if (hasUI === false) {
+    return undefined;
+  }
+  return state.uiOwnerByRawSessionId.has(rawSid) ? undefined : rawSid;
 }
 
 function acquireExtensionState(testHost?: TestHostOverrides): LgsvrSingletonState {
@@ -570,6 +603,47 @@ function notify(
   level: 'info' | 'warning' | 'error' = 'info',
 ): void {
   ctx.ui.notify(message, level);
+}
+
+type LoaderOutcome<T> =
+  | { status: 'ok'; value: T }
+  | { status: 'canceled' }
+  | { status: 'error'; error: unknown };
+
+async function runWithLoader<T>(
+  ctx: ExtensionCommandContext,
+  label: string,
+  run: (signal?: AbortSignal) => Promise<T>,
+): Promise<{ canceled: true } | { canceled: false; value: T }> {
+  if (ctx?.hasUI === true && typeof ctx?.ui?.custom === 'function') {
+    const outcome = await ctx.ui.custom<LoaderOutcome<T>>((tui, theme, _kb, done) => {
+      const loader = new BorderedLoader(tui, theme, label);
+      let settled = false;
+      const finish = (res: LoaderOutcome<T>): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        done(res);
+      };
+      loader.onAbort = () => finish({ status: 'canceled' });
+      void run(loader.signal).then(
+        (value) =>
+          finish(loader.signal.aborted ? { status: 'canceled' } : { status: 'ok', value }),
+        (error: unknown) =>
+          finish(loader.signal.aborted ? { status: 'canceled' } : { status: 'error', error }),
+      );
+      return loader;
+    });
+    if (outcome.status === 'canceled') {
+      return { canceled: true };
+    }
+    if (outcome.status === 'error') {
+      throw outcome.error;
+    }
+    return { canceled: false, value: outcome.value };
+  }
+  return { canceled: false, value: await run() };
 }
 
 /**
@@ -687,6 +761,43 @@ export default function agyLgsvrExtension(
 
   pi.registerProvider(PROVIDER_ID, baseProviderConfig);
 
+  let unsubscribeModels: (() => void) | undefined = initialState.runtime.onModelsChanged(
+    (models) => {
+      if (mountShutDown) {
+        return;
+      }
+      pi.registerProvider(PROVIDER_ID, {
+        ...baseProviderConfig,
+        models: toProviderModelConfigs(models),
+      });
+    },
+  );
+
+  const teardownModelSubscription = (): void => {
+    if (unsubscribeModels !== undefined) {
+      const fn = unsubscribeModels;
+      unsubscribeModels = undefined;
+      fn();
+    }
+  };
+
+  const updateQuotaStatus = (ctx: Partial<ExtensionContext> | undefined): void => {
+    if (!ctx || typeof ctx !== 'object' || isRunnerContextInvalidated(ctx)) {
+      return;
+    }
+    const ui = ctx.ui;
+    if (!ui || typeof ui.setStatus !== 'function') {
+      return;
+    }
+    const model = ctx.model;
+    if (model?.provider !== PROVIDER_ID) {
+      ui.setStatus(QUOTA_STATUS_KEY, undefined);
+      return;
+    }
+    const pill = getState().runtime.getQuotaStatusPill(model.id);
+    ui.setStatus(QUOTA_STATUS_KEY, pill?.text);
+  };
+
   pi.on('before_provider_request', (event, ctx) => {
     const state = getState();
     const payload = event?.payload;
@@ -774,7 +885,98 @@ export default function agyLgsvrExtension(
     if (hasUI !== false) {
       state.uiSessions.add(key);
     }
+
+    updateQuotaStatus(ctx);
   });
+
+  pi.on('model_select', (_event, ctx) => {
+    updateQuotaStatus(ctx);
+  });
+
+  pi.on('agent_settled', (_event, ctx) => {
+    if (
+      !ctx ||
+      typeof ctx !== 'object' ||
+      readCtxHasUI(ctx) !== true ||
+      isRunnerContextInvalidated(ctx)
+    ) {
+      return;
+    }
+    if (ctx.model?.provider !== PROVIDER_ID) {
+      return;
+    }
+    const state = getState();
+    const runtime = state.runtime;
+    if (!runtime.getStatus().running) {
+      return;
+    }
+
+    void runtime
+      .getQuota({ force: false })
+      .then((quota) => {
+        if (isRunnerContextInvalidated(ctx) || ctx.model?.provider !== PROVIDER_ID) {
+          return;
+        }
+        updateQuotaStatus(ctx);
+
+        const activeModelId = ctx.model.id;
+        const pill = runtime.getQuotaStatusPill(activeModelId);
+        if (!pill || pill.level === 'normal') {
+          return;
+        }
+
+        const matchedModel = quota.models.find(
+          (m) =>
+            m.id === activeModelId ||
+            m.modelEnum === activeModelId ||
+            m.rawVariantsById?.[activeModelId] !== undefined ||
+            Object.values(m.effortVariants ?? {}).includes(activeModelId),
+        );
+        const canonicalModelId = matchedModel?.id ?? activeModelId;
+        const resetKey = matchedModel?.quota?.resetTime ?? 'unknown';
+        const warn20Key = `${canonicalModelId}|${resetKey}|20`;
+        const warn5Key = `${canonicalModelId}|${resetKey}|5`;
+
+        if (pill.remainingPct <= 5) {
+          state.warnedQuotaKeys.add(warn20Key);
+          if (!state.warnedQuotaKeys.has(warn5Key)) {
+            state.warnedQuotaKeys.add(warn5Key);
+            if (typeof ctx.ui?.notify === 'function') {
+              ctx.ui.notify(
+                `${matchedModel?.name ?? canonicalModelId} quota critically low (${pill.remainingPct}% remaining)`,
+                'error',
+              );
+            }
+          }
+          return;
+        }
+
+        if (pill.remainingPct <= 20 && !state.warnedQuotaKeys.has(warn20Key)) {
+          state.warnedQuotaKeys.add(warn20Key);
+          if (typeof ctx.ui?.notify === 'function') {
+            ctx.ui.notify(
+              `${matchedModel?.name ?? canonicalModelId} quota low (${pill.remainingPct}% remaining)`,
+              'warning',
+            );
+          }
+        }
+      })
+      .catch(() => undefined);
+  });
+
+  const handleSessionBoundaryTeardown = async (
+    _event: unknown,
+    ctx: ExtensionContext,
+  ): Promise<void> => {
+    const state = getState();
+    const resolvedSid = resolveRunnerOwnedSessionIdForTeardown(state, mountId, ctx);
+    if (resolvedSid !== undefined) {
+      await state.runtime.teardownSessionTurn(resolvedSid).catch(() => undefined);
+    }
+  };
+
+  pi.on('session_tree', handleSessionBoundaryTeardown);
+  pi.on('session_compact', handleSessionBoundaryTeardown);
 
   pi.on('session_shutdown', async (event, ctx) => {
     const state = getState();
@@ -794,6 +996,10 @@ export default function agyLgsvrExtension(
 
     if (!isReplacementOrReload && !state.mountedInstances.has(mountId)) {
       mountShutDown = true;
+    }
+
+    if (reason === 'reload' || mountShutDown) {
+      teardownModelSubscription();
     }
 
     if (isReplacementOrReload) {
@@ -889,19 +1095,35 @@ export default function agyLgsvrExtension(
               );
               return;
             }
-            const mode = rawMode === 'used' ? 'used' : 'remaining';
-            const quota = await runtime.getQuota({ force: false, mode });
-            notify(ctx, `Model quota (${mode}):\n${quota.summary}`, 'info');
+            if (rawMode === 'remaining' || rawMode === 'used') {
+              runtime.setQuotaDisplayMode(rawMode);
+            }
+            const mode = rawMode ?? runtime.getQuotaDisplayMode();
+            const outcome = await runWithLoader(ctx, 'Fetching quota…', (signal) =>
+              runtime.getQuota({ force: true, mode, signal }),
+            );
+            if (outcome.canceled) {
+              return;
+            }
+            notify(ctx, outcome.value.summary, outcome.value.level);
+            updateQuotaStatus(ctx);
             return;
           }
 
           case 'refresh': {
-            const models = await runtime.listModels({ force: true });
+            const outcome = await runWithLoader(ctx, 'Refreshing models…', (signal) =>
+              runtime.listModels({ force: true, signal }),
+            );
+            if (outcome.canceled) {
+              return;
+            }
+            const models = outcome.value;
             const providerModels = toProviderModelConfigs(models);
             pi.registerProvider(PROVIDER_ID, {
               ...baseProviderConfig,
               models: providerModels,
             });
+            updateQuotaStatus(ctx);
             notify(
               ctx,
               `Refreshed ${models.length} model(s) from antigravity-lgsvr.\n${formatModelsList(models)}`,
