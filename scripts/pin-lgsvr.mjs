@@ -339,12 +339,14 @@ function main() {
         )
       }
       for (const entry of readdirSync(modsDestDir)) {
-        if (entry.endsWith('.json') && !requiredModSet.has(entry)) {
+        if (entry.toLowerCase().endsWith('.json') && !requiredModSet.has(entry)) {
           const stalePath = join(modsDestDir, entry)
           const st = lstatSync(stalePath, { throwIfNoEntry: false })
-          if (st !== undefined && !st.isSymbolicLink() && st.isFile()) {
-            backupTarget(stalePath, join(backupDir, 'lgsvr-mods', entry))
+          if (st === undefined) continue
+          if (st.isSymbolicLink() || !st.isFile()) {
+            throw new Error(`Refusing to leave symlink or non-regular stale mod file: ${stalePath}`)
           }
+          backupTarget(stalePath, join(backupDir, 'lgsvr-mods', entry))
         }
       }
     } catch (installErr) {

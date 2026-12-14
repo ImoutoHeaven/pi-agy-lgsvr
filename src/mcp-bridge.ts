@@ -1,0 +1,636 @@
+/// <reference types="node" />
+
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import {
+  DEFAULT_CONFIG,
+  type McpBridge,
+  type McpToolCallHandler,
+  type PiToolDef,
+} from './types.ts';
+
+const DEFAULT_PROTOCOL_VERSION = '2025-03-26';
+const DEFAULT_SERVER_NAME = 'pi-agy-lgsvr';
+const DEFAULT_SERVER_VERSION = '0.1.0';
+const DEFAULT_MCP_PATH = '/mcp';
+const CONVERSATION_ID_META_KEY = 'antigravity.google/conversation_id';
+
+export interface McpBridgeOptions {
+  /** Interval in ms for SSE `: keepalive` comments and `notifications/progress` events. */
+  sseKeepaliveMs?: number;
+  /** Maximum accepted HTTP request body size in bytes (default: 8 MiB). */
+  maxBodyBytes?: number;
+  /** MCP serverInfo.name value returned by `initialize`. */
+  serverName?: string;
+  /** MCP serverInfo.version value returned by `initialize`. */
+  serverVersion?: string;
+  /** HTTP endpoint path (default: `/mcp`). */
+  path?: string;
+}
+
+export interface McpBridgeInstance extends McpBridge {
+  dispose(): Promise<void>;
+}
+
+type JsonRpcId = string | number | null;
+
+interface JsonRpcRequest {
+  jsonrpc: '2.0';
+  id?: JsonRpcId;
+  method: string;
+  params?: unknown;
+}
+
+interface InFlightCall {
+  readonly id: JsonRpcId;
+  readonly res: ServerResponse;
+  readonly abortController: AbortController;
+  timer: ReturnType<typeof setInterval> | null;
+}
+
+class BodyTooLargeError extends Error {
+  constructor(limit: number) {
+    super(`Request body exceeded ${limit} bytes`);
+    this.name = 'BodyTooLargeError';
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isValidJsonRpcId(value: unknown): value is JsonRpcId {
+  return value === null || typeof value === 'string' || typeof value === 'number';
+}
+
+function redactSecrets(message: string, token: string): string {
+  let out = message;
+  if (token.length > 0) {
+    out = out.split(token).join('[REDACTED]');
+  }
+  out = out.replace(/ya29\.[A-Za-z0-9._-]+/g, '[REDACTED]');
+  out = out.replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]');
+  out = out.replace(
+    /([?&](?:access_token|refresh_token|client_secret|code|token)=)[^&\s]+/gi,
+    '$1[REDACTED]',
+  );
+  return out;
+}
+
+function isConnectionClosed(req: IncomingMessage, res: ServerResponse): boolean {
+  return (
+    res.writableEnded ||
+    res.destroyed ||
+    res.closed ||
+    res.socket?.destroyed === true ||
+    (req.destroyed && !req.complete)
+  );
+}
+
+function sendJson(res: ServerResponse, statusCode: number, payload: unknown): void {
+  if (res.writableEnded || res.destroyed) return;
+  const body = JSON.stringify(payload);
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body, 'utf8'),
+  });
+  res.end(body);
+}
+
+function writeSseMessage(res: ServerResponse, payload: unknown): void {
+  if (res.writableEnded || res.destroyed) return;
+  res.write(`event: message\ndata: ${JSON.stringify(payload)}\n\n`);
+}
+
+function readRequestBody(req: IncomingMessage, maxBodyBytes: number): Promise<Buffer> {
+  const contentLengthHeader = req.headers['content-length'];
+  if (typeof contentLengthHeader === 'string') {
+    const declaredLength = Number.parseInt(contentLengthHeader, 10);
+    if (Number.isFinite(declaredLength) && declaredLength > maxBodyBytes) {
+      return Promise.reject(new BodyTooLargeError(maxBodyBytes));
+    }
+  }
+
+  return new Promise<Buffer>((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let settled = false;
+
+    const cleanup = () => {
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('error', onError);
+      req.off('aborted', onAborted);
+    };
+
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const onData = (chunk: Buffer | string) => {
+      if (settled) return;
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+      totalBytes += buf.length;
+      if (totalBytes > maxBodyBytes) {
+        fail(new BodyTooLargeError(maxBodyBytes));
+        return;
+      }
+      chunks.push(buf);
+    };
+
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(Buffer.concat(chunks, totalBytes));
+    };
+
+    const onError = (err: Error) => {
+      fail(err);
+    };
+
+    const onAborted = () => {
+      fail(new Error('Request aborted before body completed'));
+    };
+
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+    req.on('aborted', onAborted);
+  });
+}
+
+function verifyBearerToken(
+  authorizationHeader: string | undefined,
+  expectedTokenBuf: Buffer,
+): boolean {
+  if (typeof authorizationHeader !== 'string') return false;
+  if (!authorizationHeader.startsWith('Bearer ')) return false;
+  const provided = authorizationHeader.slice('Bearer '.length);
+  if (provided.length === 0) return false;
+  const providedBuf = Buffer.from(provided, 'utf8');
+  if (providedBuf.length !== expectedTokenBuf.length) return false;
+  return timingSafeEqual(providedBuf, expectedTokenBuf);
+}
+
+/**
+ * Creates a pure L1 loopback Streamable HTTP/SSE MCP bridge bound strictly to `127.0.0.1:0`.
+ */
+export async function createMcpBridge(options?: McpBridgeOptions): Promise<McpBridgeInstance> {
+  const sseKeepaliveMs = options?.sseKeepaliveMs ?? DEFAULT_CONFIG.sseKeepaliveMs;
+  const maxBodyBytes = options?.maxBodyBytes ?? DEFAULT_CONFIG.maxMcpBodyBytes;
+  const serverName = options?.serverName ?? DEFAULT_SERVER_NAME;
+  const serverVersion = options?.serverVersion ?? DEFAULT_SERVER_VERSION;
+  const mcpPath = options?.path ?? DEFAULT_MCP_PATH;
+
+  const token = randomBytes(32).toString('hex');
+  const expectedTokenBuf = Buffer.from(token, 'utf8');
+
+  let tools: PiToolDef[] = [];
+  let activeHandler: McpToolCallHandler | null = null;
+  let expectedConversationId: string | undefined;
+  let disposed = false;
+  let closePromise: Promise<void> | null = null;
+
+  const inFlightCalls = new Set<InFlightCall>();
+
+  const handleToolsCall = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    id: JsonRpcId,
+    params: unknown,
+  ): Promise<void> => {
+    if (!isRecord(params) || typeof params['name'] !== 'string' || params['name'].length === 0) {
+      sendJson(res, 200, {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32602, message: 'Invalid params: missing tool name' },
+      });
+      return;
+    }
+
+    const rawArgs = params['arguments'];
+    if (rawArgs !== undefined && !isRecord(rawArgs)) {
+      sendJson(res, 200, {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32602, message: 'Invalid params: arguments must be an object' },
+      });
+      return;
+    }
+
+    const toolName = params['name'];
+    const toolArgs: Record<string, unknown> = rawArgs ?? {};
+    const meta = isRecord(params['_meta']) ? params['_meta'] : undefined;
+
+    const handler = activeHandler;
+    if (disposed || handler === null) {
+      sendJson(res, 200, {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32000, message: 'No active tool call handler' },
+      });
+      return;
+    }
+
+    const incomingConversationId = meta?.[CONVERSATION_ID_META_KEY];
+    if (
+      expectedConversationId !== undefined &&
+      expectedConversationId.length > 0 &&
+      incomingConversationId !== undefined &&
+      incomingConversationId !== null &&
+      incomingConversationId !== expectedConversationId
+    ) {
+      sendJson(res, 200, {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32000, message: 'Conversation ID mismatch' },
+      });
+      return;
+    }
+
+    if (isConnectionClosed(req, res)) {
+      return;
+    }
+
+    // Immediately flush SSE headers to prevent client header timeout during long tool runs.
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache',
+      Connection: 'keep-alive',
+    });
+    res.flushHeaders();
+
+    const abortController = new AbortController();
+    const inFlight: InFlightCall = {
+      id,
+      res,
+      abortController,
+      timer: null,
+    };
+    inFlightCalls.add(inFlight);
+
+    const onDisconnect = () => {
+      if (!res.writableEnded && !abortController.signal.aborted) {
+        abortController.abort(new Error('MCP client disconnected'));
+      }
+    };
+    const onResponseError = () => {
+      if (!abortController.signal.aborted) {
+        abortController.abort(new Error('MCP response stream error'));
+      }
+    };
+
+    res.on('close', onDisconnect);
+    req.on('aborted', onDisconnect);
+    res.on('error', onResponseError);
+
+    if (isConnectionClosed(req, res)) {
+      onDisconnect();
+    }
+
+    const rawProgressToken = meta?.['progressToken'];
+    const progressToken =
+      typeof rawProgressToken === 'string' || typeof rawProgressToken === 'number'
+        ? rawProgressToken
+        : undefined;
+    let progressCount = 0;
+
+    if (sseKeepaliveMs > 0 && !abortController.signal.aborted) {
+      inFlight.timer = setInterval(() => {
+        if (res.writableEnded || res.destroyed) {
+          if (inFlight.timer !== null) {
+            clearInterval(inFlight.timer);
+            inFlight.timer = null;
+          }
+          return;
+        }
+        res.write(': keepalive\n\n');
+        if (progressToken !== undefined) {
+          progressCount += 1;
+          writeSseMessage(res, {
+            jsonrpc: '2.0',
+            method: 'notifications/progress',
+            params: {
+              progressToken,
+              progress: progressCount,
+            },
+          });
+        }
+      }, sseKeepaliveMs);
+    }
+
+    try {
+      const result = await handler(toolName, toolArgs, abortController.signal);
+      if (!res.writableEnded && !res.destroyed) {
+        writeSseMessage(res, {
+          jsonrpc: '2.0',
+          id,
+          result,
+        });
+        res.end();
+      }
+    } catch (err: unknown) {
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      const safeMessage = redactSecrets(rawMessage || 'Tool call failed', token);
+      if (!res.writableEnded && !res.destroyed) {
+        writeSseMessage(res, {
+          jsonrpc: '2.0',
+          id,
+          error: {
+            code: -32000,
+            message: safeMessage,
+          },
+        });
+        res.end();
+      }
+    } finally {
+      if (inFlight.timer !== null) {
+        clearInterval(inFlight.timer);
+        inFlight.timer = null;
+      }
+      inFlightCalls.delete(inFlight);
+      res.off('close', onDisconnect);
+      req.off('aborted', onDisconnect);
+      res.off('error', onResponseError);
+    }
+  };
+
+  const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    // 1. Constant-time Bearer authentication check before reading body.
+    if (!verifyBearerToken(req.headers.authorization, expectedTokenBuf)) {
+      sendJson(res, 401, { error: 'Unauthorized' });
+      return;
+    }
+
+    // 2. Endpoint path validation.
+    let pathname: string;
+    try {
+      pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+    } catch {
+      sendJson(res, 400, { error: 'Bad Request' });
+      return;
+    }
+    if (pathname !== mcpPath) {
+      sendJson(res, 404, { error: 'Not Found' });
+      return;
+    }
+
+    // 3. HTTP method validation (Streamable HTTP JSON-RPC uses POST).
+    if (req.method !== 'POST') {
+      res.writeHead(405, {
+        Allow: 'POST',
+        'Content-Type': 'application/json; charset=utf-8',
+      });
+      res.end(JSON.stringify({ error: 'Method Not Allowed' }));
+      return;
+    }
+
+    // 4. Read request body with strict byte cap.
+    let rawBody: Buffer;
+    try {
+      rawBody = await readRequestBody(req, maxBodyBytes);
+    } catch (err: unknown) {
+      if (err instanceof BodyTooLargeError) {
+        sendJson(res, 413, { error: 'Payload Too Large' });
+        req.resume();
+        return;
+      }
+      if (!res.writableEnded && !res.destroyed) {
+        sendJson(res, 400, { error: 'Bad Request' });
+      }
+      return;
+    }
+
+    // 5. Parse and validate JSON-RPC 2.0 envelope.
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawBody.toString('utf8'));
+    } catch {
+      sendJson(res, 400, {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32700, message: 'Parse error' },
+      });
+      return;
+    }
+
+    if (
+      !isRecord(parsed) ||
+      parsed['jsonrpc'] !== '2.0' ||
+      typeof parsed['method'] !== 'string' ||
+      parsed['method'].length === 0
+    ) {
+      const id = isRecord(parsed) && isValidJsonRpcId(parsed['id']) ? parsed['id'] : null;
+      sendJson(res, 400, {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32600, message: 'Invalid Request' },
+      });
+      return;
+    }
+
+    const hasId = Object.prototype.hasOwnProperty.call(parsed, 'id') && parsed['id'] !== undefined;
+    if (hasId && !isValidJsonRpcId(parsed['id'])) {
+      sendJson(res, 400, {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32600, message: 'Invalid Request: invalid id' },
+      });
+      return;
+    }
+
+    const rpc: JsonRpcRequest = {
+      jsonrpc: '2.0',
+      method: parsed['method'],
+      ...(hasId ? { id: parsed['id'] as JsonRpcId } : {}),
+      ...(Object.prototype.hasOwnProperty.call(parsed, 'params')
+        ? { params: parsed['params'] }
+        : {}),
+    };
+
+    const id: JsonRpcId = rpc.id ?? null;
+
+    switch (rpc.method) {
+      case 'server/discover': {
+        sendJson(res, 200, { jsonrpc: '2.0', id, result: {} });
+        return;
+      }
+
+      case 'initialize': {
+        const paramsObj = isRecord(rpc.params) ? rpc.params : undefined;
+        const requestedVersion = paramsObj?.['protocolVersion'];
+        const protocolVersion =
+          typeof requestedVersion === 'string' && requestedVersion.length > 0
+            ? requestedVersion
+            : DEFAULT_PROTOCOL_VERSION;
+        sendJson(res, 200, {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            protocolVersion,
+            capabilities: { tools: {} },
+            serverInfo: {
+              name: serverName,
+              version: serverVersion,
+            },
+          },
+        });
+        return;
+      }
+
+      case 'notifications/initialized': {
+        res.writeHead(202);
+        res.end();
+        return;
+      }
+
+      case 'ping': {
+        sendJson(res, 200, { jsonrpc: '2.0', id, result: {} });
+        return;
+      }
+
+      case 'tools/list': {
+        const listed = tools.map((tool) => ({
+          name: tool.name,
+          description: tool.description ?? '',
+          inputSchema: tool.inputSchema,
+        }));
+        sendJson(res, 200, {
+          jsonrpc: '2.0',
+          id,
+          result: { tools: listed },
+        });
+        return;
+      }
+
+      case 'tools/call': {
+        await handleToolsCall(req, res, id, rpc.params);
+        return;
+      }
+
+      default: {
+        if (!hasId) {
+          res.writeHead(202);
+          res.end();
+          return;
+        }
+        sendJson(res, 200, {
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32601, message: `Method not found: ${rpc.method}` },
+        });
+      }
+    }
+  };
+
+  const server: Server = createServer((req, res) => {
+    void handleRequest(req, res).catch((err: unknown) => {
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      const safeMessage = redactSecrets(rawMessage || 'Internal server error', token);
+      if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+        sendJson(res, 500, {
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32603, message: safeMessage },
+        });
+      } else if (!res.writableEnded && !res.destroyed) {
+        res.end();
+      }
+    });
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    const onError = (err: Error) => {
+      server.off('listening', onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      server.off('error', onError);
+      resolve();
+    };
+    server.once('error', onError);
+    server.once('listening', onListening);
+    server.listen(0, '127.0.0.1');
+  });
+
+  const addr = server.address() as AddressInfo | null;
+  if (addr === null || typeof addr === 'string') {
+    server.close();
+    throw new Error('Failed to bind MCP bridge to 127.0.0.1');
+  }
+
+  const url = `http://127.0.0.1:${addr.port}${mcpPath}`;
+
+  const shutdown = (): Promise<void> => {
+    if (closePromise !== null) return closePromise;
+
+    let resolveClose!: () => void;
+    let rejectClose!: (err: Error) => void;
+    closePromise = new Promise<void>((resolve, reject) => {
+      resolveClose = resolve;
+      rejectClose = reject;
+    });
+
+    disposed = true;
+    activeHandler = null;
+    expectedConversationId = undefined;
+
+    const pendingCalls = Array.from(inFlightCalls);
+    inFlightCalls.clear();
+
+    for (const call of pendingCalls) {
+      if (call.timer !== null) {
+        clearInterval(call.timer);
+        call.timer = null;
+      }
+      if (!call.abortController.signal.aborted) {
+        call.abortController.abort(new Error('MCP bridge disposed'));
+      }
+      if (!call.res.writableEnded && !call.res.destroyed) {
+        writeSseMessage(call.res, {
+          jsonrpc: '2.0',
+          id: call.id,
+          error: { code: -32000, message: 'MCP bridge disposed' },
+        });
+        call.res.end();
+      }
+    }
+
+    server.close((err) => {
+      if (err) rejectClose(err);
+      else resolveClose();
+    });
+    server.closeAllConnections();
+
+    return closePromise;
+  };
+
+  return {
+    url,
+    token,
+    setTools(nextTools: readonly PiToolDef[]): void {
+      tools = nextTools.map((tool) => ({
+        name: tool.name,
+        ...(tool.description !== undefined ? { description: tool.description } : {}),
+        inputSchema: tool.inputSchema,
+      }));
+    },
+    setActiveToolCallHandler(
+      handler: McpToolCallHandler | null,
+      conversationId?: string,
+    ): void {
+      activeHandler = handler;
+      expectedConversationId =
+        handler !== null && typeof conversationId === 'string' && conversationId.length > 0
+          ? conversationId
+          : undefined;
+    },
+    close: shutdown,
+    dispose: shutdown,
+  };
+}
