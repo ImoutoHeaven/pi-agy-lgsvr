@@ -1,27 +1,35 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import * as http from 'node:http';
-import { ConnectClient } from '../src/connect-client.ts';
-import { LgsvrError } from '../src/types.ts';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import * as catalogModule from '../src/catalog.ts';
 import {
   DEFAULT_CONTEXT_WINDOW,
   DEFAULT_MAX_OUTPUT_TOKENS,
-  FALLBACK_CATALOG_MODELS,
   ModelCatalogCache,
   fetchModelCatalog,
   formatQuotaSummary,
-  getFallbackCatalogModels,
-  toProviderModelConfigs,
 } from '../src/catalog.ts';
+import {
+  ConnectClient,
+  TRAJECTORY_STEPS_PAGE_SIZE,
+  fetchAllTrajectorySteps,
+} from '../src/connect-client.ts';
+import { createMcpBridge } from '../src/mcp-bridge.ts';
+import { LgsvrError } from '../src/types.ts';
+import { createFakeLgsvr, createTrajectoryStore } from './fake-lgsvr.mjs';
 
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const GET_AVAILABLE_MODELS_PATH =
   '/exa.language_server_pb.LanguageServerService/GetAvailableModels';
 
 async function withStubServer(handler, fn) {
   const server = http.createServer(handler);
-  await new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', resolve);
+  await new Promise((resolveServer, rejectServer) => {
+    server.once('error', rejectServer);
+    server.listen(0, '127.0.0.1', resolveServer);
   });
   const addr = server.address();
   assert.ok(addr && typeof addr === 'object');
@@ -30,9 +38,21 @@ async function withStubServer(handler, fn) {
     await fn({ baseUrl, server });
   } finally {
     server.closeAllConnections();
-    await new Promise((resolve) => server.close(resolve));
+    await new Promise((resolveClose) => server.close(resolveClose));
   }
 }
+
+describe('Pure L2 catalog DAG & surface invariants', () => {
+  it('contains zero @earendil-works/* imports and zero static fallback or L4 provider helpers', () => {
+    const srcText = readFileSync(join(REPO_ROOT, 'src', 'catalog.ts'), 'utf8');
+    assert.equal(srcText.includes('@earendil-works/'), false);
+
+    assert.equal('FALLBACK_CATALOG_MODELS' in catalogModule, false);
+    assert.equal('getFallbackCatalogModels' in catalogModule, false);
+    assert.equal('toProviderModelConfigs' in catalogModule, false);
+    assert.equal('buildThinkingLevelMap' in catalogModule, false);
+  });
+});
 
 describe('fetchModelCatalog (local Connect-RPC stub)', () => {
   it('parses 1M (1048576) context, maxOutputTokens, quotaInfo, image and reasoning capabilities', async () => {
@@ -165,8 +185,10 @@ describe('fetchModelCatalog (malformed & edge-case fallbacks)', () => {
               'null-entry': null,
               'array-entry': [],
               'unspecified-entry': { model: 'MODEL_UNSPECIFIED', displayName: 'Bad' },
+              'unknown-entry': { model: 'MODEL_UNKNOWN', displayName: 'Unknown' },
               'disabled-entry': { model: 'MODEL_X', disabled: true },
               'unsupported-entry': { model: 'MODEL_Y', supported: false },
+              'is-supported-false': { model: 'MODEL_Y2', isSupported: false },
               'unavailable-entry': { model: 'MODEL_Z', available: false },
               'missing-fields': {
                 model: 'MODEL_PLACEHOLDER_M18',
@@ -184,7 +206,7 @@ describe('fetchModelCatalog (malformed & edge-case fallbacks)', () => {
               'negative-quota': {
                 displayName: 'Exhausted Model',
                 model: 'MODEL_ZERO',
-                maxTokens: 500, // below min valid context -> fallback to DEFAULT_CONTEXT_WINDOW
+                maxTokens: 500,
                 quotaInfo: { remainingFraction: -0.2 },
               },
               'key-as-enum': {
@@ -200,7 +222,6 @@ describe('fetchModelCatalog (malformed & edge-case fallbacks)', () => {
     const models = await fetchModelCatalog(stubClient);
     assert.equal(models.length, 4);
 
-    // missing-fields
     assert.deepEqual(models[0], {
       id: 'missing-fields',
       modelEnum: 'MODEL_PLACEHOLDER_M18',
@@ -211,7 +232,6 @@ describe('fetchModelCatalog (malformed & edge-case fallbacks)', () => {
       supportsThinking: false,
     });
 
-    // clamped-output: maxOutputTokens clamped to contextWindow, quota clamped to 1
     assert.deepEqual(models[1], {
       id: 'clamped-output',
       modelEnum: 'MODEL_SMALL',
@@ -226,7 +246,6 @@ describe('fetchModelCatalog (malformed & edge-case fallbacks)', () => {
       },
     });
 
-    // negative-quota: context fallback + quota clamped to 0
     assert.deepEqual(models[2], {
       id: 'negative-quota',
       modelEnum: 'MODEL_ZERO',
@@ -240,7 +259,6 @@ describe('fetchModelCatalog (malformed & edge-case fallbacks)', () => {
       },
     });
 
-    // key-as-enum: missing wire.model falls back to map key
     assert.deepEqual(models[3], {
       id: 'key-as-enum',
       modelEnum: 'key-as-enum',
@@ -253,7 +271,11 @@ describe('fetchModelCatalog (malformed & edge-case fallbacks)', () => {
   });
 
   it('returns empty array when response.models is absent or invalid', async () => {
-    const emptyRes1 = await fetchModelCatalog({ async getAvailableModels() { return {}; } });
+    const emptyRes1 = await fetchModelCatalog({
+      async getAvailableModels() {
+        return {};
+      },
+    });
     assert.deepEqual(emptyRes1, []);
 
     const emptyRes2 = await fetchModelCatalog({
@@ -262,63 +284,6 @@ describe('fetchModelCatalog (malformed & edge-case fallbacks)', () => {
       },
     });
     assert.deepEqual(emptyRes2, []);
-  });
-});
-
-describe('toProviderModelConfigs (Pi 1.9.1 ProviderModelConfig contract)', () => {
-  it('maps CatalogModel entries to Pi ProviderChatModelConfig fields accurately', () => {
-    const catalog = [
-      {
-        id: 'claude-opus-5-5-high',
-        modelEnum: 'MODEL_PLACEHOLDER_M402',
-        name: 'Claude Opus 5.5 High',
-        contextWindow: 1048576,
-        maxOutputTokens: 65536,
-        supportsImages: true,
-        supportsThinking: true,
-        thinkingLevel: 'high',
-        quota: { remainingFraction: 0.9, resetTime: '2026-12-15T00:00:00Z' },
-      },
-      {
-        id: 'plain-text-model',
-        modelEnum: 'MODEL_PLACEHOLDER_M99',
-        name: 'Plain Text',
-        contextWindow: 32768,
-        maxOutputTokens: 65536, // exceeds contextWindow -> must clamp
-        supportsImages: false,
-        supportsThinking: false,
-      },
-    ];
-
-    const configs = toProviderModelConfigs(catalog);
-    assert.equal(configs.length, 2);
-
-    assert.deepEqual(configs[0], {
-      id: 'claude-opus-5-5-high',
-      name: 'Claude Opus 5.5 High',
-      input: ['text', 'image'],
-      reasoning: true,
-      thinkingLevelMap: {
-        minimal: 'minimal',
-        low: 'low',
-        medium: 'medium',
-        high: 'high',
-      },
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      contextWindow: 1048576,
-      maxTokens: 65536,
-    });
-
-    assert.deepEqual(configs[1], {
-      id: 'plain-text-model',
-      name: 'Plain Text',
-      input: ['text'],
-      reasoning: false,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      contextWindow: 32768,
-      maxTokens: 32768,
-    });
-    assert.equal('thinkingLevelMap' in configs[1], false);
   });
 });
 
@@ -370,27 +335,8 @@ describe('formatQuotaSummary', () => {
   });
 });
 
-describe('fallback catalog models & ModelCatalogCache', () => {
-  it('provides frozen fallback models and mutable copies compatible with toProviderModelConfigs', () => {
-    assert.ok(FALLBACK_CATALOG_MODELS.length >= 1);
-    assert.ok(Object.isFrozen(FALLBACK_CATALOG_MODELS));
-
-    const copy = getFallbackCatalogModels();
-    assert.equal(copy.length, FALLBACK_CATALOG_MODELS.length);
-    copy[0].name = 'Mutated';
-    assert.notEqual(FALLBACK_CATALOG_MODELS[0].name, 'Mutated');
-
-    const providerConfigs = toProviderModelConfigs(FALLBACK_CATALOG_MODELS);
-    for (const cfg of providerConfigs) {
-      assert.ok(cfg.id.length > 0);
-      assert.ok(cfg.name.length > 0);
-      assert.ok(cfg.contextWindow >= 1000000);
-      assert.ok(cfg.maxTokens > 0 && cfg.maxTokens <= cfg.contextWindow);
-      assert.deepEqual(cfg.cost, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
-    }
-  });
-
-  it('caches fetched catalog within TTL and supports force refresh and invalidate', async () => {
+describe('ModelCatalogCache (empty initial state, 120s TTL, force refresh)', () => {
+  it('starts null with zero static placeholder models and caches live fetches for 120_000 ms', async () => {
     let nowMs = 1_000;
     let calls = 0;
     const stubClient = {
@@ -416,35 +362,258 @@ describe('fallback catalog models & ModelCatalogCache', () => {
     const cache = new ModelCatalogCache({ ttlMs: 120_000, now: () => nowMs });
     assert.equal(cache.peek(), null);
     assert.equal(cache.isFresh(), false);
-    // findModel falls back to FALLBACK_CATALOG_MODELS before first fetch
-    assert.equal(cache.findModel('MODEL_PLACEHOLDER_M18')?.id, 'gemini-3-flash');
+    assert.equal(cache.findModel('gemini-3-flash'), undefined);
+    assert.equal(cache.findModel('MODEL_PLACEHOLDER_M18'), undefined);
 
     const first = await cache.get(stubClient);
     assert.equal(calls, 1);
     assert.equal(first[0]?.name, 'Gemini 3 Flash #1');
     assert.equal(cache.isFresh(), true);
+    assert.equal(cache.findModel('gemini-3-flash')?.modelEnum, 'MODEL_PLACEHOLDER_M18');
+    assert.equal(cache.findModel('MODEL_PLACEHOLDER_M18')?.id, 'gemini-3-flash');
+    assert.equal(cache.findModel('nonexistent-model'), undefined);
 
-    // Within TTL -> cached
-    nowMs += 60_000;
+    nowMs += 119_999;
+    assert.equal(cache.isFresh(), true);
     const second = await cache.get(stubClient);
     assert.equal(calls, 1);
     assert.equal(second[0]?.name, 'Gemini 3 Flash #1');
 
-    // Force refresh -> refetches
     const forced = await cache.get(stubClient, { force: true });
     assert.equal(calls, 2);
     assert.equal(forced[0]?.name, 'Gemini 3 Flash #2');
 
-    // Past TTL -> refetches
-    nowMs += 120_001;
+    nowMs += 120_000;
     assert.equal(cache.isFresh(), false);
     const expired = await cache.get(stubClient);
     assert.equal(calls, 3);
     assert.equal(expired[0]?.name, 'Gemini 3 Flash #3');
 
-    // Invalidate -> clears cache
     cache.invalidate();
     assert.equal(cache.peek(), null);
     assert.equal(cache.isFresh(), false);
+    assert.equal(cache.findModel('gemini-3-flash'), undefined);
+  });
+});
+
+describe('fake-lgsvr binary wire contract alignment (pagination, revert, fork, shallow MCP refresh, concurrent turns, durable store)', () => {
+  it('enforces 256-step clamping, strict RevertToCascadeStep/ForkConversation bounds, shallow RefreshMcpServers, per-cascade MCP meta, and trajectoryStore persistence', async () => {
+    const bridge = await createMcpBridge();
+    const store = createTrajectoryStore();
+    let fake1 = null;
+    let fake2 = null;
+
+    try {
+      bridge.setTools([
+        { name: 'tool_v1', description: 'v1', inputSchema: { type: 'object' } },
+      ]);
+
+      fake1 = await createFakeLgsvr({
+        mcpUrl: bridge.url,
+        mcpToken: bridge.token,
+        trajectoryStore: store,
+      });
+
+      const client1 = new ConnectClient({ baseUrl: fake1.baseUrl, csrfToken: fake1.csrfToken });
+
+      // 1. Catalog works against fake-lgsvr
+      const catalog = await fetchModelCatalog(client1);
+      assert.equal(catalog.length, 3);
+
+      // 2. RefreshMcpServers: initial load succeeds, non-shallow skips, shallow reloads in place
+      await client1.refreshMcpServers({});
+      assert.equal(fake1.mcpTools.length, 1);
+      assert.equal(fake1.refreshCalls.at(-1)?.reloaded, true);
+
+      bridge.setTools([
+        { name: 'tool_v1', description: 'v1', inputSchema: { type: 'object' } },
+        { name: 'tool_v2', description: 'v2', inputSchema: { type: 'object' } },
+      ]);
+
+      // Non-shallow RefreshMcpServers({}) skips append once host is already loaded
+      await client1.refreshMcpServers({});
+      assert.equal(fake1.mcpTools.length, 1);
+      assert.equal(fake1.refreshCalls.at(-1)?.reloaded, false);
+
+      // Shallow RefreshMcpServers({ shallow: true, serverName: 'host' }) reloads tools in place
+      await client1.refreshMcpServers({ shallow: true, serverName: 'host' });
+      assert.equal(fake1.mcpTools.length, 2);
+      assert.equal(fake1.refreshCalls.at(-1)?.reloaded, true);
+
+      // 3. Seed > 256 steps and verify 256-step page clamping + negative stepOffset rejection
+      const seededSteps = Array.from({ length: 300 }, (_, idx) => ({
+        type: idx % 2 === 0 ? 'CORTEX_STEP_TYPE_USER_INPUT' : 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+        status: 'CORTEX_STEP_STATUS_DONE',
+        plannerResponse: idx % 2 === 1 ? { response: `r-${idx}` } : undefined,
+      }));
+      fake1.seedSteps('cas-300', seededSteps);
+
+      const firstPage = await client1.getCascadeTrajectorySteps({ cascadeId: 'cas-300' });
+      assert.equal(firstPage.steps?.length, TRAJECTORY_STEPS_PAGE_SIZE);
+
+      await assert.rejects(
+        () => client1.getCascadeTrajectorySteps({ cascadeId: 'cas-300', stepOffset: -1 }),
+        (err) => err instanceof LgsvrError && err.code === 'invalid_argument',
+      );
+
+      const all300 = await fetchAllTrajectorySteps(client1, 'cas-300');
+      assert.equal(all300.length, 300);
+
+      // 4. RevertToCascadeStep strict 0 <= stepIndex < steps.length - 1 & metadata trimming
+      fake1.seedSteps(
+        'cas-rev',
+        [
+          { type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE' },
+          {
+            type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+            status: 'CORTEX_STEP_STATUS_DONE',
+            plannerResponse: { response: 'turn1' },
+          },
+          { type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE' },
+          {
+            type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+            status: 'CORTEX_STEP_STATUS_RUNNING',
+            plannerResponse: { response: 'turn2-running' },
+          },
+        ],
+        {
+          generatorMetadata: [
+            { chatModel: { usage: { inputTokens: 10, outputTokens: 5 } } },
+            { chatModel: { usage: { inputTokens: 30, outputTokens: 8 } } },
+          ],
+          metaStepIndices: [1, 3],
+        },
+      );
+
+      // Non-terminal trailing step (RUNNING) rejected with failed_precondition
+      await assert.rejects(
+        () =>
+          client1.revertToCascadeStep({
+            cascadeId: 'cas-rev',
+            stepIndex: 1,
+            conversationOnly: true,
+          }),
+        (err) => err instanceof LgsvrError && err.code === 'failed_precondition',
+      );
+
+      // Mark step 3 DONE, then verify stepIndex === steps.length - 1 (3) is rejected ("step_index out of bounds")
+      fake1.cascades.get('cas-rev').steps[3].status = 'CORTEX_STEP_STATUS_DONE';
+      await assert.rejects(
+        () =>
+          client1.revertToCascadeStep({
+            cascadeId: 'cas-rev',
+            stepIndex: 3,
+            conversationOnly: true,
+          }),
+        (err) =>
+          err instanceof LgsvrError &&
+          err.code === 'invalid_argument' &&
+          /step_index out of bounds/.test(err.message),
+      );
+
+      // Valid revert to stepIndex: 1 keeps steps[0..1] (2 steps) and trims metadata to 1 entry
+      await client1.revertToCascadeStep({
+        cascadeId: 'cas-rev',
+        stepIndex: 1,
+        conversationOnly: true,
+      });
+      const afterRevertSteps = await fetchAllTrajectorySteps(client1, 'cas-rev');
+      const afterRevertMeta = await client1.getCascadeTrajectoryGeneratorMetadata({
+        cascadeId: 'cas-rev',
+      });
+      assert.equal(afterRevertSteps.length, 2);
+      assert.equal(afterRevertMeta.generatorMetadata?.length, 1);
+
+      // 5. ForkConversation: rejects USER_INPUT step (0), accepts turn-boundary step (1), returns { newCascadeId, forkedAtStepIndex }
+      await assert.rejects(
+        () => client1.forkConversation({ sourceCascadeId: 'cas-rev', forkAtStepIndex: 0 }),
+        (err) => err instanceof LgsvrError && err.code === 'failed_precondition',
+      );
+      const forkRes = await client1.forkConversation({
+        sourceCascadeId: 'cas-rev',
+        forkAtStepIndex: 1,
+      });
+      assert.ok(typeof forkRes.newCascadeId === 'string' && forkRes.newCascadeId.length > 0);
+      assert.equal(forkRes.forkedAtStepIndex, 1);
+
+      // 6. Concurrent multi-cascade turns with per-cascade _meta["antigravity.google/conversation_id"]
+      const cA = (await client1.startCascade({ source: 1, requestedModel: 'MODEL_PLACEHOLDER_M18' }))
+        .cascadeId;
+      const cB = (await client1.startCascade({ source: 1, requestedModel: 'MODEL_PLACEHOLDER_M18' }))
+        .cascadeId;
+
+      const seenBridgeCalls = [];
+      bridge.registerCascadeHandler(cA, async (name, args) => {
+        seenBridgeCalls.push({ cascadeId: cA, name, args });
+        return { content: [{ type: 'text', text: 'res-A' }] };
+      });
+      bridge.registerCascadeHandler(cB, async (name, args) => {
+        seenBridgeCalls.push({ cascadeId: cB, name, args });
+        return { content: [{ type: 'text', text: 'res-B' }] };
+      });
+
+      fake1.enqueueScenarioForCascade(cA, {
+        delayMs: 15,
+        toolBatches: [[{ id: 'call-a', name: 'tool_v1', args: { who: 'A' } }]],
+        postToolText: ['done-A'],
+      });
+      fake1.enqueueScenarioForCascade(cB, {
+        delayMs: 5,
+        toolBatches: [[{ id: 'call-b', name: '__pi_agy_call_tool', args: { name: 'tool_v2', arguments: { who: 'B' } } }]],
+        postToolText: ['done-B'],
+      });
+
+      const waitIdle = async (cid) => {
+        const ac = new AbortController();
+        const stream = client1.streamAgentStateUpdates(
+          { conversationId: cid, subscriberId: `sub-${cid}` },
+          {
+            signal: ac.signal,
+            onOpen: () => {
+              void client1.sendUserCascadeMessage({
+                cascadeId: cid,
+                items: [{ text: `hi ${cid}` }],
+                cascadeConfig: { plannerConfig: { requestedModel: { model: 'MODEL_PLACEHOLDER_M18' } } },
+                blocking: false,
+              });
+            },
+          },
+        );
+        let sawRunning = false;
+        try {
+          for await (const frame of stream) {
+            if (frame.update?.status === 'CASCADE_RUN_STATUS_RUNNING') sawRunning = true;
+            if (sawRunning && frame.update?.status === 'CASCADE_RUN_STATUS_IDLE') {
+              ac.abort();
+              break;
+            }
+          }
+        } catch (err) {
+          if (!(err instanceof LgsvrError && err.code === 'canceled')) throw err;
+        }
+      };
+
+      await Promise.all([waitIdle(cA), waitIdle(cB)]);
+      assert.equal(seenBridgeCalls.length, 2);
+
+      // 7. Simulated server crash & restart preserves all trajectories via shared trajectoryStore
+      await fake1.simulateExit(1, null);
+      fake1 = null;
+
+      fake2 = await createFakeLgsvr({
+        mcpUrl: bridge.url,
+        mcpToken: bridge.token,
+        trajectoryStore: store,
+      });
+      const client2 = new ConnectClient({ baseUrl: fake2.baseUrl, csrfToken: fake2.csrfToken });
+      const recoveredA = await fetchAllTrajectorySteps(client2, cA);
+      const recovered300 = await fetchAllTrajectorySteps(client2, 'cas-300');
+      assert.equal(recoveredA.length, 4); // USER_INPUT, PLANNER(tool_use), MCP_TOOL, PLANNER(done-A)
+      assert.equal(recovered300.length, 300);
+    } finally {
+      if (fake1) await fake1.close();
+      if (fake2) await fake2.close();
+      await bridge.close();
+    }
   });
 });

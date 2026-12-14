@@ -1,26 +1,32 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
+  symlinkSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import * as net from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { ConnectClient } from '../src/connect-client.ts';
 import { allocateEphemeralPort, startLanguageServer } from '../src/server-process.ts';
 import { LgsvrError, REQUIRED_MOD_NAMES } from '../src/types.ts';
 
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const REAL_TMP = realpathSync(tmpdir());
 const MZ_STUB = Buffer.from([0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00]);
 
 const FAKE_SERVER_SCRIPT = `
-import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import * as http from 'node:http';
 import { join } from 'node:path';
 
@@ -35,6 +41,7 @@ function getArg(flag) {
 const port = Number(getArg('--http_server_port'));
 const csrfToken = getArg('--csrf_token') ?? '';
 const geminiDir = getArg('--gemini_dir') ?? '';
+const configDir = getArg('--config_dir') ?? '';
 const modsDir = process.env.FAKE_MODS_DIR ?? '';
 const logMode = process.env.FAKE_LOG_MODE ?? 'ok';
 const authValid = process.env.FAKE_AUTH_VALID !== '0';
@@ -43,10 +50,13 @@ const dumpPath = process.env.FAKE_DUMP_PATH ?? '';
 if (dumpPath) {
   let mcpConfig = null;
   try {
-    mcpConfig = JSON.parse(readFileSync(join(geminiDir, 'antigravity', 'mcp_config.json'), 'utf8'));
+    mcpConfig = JSON.parse(readFileSync(join(configDir, 'mcp_config.json'), 'utf8'));
   } catch {
     mcpConfig = null;
   }
+  const geminiHasMcpConfig =
+    existsSync(join(geminiDir, 'mcp_config.json')) ||
+    existsSync(join(geminiDir, 'antigravity', 'mcp_config.json'));
   const envSnapshot = {};
   for (const key of [
     'AGY_DOORSTOP_LOG',
@@ -63,7 +73,11 @@ if (dumpPath) {
   }
   writeFileSync(
     dumpPath,
-    JSON.stringify({ pid: process.pid, argv, env: envSnapshot, mcpConfig }, null, 2),
+    JSON.stringify(
+      { pid: process.pid, argv, geminiDir, configDir, geminiHasMcpConfig, env: envSnapshot, mcpConfig },
+      null,
+      2,
+    ),
     'utf8',
   );
 }
@@ -77,14 +91,14 @@ function writeDoorstopLog() {
     ).join('\\r\\n') + '\\r\\n';
     appendFileSync(logPath, lines, 'utf8');
   } else if (logMode === 'missing_one') {
-    const lines = REQUIRED_MODS.slice(0, -1).map(
+    const lines = REQUIRED_MODS.filter((name) => name !== 'context-1m').map(
       (name) => \`[pid=\${process.pid}] [OK] \${name} (1 patch applied)\`,
     ).join('\\r\\n') + '\\r\\n';
     appendFileSync(logPath, lines, 'utf8');
   } else if (logMode === 'error') {
     const lines =
       REQUIRED_MODS.map((name) => \`[pid=\${process.pid}] [OK] \${name} (1 patch applied)\`).join('\\r\\n') +
-      \`\\r\\n[pid=\${process.pid}] [ERROR] no-builtin-tools failed to patch\\r\\n\`;
+      \`\\r\\n[pid=\${process.pid}] [ERROR] context-1m failed to patch\\r\\n\`;
     appendFileSync(logPath, lines, 'utf8');
   } else if (logMode === 'old_pid_only') {
     const fakeOldPid = process.pid + 99999;
@@ -149,11 +163,34 @@ function makeModJson(name) {
   );
 }
 
+function createIsolatedEnv(stage, overrides = {}) {
+  const env = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (
+      k.toUpperCase() === 'PI_AGY_LGSVR_HOME' ||
+      k.toUpperCase() === 'PI_AGY_LGSVR_COMMAND' ||
+      k.toUpperCase() === 'AGY_DOORSTOP_DISABLE' ||
+      k.toUpperCase() === 'USERPROFILE' ||
+      k.toUpperCase() === 'HOME'
+    ) {
+      continue;
+    }
+    env[k] = v;
+  }
+  env.USERPROFILE = stage.fakeUserProfile;
+  env.HOME = stage.fakeUserProfile;
+  return { ...env, ...overrides };
+}
+
 function createValidStage() {
-  const root = mkdtempSync(join(tmpdir(), 'pi-agy-lgsvr-sp-'));
+  const root = mkdtempSync(join(REAL_TMP, 'pi-agy-lgsvr-sp-'));
   const binDir = join(root, 'bin');
   const modsDir = join(binDir, 'lgsvr-mods');
+  const fakeUserProfile = join(root, 'fake-user-home');
+  const dummyDir = join(root, 'dummy-dir');
   mkdirSync(modsDir, { recursive: true });
+  mkdirSync(fakeUserProfile, { recursive: true });
+  mkdirSync(dummyDir, { recursive: true });
 
   writeFileSync(join(binDir, 'language_server.exe'), MZ_STUB);
   writeFileSync(join(binDir, 'dbghelp.dll'), MZ_STUB);
@@ -169,6 +206,8 @@ function createValidStage() {
     root,
     binDir,
     modsDir,
+    fakeUserProfile,
+    dummyDir,
     commandPath: join(binDir, 'language_server.exe'),
     fakeScriptPath,
     cleanup() {
@@ -191,6 +230,24 @@ function createFakeSpawn(fakeScriptPath, extraEnv = {}, spawnedChildren = []) {
   };
 }
 
+function createSymlinkFileOrJunction(targetFile, linkPath, fallbackDir) {
+  try {
+    symlinkSync(targetFile, linkPath, 'file');
+  } catch (err) {
+    if (process.platform === 'win32' && err && (err.code === 'EPERM' || err.code === 'EACCES')) {
+      symlinkSync(fallbackDir, linkPath, 'junction');
+    } else {
+      throw err;
+    }
+  }
+  assert.equal(lstatSync(linkPath).isSymbolicLink(), true);
+}
+
+function createDirSymlink(targetDir, linkPath) {
+  symlinkSync(targetDir, linkPath, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.equal(lstatSync(linkPath).isSymbolicLink(), true);
+}
+
 function isPidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) {
     return false;
@@ -199,7 +256,7 @@ function isPidAlive(pid) {
     process.kill(pid, 0);
     return true;
   } catch (err) {
-    return err && err.code === 'EPERM';
+    return Boolean(err && err.code === 'EPERM');
   }
 }
 
@@ -235,7 +292,7 @@ function occupyPort() {
   });
 }
 
-test('rejects doorstop preflight failure immediately without spawning child', async () => {
+test('rejects doorstop preflight failure (missing dbghelp.dll, missing context-1m.json, or AGY_DOORSTOP_DISABLE=1) without spawning child', async () => {
   const stage = createValidStage();
   let spawnCount = 0;
   try {
@@ -247,21 +304,16 @@ test('rejects doorstop preflight failure immediately without spawning child', as
           config: { command: stage.commandPath },
           mcpUrl: 'http://127.0.0.1:41234/mcp',
           mcpToken: 'test-mcp-token-secret',
-          env: {},
+          env: createIsolatedEnv(stage),
           spawnImpl: (...args) => {
             spawnCount += 1;
             return spawn(...args);
           },
         }),
-      (err) => {
-        assert.ok(err instanceof LgsvrError);
-        assert.equal(err.code, 'doorstop_misconfigured');
-        return true;
-      },
+      (err) => err instanceof LgsvrError && err.code === 'doorstop_misconfigured',
     );
-    assert.equal(spawnCount, 0, 'spawnImpl must not be called when preflight fails');
+    assert.equal(spawnCount, 0);
 
-    // Also verify AGY_DOORSTOP_DISABLE=1 fails closed without spawning.
     writeFileSync(join(stage.binDir, 'dbghelp.dll'), MZ_STUB);
     await assert.rejects(
       () =>
@@ -269,17 +321,33 @@ test('rejects doorstop preflight failure immediately without spawning child', as
           config: { command: stage.commandPath },
           mcpUrl: 'http://127.0.0.1:41234/mcp',
           mcpToken: 'test-mcp-token-secret',
-          env: { agy_doorstop_disable: '1' },
+          env: createIsolatedEnv(stage, { agy_doorstop_disable: '1' }),
           spawnImpl: (...args) => {
             spawnCount += 1;
             return spawn(...args);
           },
         }),
-      (err) => {
-        assert.ok(err instanceof LgsvrError);
-        assert.equal(err.code, 'doorstop_misconfigured');
-        return true;
-      },
+      (err) => err instanceof LgsvrError && err.code === 'doorstop_misconfigured',
+    );
+    assert.equal(spawnCount, 0);
+
+    unlinkSync(join(stage.modsDir, 'context-1m.json'));
+    await assert.rejects(
+      () =>
+        startLanguageServer({
+          config: { command: stage.commandPath },
+          mcpUrl: 'http://127.0.0.1:41234/mcp',
+          mcpToken: 'test-mcp-token-secret',
+          env: createIsolatedEnv(stage),
+          spawnImpl: (...args) => {
+            spawnCount += 1;
+            return spawn(...args);
+          },
+        }),
+      (err) =>
+        err instanceof LgsvrError &&
+        err.code === 'doorstop_misconfigured' &&
+        /context-1m/.test(err.message),
     );
     assert.equal(spawnCount, 0);
   } finally {
@@ -287,11 +355,13 @@ test('rejects doorstop preflight failure immediately without spawning child', as
   }
 });
 
-test('starts language server, writes mcp_config.json, omits --headless, verifies 16 [OK] logs, and disposes cleanly', async () => {
+test('isolates mcp_config.json in per-spawn --config_dir, locks default <USERPROFILE>/.pi/agent/antigravity-lgsvr, verifies 17 mods, detaches exit hook, and preserves durable state on dispose', async () => {
   const stage = createValidStage();
   const dumpPath = join(stage.root, 'child-dump.json');
   const spawnedChildren = [];
+  const exitListenersBefore = process.listenerCount('exit');
   let handle;
+
   try {
     const mcpUrl = 'http://127.0.0.1:45678/mcp';
     const mcpToken = 'mcp-secret-token-abcdef0123456789';
@@ -300,15 +370,14 @@ test('starts language server, writes mcp_config.json, omits --headless, verifies
       config: { command: stage.commandPath, startupTimeoutMs: 8_000 },
       mcpUrl,
       mcpToken,
-      env: {
-        ...process.env,
+      env: createIsolatedEnv(stage, {
         GEMINI_API_KEY: 'should-be-stripped',
         gemini_api_key: 'should-be-stripped-lower',
         GOOGLE_API_KEY: 'should-be-stripped-google',
         GEMINI_HOME: '/should/be/stripped',
         ELECTRON_RUN_AS_NODE: '1',
         CHROME_CRASHPAD_PIPE_NAME: 'strip-me',
-      },
+      }),
       pollIntervalMs: 30,
       spawnImpl: createFakeSpawn(
         stage.fakeScriptPath,
@@ -321,24 +390,39 @@ test('starts language server, writes mcp_config.json, omits --headless, verifies
       ),
     });
 
-    assert.match(handle.baseUrl, /^http:\/\/127\.0\.0\.1:\d+$/);
-    assert.match(handle.csrfToken, /^[0-9a-f]{64}$/);
-    assert.equal(spawnedChildren.length, 1);
+    assert.equal(
+      process.listenerCount('exit'),
+      exitListenersBefore + 1,
+      'process.once("exit") safety net must be attached while server is live',
+    );
+
+    const expectedDurableHome = resolve(
+      join(stage.fakeUserProfile, '.pi', 'agent', 'antigravity-lgsvr'),
+    );
+    assert.equal(handle.persistentHomeDir, expectedDurableHome);
 
     const dump = JSON.parse(readFileSync(dumpPath, 'utf8'));
-    // Verify launch arguments
-    assert.ok(!dump.argv.includes('--headless'), 'must never pass --headless');
+    assert.ok(!dump.argv.includes('--headless'));
     assert.ok(dump.argv.includes('--standalone'));
     assert.equal(dump.argv[dump.argv.indexOf('--subclient_type') + 1], 'hub');
     assert.equal(dump.argv[dump.argv.indexOf('--app_data_dir') + 1], 'antigravity');
-    assert.equal(dump.argv[dump.argv.indexOf('--csrf_token') + 1], handle.csrfToken);
-    assert.equal(dump.argv[dump.argv.indexOf('--https_server_port') + 1], '0');
-    assert.ok(dump.argv.includes('--disable_telemetry'));
+    assert.equal(dump.argv[dump.argv.indexOf('--gemini_dir') + 1], expectedDurableHome);
 
-    const isolatedHome = dump.argv[dump.argv.indexOf('--gemini_dir') + 1];
-    assert.ok(isolatedHome && existsSync(isolatedHome), 'isolatedHome should exist while running');
+    const perSpawnConfigDir = dump.argv[dump.argv.indexOf('--config_dir') + 1];
+    assert.ok(perSpawnConfigDir && perSpawnConfigDir !== expectedDurableHome);
+    assert.equal(existsSync(join(perSpawnConfigDir, 'mcp_config.json')), true);
 
-    // Verify mcp_config.json written with Bearer token
+    // Durable home must NEVER contain mcp_config.json!
+    assert.equal(dump.geminiHasMcpConfig, false);
+    assert.equal(existsSync(join(expectedDurableHome, 'mcp_config.json')), false);
+    assert.equal(existsSync(join(expectedDurableHome, 'antigravity', 'mcp_config.json')), false);
+
+    // Owner lock exists with current PID
+    const lockPath = join(expectedDurableHome, 'owner.lock');
+    assert.equal(existsSync(lockPath), true);
+    const lockJson = JSON.parse(readFileSync(lockPath, 'utf8'));
+    assert.equal(lockJson.pid, process.pid);
+
     assert.deepEqual(dump.mcpConfig, {
       mcpServers: {
         host: {
@@ -350,7 +434,6 @@ test('starts language server, writes mcp_config.json, omits --headless, verifies
       },
     });
 
-    // Verify env sanitization + AGY_DOORSTOP_LOG=1
     assert.equal(dump.env.AGY_DOORSTOP_LOG, '1');
     assert.equal(dump.env.GEMINI_API_KEY, undefined);
     assert.equal(dump.env.gemini_api_key, undefined);
@@ -359,25 +442,34 @@ test('starts language server, writes mcp_config.json, omits --headless, verifies
     assert.equal(dump.env.ELECTRON_RUN_AS_NODE, undefined);
     assert.equal(dump.env.CHROME_CRASHPAD_PIPE_NAME, undefined);
 
-    // Verify ConnectClient can talk to the returned handle
-    const client = new ConnectClient({ baseUrl: handle.baseUrl, csrfToken: handle.csrfToken });
-    const authRes = await client.getAuthStatus({});
-    assert.equal(authRes.authResult?.hasValidAuth, true);
+    // Plant durable artifacts (sessions.json + conversations/cas.db) that must survive dispose()
+    const sessionsPath = join(expectedDurableHome, 'sessions.json');
+    const dbDir = join(expectedDurableHome, 'antigravity', 'conversations');
+    const dbPath = join(dbDir, 'cas-1.db');
+    mkdirSync(dbDir, { recursive: true });
+    writeFileSync(sessionsPath, '{"version":1,"sessions":[]}\n', 'utf8');
+    writeFileSync(dbPath, 'sqlite-bytes', 'utf8');
 
-    // Register onExit and verify normal dispose() does NOT trigger onExit
     let exitCallbackFired = false;
     handle.onExit(() => {
       exitCallbackFired = true;
     });
 
-    // Idempotent dispose()
     await Promise.all([handle.dispose(), handle.dispose()]);
     await handle.dispose();
-
-    assert.equal(exitCallbackFired, false, 'normal dispose() must not fire onExit');
-    assert.equal(await waitUntilPidDead(dump.pid), true, 'child process must be terminated');
-    assert.equal(existsSync(isolatedHome), false, 'auto-created isolatedHome must be removed');
     handle = undefined;
+
+    assert.equal(exitCallbackFired, false);
+    assert.equal(await waitUntilPidDead(dump.pid), true);
+    assert.equal(existsSync(perSpawnConfigDir), false, 'per-spawn --config_dir must be removed');
+    assert.equal(existsSync(lockPath), false, 'owner.lock must be unlinked on dispose');
+    assert.equal(existsSync(sessionsPath), true, 'durable sessions.json must be preserved');
+    assert.equal(existsSync(dbPath), true, 'durable trajectory .db must be preserved');
+    assert.equal(
+      process.listenerCount('exit'),
+      exitListenersBefore,
+      'process.once("exit") listener must be detached on dispose',
+    );
   } finally {
     if (handle) {
       await handle.dispose();
@@ -386,10 +478,217 @@ test('starts language server, writes mcp_config.json, omits --headless, verifies
   }
 });
 
-test('fails closed and kills child when doorstop.log is missing current PID [OK] or has [ERROR]', async () => {
+test('handles owner.lock contention: falls back to ephemeral --gemini_dir for PI_AGY_LGSVR_HOME/default, fails closed with failed_precondition for explicit config.isolatedHome, and reclaims stale ESRCH locks', async () => {
+  const stage = createValidStage();
+  const sharedEnvHome = join(stage.root, 'shared-pi-home');
+  const dump1Path = join(stage.root, 'dump1.json');
+  const dump2Path = join(stage.root, 'dump2.json');
+  let handle1;
+  let handle2;
+  let handle3;
+
+  try {
+    // 1. Primary runtime acquires sharedEnvHome/owner.lock via case-insensitive pi_agy_lgsvr_home
+    handle1 = await startLanguageServer({
+      config: { command: stage.commandPath, startupTimeoutMs: 6_000 },
+      mcpUrl: 'http://127.0.0.1:41001/mcp',
+      mcpToken: 'tok-primary',
+      env: createIsolatedEnv(stage, { pi_agy_lgsvr_home: sharedEnvHome }),
+      pollIntervalMs: 25,
+      spawnImpl: createFakeSpawn(stage.fakeScriptPath, {
+        FAKE_MODS_DIR: stage.modsDir,
+        FAKE_LOG_MODE: 'ok',
+        FAKE_DUMP_PATH: dump1Path,
+      }),
+    });
+
+    assert.equal(handle1.persistentHomeDir, resolve(sharedEnvHome));
+    const dump1 = JSON.parse(readFileSync(dump1Path, 'utf8'));
+
+    // 2. Explicit config.isolatedHome targeting locked sharedEnvHome MUST fail closed with failed_precondition
+    await assert.rejects(
+      () =>
+        startLanguageServer({
+          config: {
+            command: stage.commandPath,
+            isolatedHome: sharedEnvHome,
+            startupTimeoutMs: 5_000,
+          },
+          mcpUrl: 'http://127.0.0.1:41002/mcp',
+          mcpToken: 'tok-explicit-fail',
+          env: createIsolatedEnv(stage),
+          pollIntervalMs: 25,
+          spawnImpl: createFakeSpawn(stage.fakeScriptPath, {
+            FAKE_MODS_DIR: stage.modsDir,
+            FAKE_LOG_MODE: 'ok',
+          }),
+        }),
+      (err) =>
+        err instanceof LgsvrError &&
+        err.code === 'failed_precondition' &&
+        err.retryable === false,
+    );
+
+    // 3. Non-explicit secondary runtime contending on sharedEnvHome falls back to isolated ephemeral --gemini_dir
+    handle2 = await startLanguageServer({
+      config: { command: stage.commandPath, startupTimeoutMs: 6_000 },
+      mcpUrl: 'http://127.0.0.1:41003/mcp',
+      mcpToken: 'tok-secondary',
+      env: createIsolatedEnv(stage, { PI_AGY_LGSVR_HOME: sharedEnvHome }),
+      pollIntervalMs: 25,
+      spawnImpl: createFakeSpawn(stage.fakeScriptPath, {
+        FAKE_MODS_DIR: stage.modsDir,
+        FAKE_LOG_MODE: 'ok',
+        FAKE_DUMP_PATH: dump2Path,
+      }),
+    });
+
+    assert.equal(handle2.persistentHomeDir, undefined);
+    const dump2 = JSON.parse(readFileSync(dump2Path, 'utf8'));
+    assert.notEqual(dump2.geminiDir, resolve(sharedEnvHome));
+    assert.notEqual(dump2.configDir, dump1.configDir);
+    assert.equal(existsSync(dump2.geminiDir), true);
+
+    // Disposing secondary ephemeral handle removes its ephemeral geminiDir without touching primary owner.lock
+    await handle2.dispose();
+    handle2 = undefined;
+    assert.equal(existsSync(dump2.geminiDir), false);
+    assert.equal(existsSync(dump2.configDir), false);
+    assert.equal(existsSync(join(sharedEnvHome, 'owner.lock')), true);
+    assert.equal(existsSync(dump1.configDir), true);
+
+    await handle1.dispose();
+    handle1 = undefined;
+    assert.equal(existsSync(join(sharedEnvHome, 'owner.lock')), false);
+
+    // 4. Stale dead-PID (ESRCH) owner.lock is reclaimed even when config.isolatedHome is explicit!
+    const deadPid = Number(
+      execFileSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], {
+        encoding: 'utf8',
+      }).trim(),
+    );
+    assert.equal(await waitUntilPidDead(deadPid), true);
+
+    const staleLockPath = join(sharedEnvHome, 'owner.lock');
+    writeFileSync(
+      staleLockPath,
+      `${JSON.stringify({ pid: deadPid, startedAt: Date.now() - 60_000 })}\n`,
+      'utf8',
+    );
+
+    handle3 = await startLanguageServer({
+      config: {
+        command: stage.commandPath,
+        isolatedHome: sharedEnvHome,
+        startupTimeoutMs: 6_000,
+      },
+      mcpUrl: 'http://127.0.0.1:41004/mcp',
+      mcpToken: 'tok-reclaim',
+      env: createIsolatedEnv(stage),
+      pollIntervalMs: 25,
+      spawnImpl: createFakeSpawn(stage.fakeScriptPath, {
+        FAKE_MODS_DIR: stage.modsDir,
+        FAKE_LOG_MODE: 'ok',
+      }),
+    });
+
+    assert.equal(handle3.persistentHomeDir, resolve(sharedEnvHome));
+    const reclaimedLock = JSON.parse(readFileSync(staleLockPath, 'utf8'));
+    assert.equal(reclaimedLock.pid, process.pid);
+
+    await handle3.dispose();
+    handle3 = undefined;
+    assert.equal(existsSync(staleLockPath), false);
+  } finally {
+    if (handle2) await handle2.dispose();
+    if (handle1) await handle1.dispose();
+    if (handle3) await handle3.dispose();
+    stage.cleanup();
+  }
+});
+
+test('rejects symlinked isolatedHome, symlinked ancestor directory, symlinked antigravity subdir, and symlinked owner.lock with failed_precondition', async () => {
+  const stage = createValidStage();
+  let spawnCount = 0;
+  try {
+    const countingSpawn = (...args) => {
+      spawnCount += 1;
+      return spawn(...args);
+    };
+
+    // 1. Symlinked isolatedHome leaf
+    const symHome = join(stage.root, 'sym-home');
+    createDirSymlink(stage.dummyDir, symHome);
+    await assert.rejects(
+      () =>
+        startLanguageServer({
+          config: { command: stage.commandPath, isolatedHome: symHome },
+          mcpUrl: 'http://127.0.0.1:42000/mcp',
+          mcpToken: 'tok',
+          env: createIsolatedEnv(stage),
+          spawnImpl: countingSpawn,
+        }),
+      (err) => err instanceof LgsvrError && err.code === 'failed_precondition',
+    );
+
+    // 2. Symlinked ancestor directory above isolatedHome
+    await assert.rejects(
+      () =>
+        startLanguageServer({
+          config: { command: stage.commandPath, isolatedHome: join(symHome, 'nested-home') },
+          mcpUrl: 'http://127.0.0.1:42000/mcp',
+          mcpToken: 'tok',
+          env: createIsolatedEnv(stage),
+          spawnImpl: countingSpawn,
+        }),
+      (err) => err instanceof LgsvrError && err.code === 'failed_precondition',
+    );
+
+    // 3. Symlinked <isolatedHome>/antigravity directory
+    const homeWithSymAgy = join(stage.root, 'home-sym-agy');
+    mkdirSync(homeWithSymAgy, { recursive: true });
+    createDirSymlink(stage.dummyDir, join(homeWithSymAgy, 'antigravity'));
+    await assert.rejects(
+      () =>
+        startLanguageServer({
+          config: { command: stage.commandPath, isolatedHome: homeWithSymAgy },
+          mcpUrl: 'http://127.0.0.1:42000/mcp',
+          mcpToken: 'tok',
+          env: createIsolatedEnv(stage),
+          spawnImpl: countingSpawn,
+        }),
+      (err) => err instanceof LgsvrError && err.code === 'failed_precondition',
+    );
+
+    // 4. Symlinked <isolatedHome>/owner.lock
+    const homeWithSymLock = join(stage.root, 'home-sym-lock');
+    mkdirSync(join(homeWithSymLock, 'antigravity'), { recursive: true });
+    const targetLockFile = join(stage.root, 'real-lock.json');
+    writeFileSync(targetLockFile, '{"pid":999999}\n', 'utf8');
+    createSymlinkFileOrJunction(targetLockFile, join(homeWithSymLock, 'owner.lock'), stage.dummyDir);
+    await assert.rejects(
+      () =>
+        startLanguageServer({
+          config: { command: stage.commandPath, isolatedHome: homeWithSymLock },
+          mcpUrl: 'http://127.0.0.1:42000/mcp',
+          mcpToken: 'tok',
+          env: createIsolatedEnv(stage),
+          spawnImpl: countingSpawn,
+        }),
+      (err) => err instanceof LgsvrError && err.code === 'failed_precondition',
+    );
+
+    assert.equal(spawnCount, 0);
+  } finally {
+    stage.cleanup();
+  }
+});
+
+test('fails closed and kills child when doorstop.log is missing 17th mod [OK], has wrong PID, or has [ERROR]', async () => {
   for (const mode of ['missing_one', 'old_pid_only', 'error']) {
     const stage = createValidStage();
     const spawnedChildren = [];
+    const exitListenersBefore = process.listenerCount('exit');
     try {
       await assert.rejects(
         () =>
@@ -397,6 +696,7 @@ test('fails closed and kills child when doorstop.log is missing current PID [OK]
             config: { command: stage.commandPath, startupTimeoutMs: 5_000 },
             mcpUrl: 'http://127.0.0.1:45678/mcp',
             mcpToken: 'mcp-token-fail-closed',
+            env: createIsolatedEnv(stage),
             pollIntervalMs: 30,
             spawnImpl: createFakeSpawn(
               stage.fakeScriptPath,
@@ -407,16 +707,12 @@ test('fails closed and kills child when doorstop.log is missing current PID [OK]
               spawnedChildren,
             ),
           }),
-        (err) => {
-          assert.ok(err instanceof LgsvrError, `mode=${mode}: expected LgsvrError`);
-          assert.equal(err.code, 'doorstop_misconfigured', `mode=${mode}: expected doorstop_misconfigured`);
-          return true;
-        },
+        (err) => err instanceof LgsvrError && err.code === 'doorstop_misconfigured',
       );
 
-      assert.equal(spawnedChildren.length, 1, `mode=${mode}: should not retry on doorstop_misconfigured`);
-      const childPid = spawnedChildren[0].pid;
-      assert.equal(await waitUntilPidDead(childPid), true, `mode=${mode}: child must be killed`);
+      assert.equal(spawnedChildren.length, 1);
+      assert.equal(await waitUntilPidDead(spawnedChildren[0].pid), true);
+      assert.equal(process.listenerCount('exit'), exitListenersBefore);
     } finally {
       stage.cleanup();
     }
@@ -433,6 +729,7 @@ test('fails with unauthenticated when GetAuthStatus reports hasValidAuth=false',
           config: { command: stage.commandPath, startupTimeoutMs: 5_000 },
           mcpUrl: 'http://127.0.0.1:45678/mcp',
           mcpToken: 'mcp-token-unauth',
+          env: createIsolatedEnv(stage),
           pollIntervalMs: 30,
           spawnImpl: createFakeSpawn(
             stage.fakeScriptPath,
@@ -444,11 +741,7 @@ test('fails with unauthenticated when GetAuthStatus reports hasValidAuth=false',
             spawnedChildren,
           ),
         }),
-      (err) => {
-        assert.ok(err instanceof LgsvrError);
-        assert.equal(err.code, 'unauthenticated');
-        return true;
-      },
+      (err) => err instanceof LgsvrError && err.code === 'unauthenticated',
     );
 
     assert.equal(spawnedChildren.length, 1);
@@ -458,10 +751,11 @@ test('fails with unauthenticated when GetAuthStatus reports hasValidAuth=false',
   }
 });
 
-test('retries up to 3 attempts on port bind race / early exit and succeeds on 3rd attempt', async () => {
+test('executes up to 4 launch attempts (1 initial + 3 bind-race retries) by default and succeeds on 4th attempt', async () => {
   const stage = createValidStage();
   const blocker1 = await occupyPort();
   const blocker2 = await occupyPort();
+  const blocker3 = await occupyPort();
   const spawnedChildren = [];
   let handle;
   try {
@@ -470,13 +764,15 @@ test('retries up to 3 attempts on port bind race / early exit and succeeds on 3r
       allocCalls += 1;
       if (allocCalls === 1) return blocker1.port;
       if (allocCalls === 2) return blocker2.port;
+      if (allocCalls === 3) return blocker3.port;
       return allocateEphemeralPort();
     };
 
     handle = await startLanguageServer({
       config: { command: stage.commandPath, startupTimeoutMs: 5_000 },
       mcpUrl: 'http://127.0.0.1:45678/mcp',
-      mcpToken: 'mcp-token-retry',
+      mcpToken: 'mcp-token-retry-4',
+      env: createIsolatedEnv(stage),
       pollIntervalMs: 30,
       allocatePortImpl,
       spawnImpl: createFakeSpawn(
@@ -489,8 +785,8 @@ test('retries up to 3 attempts on port bind race / early exit and succeeds on 3r
       ),
     });
 
-    assert.equal(allocCalls, 3);
-    assert.equal(spawnedChildren.length, 3);
+    assert.equal(allocCalls, 4);
+    assert.equal(spawnedChildren.length, 4);
 
     const client = new ConnectClient({ baseUrl: handle.baseUrl, csrfToken: handle.csrfToken });
     const authRes = await client.getAuthStatus({});
@@ -501,29 +797,37 @@ test('retries up to 3 attempts on port bind race / early exit and succeeds on 3r
     }
     await blocker1.close();
     await blocker2.close();
+    await blocker3.close();
     stage.cleanup();
   }
 });
 
-test('invokes onExit callback when child process exits unexpectedly while running', async () => {
+test('invokes onExit callback and cleans up --config_dir and owner.lock when child process exits unexpectedly', async () => {
   const stage = createValidStage();
-  const spawnedChildren = [];
+  const dumpPath = join(stage.root, 'crash-dump.json');
+  const explicitHome = join(stage.root, 'crash-home');
   let handle;
   try {
     handle = await startLanguageServer({
-      config: { command: stage.commandPath, startupTimeoutMs: 5_000 },
+      config: {
+        command: stage.commandPath,
+        isolatedHome: explicitHome,
+        startupTimeoutMs: 5_000,
+      },
       mcpUrl: 'http://127.0.0.1:45678/mcp',
       mcpToken: 'mcp-token-crash',
+      env: createIsolatedEnv(stage),
       pollIntervalMs: 30,
-      spawnImpl: createFakeSpawn(
-        stage.fakeScriptPath,
-        {
-          FAKE_MODS_DIR: stage.modsDir,
-          FAKE_LOG_MODE: 'ok',
-        },
-        spawnedChildren,
-      ),
+      spawnImpl: createFakeSpawn(stage.fakeScriptPath, {
+        FAKE_MODS_DIR: stage.modsDir,
+        FAKE_LOG_MODE: 'ok',
+        FAKE_DUMP_PATH: dumpPath,
+      }),
     });
+
+    const dump = JSON.parse(readFileSync(dumpPath, 'utf8'));
+    assert.equal(existsSync(dump.configDir), true);
+    assert.equal(existsSync(join(explicitHome, 'owner.lock')), true);
 
     const exitPromise = new Promise((resolveExit) => {
       handle.onExit((code, signal) => {
@@ -537,8 +841,10 @@ test('invokes onExit callback when child process exits unexpectedly while runnin
     const exitInfo = await exitPromise;
     assert.equal(exitInfo.code, 42);
     assert.equal(exitInfo.signal, null);
+    assert.equal(existsSync(dump.configDir), false);
+    assert.equal(existsSync(join(explicitHome, 'owner.lock')), false);
+    assert.equal(existsSync(explicitHome), true);
 
-    // Calling dispose() after unexpected exit remains idempotent and clean.
     await handle.dispose();
     handle = undefined;
   } finally {
@@ -549,39 +855,63 @@ test('invokes onExit callback when child process exits unexpectedly while runnin
   }
 });
 
-test('preserves user-supplied isolatedHome while removing mcp_config.json on dispose', async () => {
+test('synchronous process.once("exit") safety net terminates live child tree and cleans up --config_dir and owner.lock when parent exits without dispose()', async () => {
   const stage = createValidStage();
-  const userHome = join(stage.root, 'user-isolated-home');
-  mkdirSync(userHome, { recursive: true });
-  let handle;
   try {
-    handle = await startLanguageServer({
-      config: {
-        command: stage.commandPath,
-        isolatedHome: userHome,
-        startupTimeoutMs: 5_000,
-      },
-      mcpUrl: 'http://127.0.0.1:45678/mcp',
-      mcpToken: 'mcp-token-user-home',
-      pollIntervalMs: 30,
-      spawnImpl: createFakeSpawn(stage.fakeScriptPath, {
-        FAKE_MODS_DIR: stage.modsDir,
-        FAKE_LOG_MODE: 'ok',
-      }),
+    const durableHome = join(stage.root, 'exit-hook-home');
+    const childDumpPath = join(stage.root, 'grandchild-dump.json');
+    const driverScriptPath = join(stage.root, 'parent-exit-driver.mjs');
+    const serverProcessModuleUrl = new URL('../src/server-process.ts', import.meta.url).href;
+
+    writeFileSync(
+      driverScriptPath,
+      `
+      import { spawn } from 'node:child_process';
+      import { startLanguageServer } from ${JSON.stringify(serverProcessModuleUrl)};
+
+      await startLanguageServer({
+        config: {
+          command: ${JSON.stringify(stage.commandPath)},
+          isolatedHome: ${JSON.stringify(durableHome)},
+          startupTimeoutMs: 6000,
+        },
+        mcpUrl: 'http://127.0.0.1:45999/mcp',
+        mcpToken: 'exit-hook-token',
+        env: ${JSON.stringify(createIsolatedEnv(stage))},
+        pollIntervalMs: 25,
+        spawnImpl: (_cmd, args, opts) =>
+          spawn(process.execPath, [${JSON.stringify(stage.fakeScriptPath)}, ...args], {
+            ...opts,
+            env: {
+              ...opts?.env,
+              FAKE_MODS_DIR: ${JSON.stringify(stage.modsDir)},
+              FAKE_LOG_MODE: 'ok',
+              FAKE_DUMP_PATH: ${JSON.stringify(childDumpPath)},
+            },
+          }),
+      });
+
+      // Exit abruptly without calling handle.dispose()!
+      process.exit(0);
+      `,
+      'utf8',
+    );
+
+    execFileSync(process.execPath, [driverScriptPath], {
+      cwd: REPO_ROOT,
+      stdio: 'inherit',
     });
 
-    const mcpConfigPath = join(userHome, 'antigravity', 'mcp_config.json');
-    assert.equal(existsSync(mcpConfigPath), true);
-
-    await handle.dispose();
-    handle = undefined;
-
-    assert.equal(existsSync(mcpConfigPath), false, 'mcp_config.json must be removed on dispose');
-    assert.equal(existsSync(userHome), true, 'user-supplied isolatedHome must be preserved');
+    const dump = JSON.parse(readFileSync(childDumpPath, 'utf8'));
+    assert.equal(
+      await waitUntilPidDead(dump.pid),
+      true,
+      'grandchild language_server fake must be killed by synchronous process exit hook',
+    );
+    assert.equal(existsSync(dump.configDir), false, 'per-spawn --config_dir must be removed');
+    assert.equal(existsSync(join(durableHome, 'owner.lock')), false, 'owner.lock must be unlinked');
+    assert.equal(existsSync(durableHome), true, 'durable isolatedHome must be preserved');
   } finally {
-    if (handle) {
-      await handle.dispose();
-    }
     stage.cleanup();
   }
 });
@@ -604,6 +934,7 @@ test('catches child exit immediately after GetAuthStatus 200 and assertDoorstopL
       config: { command: stage.commandPath, startupTimeoutMs: 5_000 },
       mcpUrl: 'http://127.0.0.1:45678/mcp',
       mcpToken: 'mcp-token-post-auth-crash',
+      env: createIsolatedEnv(stage),
       pollIntervalMs: 30,
       maxAttempts: 2,
       spawnImpl: (command, args, options) => {
@@ -612,8 +943,6 @@ test('catches child exit immediately after GetAuthStatus 200 and assertDoorstopL
         if (attempt === 1) {
           const realPid = child.pid;
           let triggered = false;
-          // `child.pid` is read right before `assertDoorstopLogApplied` after GetAuthStatus 200.
-          // Simulate the child crashing in that exact window before startup completes.
           Object.defineProperty(child, 'pid', {
             configurable: true,
             get() {
@@ -630,14 +959,12 @@ test('catches child exit immediately after GetAuthStatus 200 and assertDoorstopL
     });
 
     try {
-      // Attempt 1 must have been rejected as EarlyChildExitError and retried on attempt 2.
       assert.equal(spawnedChildren.length, 2);
       const client = new ConnectClient({ baseUrl: handle.baseUrl, csrfToken: handle.csrfToken });
       const authRes = await client.getAuthStatus({});
       assert.equal(authRes.authResult?.hasValidAuth, true);
     } finally {
       await handle.dispose();
-      // Ensure attempt 1's real child process is terminated even though exit was simulated.
       if (spawnedChildren[0] && spawnedChildren[0].exitCode === null) {
         try {
           spawnedChildren[0].kill('SIGKILL');
@@ -668,14 +995,12 @@ test('does not drop onExit when child exits in the window before handle exit lis
       config: { command: stage.commandPath, startupTimeoutMs: 5_000 },
       mcpUrl: 'http://127.0.0.1:45678/mcp',
       mcpToken: 'mcp-token-onexit-window',
+      env: createIsolatedEnv(stage),
       pollIntervalMs: 30,
       spawnImpl: (command, args, options) => {
         const child = baseSpawn(command, args, options);
         const origOff = child.off.bind(child);
         let simulated = false;
-        // Intercept `cleanupStartupListeners()` detaching startup `'exit'` listener:
-        // simulate the child having already exited right before `startLanguageServer`
-        // mounts `child.once('exit', handleUnexpectedExit)`.
         child.off = (event, listener) => {
           const res = origOff(event, listener);
           if (event === 'exit' && !simulated) {

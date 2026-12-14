@@ -1,33 +1,45 @@
 /// <reference types="node" />
 
 /**
- * L2 isolated `language_server.exe` process lifecycle & readiness manager (Spec §3.2).
+ * L2 isolated `language_server.exe` process lifecycle, per-spawn `--config_dir`
+ * isolation, `<isolatedHome>/owner.lock` concurrency coordination, and readiness
+ * manager (Spec §3.2).
  *
  * Strictly L2: depends only on `./types.ts`, `./doorstop.ts`, `./connect-client.ts`,
  * and Node built-in modules.
  */
 
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import {
   chmodSync,
+  closeSync,
+  constants,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
+  readFileSync,
+  realpathSync,
   rmSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import * as net from 'node:net';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { ConnectClient, redactSecrets } from './connect-client.ts';
-import { assertDoorstopLogApplied, assertDoorstopPreflight, assertDoorstopReady } from './doorstop.ts';
-import { DEFAULT_CONFIG, LgsvrError } from './types.ts';
+import { ConnectClient } from './connect-client.ts';
+import {
+  assertDoorstopLogApplied,
+  assertDoorstopPreflight,
+  assertDoorstopReady,
+  assertNoSymlinkAncestors,
+} from './doorstop.ts';
+import { DEFAULT_CONFIG, LgsvrError, redactSecrets } from './types.ts';
 import type { LgsvrConfig, LgsvrConfigInput, ServerHandle } from './types.ts';
 
-const DEFAULT_MAX_LAUNCH_ATTEMPTS = 3;
+const DEFAULT_MAX_LAUNCH_ATTEMPTS = 4;
 const DEFAULT_POLL_INTERVAL_MS = 100;
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 2_000;
 const MAX_DIAGNOSTIC_BYTES = 4_096;
@@ -58,9 +70,9 @@ export interface StartLanguageServerOptions {
   allocatePortImpl?: () => Promise<number>;
   /** @internal Optional readiness poll interval override in milliseconds. */
   pollIntervalMs?: number;
-  /** @internal Optional graceful-to-force shutdown timeout in milliseconds. */
+  /** @internal Optional force shutdown timeout in milliseconds. */
   shutdownTimeoutMs?: number;
-  /** @internal Optional max launch retry attempts (default 3). */
+  /** @internal Optional max launch attempts (default 4: 1 initial + 3 retries). */
   maxAttempts?: number;
 }
 
@@ -78,6 +90,15 @@ class EarlyChildExitError extends Error {
   }
 }
 
+interface SpawnIsolationSetup {
+  readonly geminiDir: string;
+  readonly ownsGeminiDir: boolean;
+  readonly persistentHomeDir: string | undefined;
+  readonly ownedLockPath: string | undefined;
+  readonly perSpawnConfigDir: string;
+  readonly mcpConfigPath: string;
+}
+
 function resolveConfig(input?: LgsvrConfigInput): LgsvrConfig {
   if (!input) {
     return DEFAULT_CONFIG;
@@ -85,6 +106,59 @@ function resolveConfig(input?: LgsvrConfigInput): LgsvrConfig {
   return {
     ...DEFAULT_CONFIG,
     ...input,
+  };
+}
+
+function getEnvCaseInsensitive(env: NodeJS.ProcessEnv, targetKey: string): string | undefined {
+  const upper = targetKey.toUpperCase();
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toUpperCase() === upper) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
+function resolveHomeDir(baseEnv: NodeJS.ProcessEnv, hasCustomEnv: boolean): string {
+  if (hasCustomEnv) {
+    const keys =
+      process.platform === 'win32' ? ['USERPROFILE', 'HOME'] : ['HOME', 'USERPROFILE'];
+    for (const key of keys) {
+      const candidate = getEnvCaseInsensitive(baseEnv, key)?.trim();
+      if (candidate && candidate.length > 0) {
+        return candidate;
+      }
+    }
+  }
+  return homedir();
+}
+
+function resolveCandidateIsolatedHome(
+  config: LgsvrConfig,
+  baseEnv: NodeJS.ProcessEnv,
+  hasCustomEnv: boolean,
+): { resolvedHome: string; explicitIsolatedHome: boolean } {
+  const fromConfig = config.isolatedHome?.trim();
+  if (fromConfig && fromConfig.length > 0) {
+    return {
+      resolvedHome: resolve(fromConfig),
+      explicitIsolatedHome: true,
+    };
+  }
+
+  const fromEnv = getEnvCaseInsensitive(baseEnv, 'PI_AGY_LGSVR_HOME')?.trim();
+  if (fromEnv && fromEnv.length > 0) {
+    return {
+      resolvedHome: resolve(fromEnv),
+      explicitIsolatedHome: false,
+    };
+  }
+
+  return {
+    resolvedHome: resolve(
+      join(resolveHomeDir(baseEnv, hasCustomEnv), '.pi', 'agent', 'antigravity-lgsvr'),
+    ),
+    explicitIsolatedHome: false,
   };
 }
 
@@ -111,72 +185,300 @@ function validateMcpInputs(mcpUrl: string, mcpToken: string): void {
   }
 }
 
-function assertNotSymlinkDir(dirPath: string, label: string): void {
+function assertSafePathNoSymlinks(targetPath: string, label: string): void {
+  try {
+    assertNoSymlinkAncestors(targetPath, label);
+  } catch (err) {
+    if (err instanceof LgsvrError) {
+      throw new LgsvrError('failed_precondition', err.message, {
+        retryable: false,
+        cause: err,
+      });
+    }
+    throw new LgsvrError(
+      'failed_precondition',
+      `Failed to inspect ${label}: ${targetPath}`,
+      { retryable: false, cause: err },
+    );
+  }
+}
+
+function assertSafeExistingOrMissingDir(dirPath: string, label: string): void {
+  assertSafePathNoSymlinks(dirPath, label);
   const st = lstatSync(dirPath, { throwIfNoEntry: false });
   if (st === undefined) {
     return;
   }
   if (st.isSymbolicLink()) {
-    throw new LgsvrError('failed_precondition', `Refusing symlink for ${label}: ${dirPath}`);
+    throw new LgsvrError('failed_precondition', `Refusing symlink for ${label}: ${dirPath}`, {
+      retryable: false,
+    });
   }
   if (!st.isDirectory()) {
-    throw new LgsvrError('failed_precondition', `Expected directory for ${label}: ${dirPath}`);
+    throw new LgsvrError('failed_precondition', `Expected directory for ${label}: ${dirPath}`, {
+      retryable: false,
+    });
   }
 }
 
-function assertNotSymlinkFile(filePath: string, label: string): void {
-  const st = lstatSync(filePath, { throwIfNoEntry: false });
+function assertSafeExistingDir(dirPath: string, label: string): void {
+  assertSafePathNoSymlinks(dirPath, label);
+  const st = lstatSync(dirPath, { throwIfNoEntry: false });
   if (st === undefined) {
-    return;
+    throw new LgsvrError('failed_precondition', `Missing ${label}: ${dirPath}`, {
+      retryable: false,
+    });
   }
   if (st.isSymbolicLink()) {
-    throw new LgsvrError('failed_precondition', `Refusing symlink for ${label}: ${filePath}`);
+    throw new LgsvrError('failed_precondition', `Refusing symlink for ${label}: ${dirPath}`, {
+      retryable: false,
+    });
+  }
+  if (!st.isDirectory()) {
+    throw new LgsvrError('failed_precondition', `Expected directory for ${label}: ${dirPath}`, {
+      retryable: false,
+    });
+  }
+}
+
+function assertLockNotSymlinkOrDir(lockPath: string): ReturnType<typeof lstatSync> {
+  const st = lstatSync(lockPath, { throwIfNoEntry: false });
+  if (st === undefined) {
+    return undefined;
+  }
+  if (st.isSymbolicLink()) {
+    throw new LgsvrError('failed_precondition', `Refusing symlink for owner.lock: ${lockPath}`, {
+      retryable: false,
+    });
   }
   if (!st.isFile()) {
-    throw new LgsvrError('failed_precondition', `Expected regular file for ${label}: ${filePath}`);
+    throw new LgsvrError(
+      'failed_precondition',
+      `Expected regular file for owner.lock: ${lockPath}`,
+      { retryable: false },
+    );
   }
+  return st;
 }
 
-interface IsolatedHomeSetup {
-  isolatedHome: string;
-  mcpConfigPath: string;
-  ownsIsolatedHome: boolean;
-}
+function tryCreateExclusiveLock(lockPath: string): boolean {
+  assertLockNotSymlinkOrDir(lockPath);
 
-function prepareIsolatedHome(
-  configuredHome: string | undefined,
-  mcpUrl: string,
-  mcpToken: string,
-): IsolatedHomeSetup {
-  let isolatedHome: string;
-  let ownsIsolatedHome = false;
-
-  if (configuredHome !== undefined && configuredHome.trim().length > 0) {
-    isolatedHome = resolve(configuredHome.trim());
-    assertNotSymlinkDir(isolatedHome, 'isolatedHome');
-    mkdirSync(isolatedHome, { recursive: true, mode: 0o700 });
-    assertNotSymlinkDir(isolatedHome, 'isolatedHome');
-  } else {
-    isolatedHome = mkdtempSync(join(tmpdir(), 'pi-agy-lgsvr-home-'));
-    ownsIsolatedHome = true;
+  let fd: number;
+  try {
+    fd = openSync(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'EEXIST') {
+      assertLockNotSymlinkOrDir(lockPath);
+      return false;
+    }
+    const message = err instanceof Error ? err.message : String(err);
+    throw new LgsvrError(
+      'failed_precondition',
+      `Failed to acquire owner.lock at ${lockPath}: ${message}`,
+      { retryable: false, cause: err },
+    );
   }
 
   try {
-    const antigravityDir = join(isolatedHome, 'antigravity');
-    assertNotSymlinkDir(antigravityDir, 'antigravity config directory');
-    mkdirSync(antigravityDir, { recursive: true, mode: 0o700 });
-    assertNotSymlinkDir(antigravityDir, 'antigravity config directory');
+    const payload = `${JSON.stringify({ pid: process.pid, startedAt: Date.now() })}\n`;
+    writeFileSync(fd, payload, { encoding: 'utf8' });
+  } catch (err) {
+    try {
+      closeSync(fd);
+    } catch {
+      // Ignore close error.
+    }
+    try {
+      unlinkSync(lockPath);
+    } catch {
+      // Ignore cleanup error.
+    }
+    const message = err instanceof Error ? err.message : String(err);
+    throw new LgsvrError(
+      'failed_precondition',
+      `Failed to write owner.lock at ${lockPath}: ${message}`,
+      { retryable: false, cause: err },
+    );
+  }
 
-    const mcpConfigPath = join(antigravityDir, 'mcp_config.json');
-    assertNotSymlinkFile(mcpConfigPath, 'mcp_config.json');
+  closeSync(fd);
+  if (process.platform !== 'win32') {
+    try {
+      chmodSync(lockPath, 0o600);
+    } catch {
+      // Best-effort permission tightening.
+    }
+  }
+  return true;
+}
 
+function isStaleDeadExternalLock(lockPath: string): boolean {
+  const st = assertLockNotSymlinkOrDir(lockPath);
+  if (st === undefined) {
+    return true;
+  }
+
+  let rawText: string;
+  try {
+    rawText = readFileSync(lockPath, 'utf8');
+  } catch {
+    return false;
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return false;
+  }
+
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return false;
+  }
+
+  const pid = (parsed as Record<string, unknown>)['pid'];
+  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0 || pid === process.pid) {
+    return false;
+  }
+
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException | undefined)?.code === 'ESRCH';
+  }
+}
+
+function acquireOwnerLockOrFallback(params: {
+  resolvedHome: string;
+  explicitIsolatedHome: boolean;
+  realTmpRoot: string;
+}): {
+  geminiDir: string;
+  ownsGeminiDir: boolean;
+  persistentHomeDir: string | undefined;
+  ownedLockPath: string | undefined;
+} {
+  const { resolvedHome, explicitIsolatedHome, realTmpRoot } = params;
+
+  assertSafeExistingOrMissingDir(resolvedHome, 'isolatedHome');
+  mkdirSync(resolvedHome, { recursive: true, mode: 0o700 });
+  assertSafeExistingDir(resolvedHome, 'isolatedHome');
+
+  const antigravityDir = join(resolvedHome, 'antigravity');
+  assertSafeExistingOrMissingDir(antigravityDir, 'antigravity directory');
+  mkdirSync(antigravityDir, { recursive: true, mode: 0o700 });
+  assertSafeExistingDir(antigravityDir, 'antigravity directory');
+
+  const lockPath = join(resolvedHome, 'owner.lock');
+  let acquired = tryCreateExclusiveLock(lockPath);
+
+  if (!acquired && isStaleDeadExternalLock(lockPath)) {
+    const stBeforeUnlink = assertLockNotSymlinkOrDir(lockPath);
+    if (stBeforeUnlink !== undefined) {
+      try {
+        unlinkSync(lockPath);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') {
+          const message = err instanceof Error ? err.message : String(err);
+          throw new LgsvrError(
+            'failed_precondition',
+            `Failed to reclaim stale owner.lock at ${lockPath}: ${message}`,
+            { retryable: false, cause: err },
+          );
+        }
+      }
+    }
+    acquired = tryCreateExclusiveLock(lockPath);
+  }
+
+  if (acquired) {
+    return {
+      geminiDir: resolvedHome,
+      ownsGeminiDir: false,
+      persistentHomeDir: resolvedHome,
+      ownedLockPath: lockPath,
+    };
+  }
+
+  if (explicitIsolatedHome) {
+    throw new LgsvrError(
+      'failed_precondition',
+      `Explicit isolatedHome is already locked by another active runtime: ${resolvedHome}`,
+      { retryable: false },
+    );
+  }
+
+  const ephemeralHome = mkdtempSync(join(realTmpRoot, 'pi-agy-lgsvr-home-'));
+  if (process.platform !== 'win32') {
+    try {
+      chmodSync(ephemeralHome, 0o700);
+    } catch {
+      // Best-effort permission tightening.
+    }
+  }
+  mkdirSync(join(ephemeralHome, 'antigravity'), { recursive: true, mode: 0o700 });
+
+  return {
+    geminiDir: ephemeralHome,
+    ownsGeminiDir: true,
+    persistentHomeDir: undefined,
+    ownedLockPath: undefined,
+  };
+}
+
+function prepareSpawnIsolation(params: {
+  config: LgsvrConfig;
+  baseEnv: NodeJS.ProcessEnv;
+  hasCustomEnv: boolean;
+  mcpUrl: string;
+  mcpToken: string;
+}): SpawnIsolationSetup {
+  let realTmpRoot: string;
+  try {
+    realTmpRoot = realpathSync(tmpdir());
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new LgsvrError('failed_precondition', `Failed to resolve os.tmpdir(): ${message}`, {
+      retryable: false,
+      cause: err,
+    });
+  }
+  assertSafeExistingDir(realTmpRoot, 'os.tmpdir()');
+
+  const { resolvedHome, explicitIsolatedHome } = resolveCandidateIsolatedHome(
+    params.config,
+    params.baseEnv,
+    params.hasCustomEnv,
+  );
+
+  const homeLock = acquireOwnerLockOrFallback({
+    resolvedHome,
+    explicitIsolatedHome,
+    realTmpRoot,
+  });
+
+  let perSpawnConfigDir: string | undefined;
+  try {
+    perSpawnConfigDir = mkdtempSync(join(realTmpRoot, 'pi-agy-lgsvr-cfg-'));
+    if (process.platform !== 'win32') {
+      try {
+        chmodSync(perSpawnConfigDir, 0o700);
+      } catch {
+        // Best-effort permission tightening.
+      }
+    }
+
+    const mcpConfigPath = join(perSpawnConfigDir, 'mcp_config.json');
     const mcpConfigContent = JSON.stringify(
       {
         mcpServers: {
           host: {
-            serverUrl: mcpUrl,
+            serverUrl: params.mcpUrl,
             headers: {
-              Authorization: `Bearer ${mcpToken}`,
+              Authorization: `Bearer ${params.mcpToken}`,
             },
           },
         },
@@ -198,14 +500,31 @@ function prepareIsolatedHome(
     }
 
     return {
-      isolatedHome,
+      ...homeLock,
+      perSpawnConfigDir,
       mcpConfigPath,
-      ownsIsolatedHome,
     };
   } catch (err) {
-    if (ownsIsolatedHome) {
+    if (perSpawnConfigDir !== undefined) {
       try {
-        rmSync(isolatedHome, { recursive: true, force: true });
+        rmSync(perSpawnConfigDir, { recursive: true, force: true });
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
+    if (homeLock.ownedLockPath !== undefined) {
+      try {
+        const st = lstatSync(homeLock.ownedLockPath, { throwIfNoEntry: false });
+        if (st !== undefined && !st.isSymbolicLink() && st.isFile()) {
+          unlinkSync(homeLock.ownedLockPath);
+        }
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
+    if (homeLock.ownsGeminiDir) {
+      try {
+        rmSync(homeLock.geminiDir, { recursive: true, force: true });
       } catch {
         // Best-effort cleanup.
       }
@@ -214,30 +533,48 @@ function prepareIsolatedHome(
   }
 }
 
-function cleanupIsolatedHome(setup: IsolatedHomeSetup): void {
+function cleanupSpawnIsolationSync(setup: SpawnIsolationSetup): void {
   try {
-    const st = lstatSync(setup.mcpConfigPath, { throwIfNoEntry: false });
-    if (st !== undefined && !st.isSymbolicLink() && st.isFile()) {
+    const mcpSt = lstatSync(setup.mcpConfigPath, { throwIfNoEntry: false });
+    if (mcpSt !== undefined && !mcpSt.isSymbolicLink() && mcpSt.isFile()) {
       try {
         writeFileSync(setup.mcpConfigPath, '{}\n', 'utf8');
       } catch {
-        // Best-effort overwrite.
-      }
-      try {
-        unlinkSync(setup.mcpConfigPath);
-      } catch {
-        // Best-effort unlink.
+        // Best-effort overwrite before removal.
       }
     }
   } catch {
     // Best-effort cleanup.
   }
 
-  if (setup.ownsIsolatedHome) {
+  try {
+    const cfgSt = lstatSync(setup.perSpawnConfigDir, { throwIfNoEntry: false });
+    if (cfgSt !== undefined && !cfgSt.isSymbolicLink()) {
+      rmSync(setup.perSpawnConfigDir, { recursive: true, force: true });
+    }
+  } catch {
+    // Best-effort cleanup.
+  }
+
+  if (setup.ownedLockPath !== undefined) {
     try {
-      rmSync(setup.isolatedHome, { recursive: true, force: true });
+      const lockSt = lstatSync(setup.ownedLockPath, { throwIfNoEntry: false });
+      if (lockSt !== undefined && !lockSt.isSymbolicLink() && lockSt.isFile()) {
+        unlinkSync(setup.ownedLockPath);
+      }
     } catch {
-      // Best-effort temp dir removal.
+      // Best-effort unlock.
+    }
+  }
+
+  if (setup.ownsGeminiDir) {
+    try {
+      const homeSt = lstatSync(setup.geminiDir, { throwIfNoEntry: false });
+      if (homeSt !== undefined && !homeSt.isSymbolicLink()) {
+        rmSync(setup.geminiDir, { recursive: true, force: true });
+      }
+    } catch {
+      // Best-effort ephemeral home removal.
     }
   }
 }
@@ -270,7 +607,8 @@ export function buildLanguageServerEnv(
 export function buildLanguageServerArgs(params: {
   port: number;
   csrfToken: string;
-  isolatedHome: string;
+  geminiDir: string;
+  configDir: string;
   config: LgsvrConfig;
 }): string[] {
   return [
@@ -290,7 +628,9 @@ export function buildLanguageServerArgs(params: {
     '--csrf_token',
     params.csrfToken,
     '--gemini_dir',
-    params.isolatedHome,
+    params.geminiDir,
+    '--config_dir',
+    params.configDir,
     '--app_data_dir',
     'antigravity',
     '--cloud_code_endpoint',
@@ -376,13 +716,12 @@ function waitForChildExit(child: ChildProcess, timeoutMs: number): Promise<boole
   });
 }
 
-function runTaskkill(pid: number, force: boolean, timeoutMs: number): Promise<boolean> {
+function runForceTaskkill(pid: number, timeoutMs: number): Promise<boolean> {
   return new Promise<boolean>((resolveKill) => {
-    const args = force ? ['/T', '/F', '/PID', String(pid)] : ['/T', '/PID', String(pid)];
     let settled = false;
     let killer: ChildProcess;
     try {
-      killer = spawn('taskkill', args, {
+      killer = spawn('taskkill', ['/T', '/F', '/PID', String(pid)], {
         stdio: 'ignore',
         windowsHide: true,
       });
@@ -415,6 +754,47 @@ function runTaskkill(pid: number, force: boolean, timeoutMs: number): Promise<bo
   });
 }
 
+function terminateProcessTreeSync(child: ChildProcess | null): void {
+  if (child === null || !isChildAlive(child)) {
+    return;
+  }
+  const pid = child.pid;
+  if (pid !== undefined && pid > 0) {
+    if (process.platform === 'win32') {
+      try {
+        spawnSync('taskkill', ['/T', '/F', '/PID', String(pid)], {
+          stdio: 'ignore',
+          windowsHide: true,
+          timeout: 2_000,
+        });
+      } catch {
+        // Best-effort synchronous tree kill.
+      }
+      try {
+        if (isChildAlive(child)) {
+          child.kill('SIGKILL');
+        }
+      } catch {
+        // Ignore.
+      }
+      return;
+    }
+
+    try {
+      process.kill(-pid, 'SIGKILL');
+      return;
+    } catch {
+      // Fall back to direct child SIGKILL.
+    }
+  }
+
+  try {
+    child.kill('SIGKILL');
+  } catch {
+    // Ignore.
+  }
+}
+
 async function terminateProcessTree(child: ChildProcess, shutdownTimeoutMs: number): Promise<void> {
   child.stdout?.destroy();
   child.stderr?.destroy();
@@ -434,15 +814,7 @@ async function terminateProcessTree(child: ChildProcess, shutdownTimeoutMs: numb
   }
 
   if (process.platform === 'win32') {
-    // Attempt graceful tree stop first; if it succeeds, wait briefly before force-killing.
-    const gracefulSent = await runTaskkill(pid, false, Math.min(500, shutdownTimeoutMs));
-    if (gracefulSent && (await waitForChildExit(child, Math.min(300, shutdownTimeoutMs)))) {
-      return;
-    }
-    if (!isChildAlive(child)) {
-      return;
-    }
-    await runTaskkill(pid, true, shutdownTimeoutMs);
+    await runForceTaskkill(pid, shutdownTimeoutMs);
     if (await waitForChildExit(child, shutdownTimeoutMs)) {
       return;
     }
@@ -517,10 +889,12 @@ async function launchSingleAttempt(params: {
   port: number;
   csrfToken: string;
   mcpToken: string;
-  isolatedHome: string;
+  geminiDir: string;
+  configDir: string;
   config: LgsvrConfig;
   childEnv: NodeJS.ProcessEnv;
   spawnFn: typeof spawn;
+  onChildSpawned: (child: ChildProcess | null) => void;
   pollIntervalMs: number;
   shutdownTimeoutMs: number;
   signal?: AbortSignal;
@@ -533,10 +907,12 @@ async function launchSingleAttempt(params: {
     port,
     csrfToken,
     mcpToken,
-    isolatedHome,
+    geminiDir,
+    configDir,
     config,
     childEnv,
     spawnFn,
+    onChildSpawned,
     pollIntervalMs,
     shutdownTimeoutMs,
     signal,
@@ -545,7 +921,8 @@ async function launchSingleAttempt(params: {
   const args = buildLanguageServerArgs({
     port,
     csrfToken,
-    isolatedHome,
+    geminiDir,
+    configDir,
     config,
   });
 
@@ -569,6 +946,8 @@ async function launchSingleAttempt(params: {
       { retryable: true, cause: err },
     );
   }
+
+  onChildSpawned(child);
 
   let diagnosticTail = '';
   const onData = (chunk: Buffer | string): void => {
@@ -716,7 +1095,7 @@ async function launchSingleAttempt(params: {
       );
     }
 
-    // Fail-closed post-launch doorstop attachment verification (Spec §3.2, §3.3).
+    // Fail-closed post-launch doorstop attachment verification across all 17 mods (Spec §3.2, §3.3).
     assertDoorstopLogApplied(modsDir, childPid, logStartOffset);
 
     // Guard against the child crashing immediately after returning GetAuthStatus 200.
@@ -733,14 +1112,17 @@ async function launchSingleAttempt(params: {
   } catch (err) {
     cleanupStartupListeners();
     await terminateProcessTree(child, shutdownTimeoutMs);
+    onChildSpawned(null);
     throw err;
   }
 }
 
 /**
- * Starts an isolated `language_server.exe` process with fail-closed doorstop verification,
- * loopback `mcp_config.json` provisioning, ephemeral port bind-probe (with up to 3 retries),
- * `GetAuthStatus` readiness polling, and post-launch `doorstop.log` verification.
+ * Starts an isolated `language_server.exe` process with fail-closed 17-mod doorstop
+ * verification, private per-spawn `--config_dir` (`mcp_config.json`), `<isolatedHome>/owner.lock`
+ * durable home locking (with stale dead-PID reclamation and ephemeral contention fallback),
+ * up to 4 launch attempts (`1 + 3` retries), `GetAuthStatus` readiness polling, post-launch
+ * `doorstop.log` verification, and a synchronous `process.once('exit')` cleanup safety net.
  */
 export async function startLanguageServer(
   options: StartLanguageServerOptions,
@@ -755,6 +1137,7 @@ export async function startLanguageServer(
   validateMcpInputs(options.mcpUrl, options.mcpToken);
 
   const config = resolveConfig(options.config);
+  const hasCustomEnv = options.env !== undefined;
   const baseEnv = options.env ?? process.env;
   const spawnFn = options.spawnImpl ?? spawn;
   const allocatePort = options.allocatePortImpl ?? allocateEphemeralPort;
@@ -765,14 +1148,46 @@ export async function startLanguageServer(
   // 1. Fail-closed Doorstop preflight (no bypass path).
   const initialPreflight = assertDoorstopReady(config, baseEnv);
 
-  // 2. Prepare isolated --gemini_dir & write <isolatedHome>/antigravity/mcp_config.json.
-  const isolatedSetup = prepareIsolatedHome(
-    config.isolatedHome,
-    options.mcpUrl,
-    options.mcpToken,
-  );
-  const childEnv = buildLanguageServerEnv(baseEnv);
+  // 2. Acquire durable `<isolatedHome>/owner.lock` (or ephemeral fallback) + private `--config_dir`.
+  const isolation = prepareSpawnIsolation({
+    config,
+    baseEnv,
+    hasCustomEnv,
+    mcpUrl: options.mcpUrl,
+    mcpToken: options.mcpToken,
+  });
 
+  let activeChild: ChildProcess | null = null;
+  let cleanedUp = false;
+  let exitHookAttached = false;
+
+  const runIdempotentCleanupSync = (): void => {
+    if (cleanedUp) {
+      return;
+    }
+    cleanedUp = true;
+    cleanupSpawnIsolationSync(isolation);
+  };
+
+  const detachProcessExitHook = (): void => {
+    if (!exitHookAttached) {
+      return;
+    }
+    exitHookAttached = false;
+    process.off('exit', onProcessExit);
+  };
+
+  const onProcessExit = (): void => {
+    detachProcessExitHook();
+    terminateProcessTreeSync(activeChild);
+    activeChild = null;
+    runIdempotentCleanupSync();
+  };
+
+  process.once('exit', onProcessExit);
+  exitHookAttached = true;
+
+  const childEnv = buildLanguageServerEnv(baseEnv);
   let launched: { child: ChildProcess; baseUrl: string; csrfToken: string } | undefined;
 
   try {
@@ -804,10 +1219,14 @@ export async function startLanguageServer(
           port,
           csrfToken,
           mcpToken: options.mcpToken,
-          isolatedHome: isolatedSetup.isolatedHome,
+          geminiDir: isolation.geminiDir,
+          configDir: isolation.perSpawnConfigDir,
           config,
           childEnv,
           spawnFn,
+          onChildSpawned: (spawned) => {
+            activeChild = spawned;
+          },
           pollIntervalMs,
           shutdownTimeoutMs,
           signal: options.signal,
@@ -842,11 +1261,15 @@ export async function startLanguageServer(
       );
     }
   } catch (err) {
-    cleanupIsolatedHome(isolatedSetup);
+    activeChild = null;
+    detachProcessExitHook();
+    runIdempotentCleanupSync();
     throw err;
   }
 
   const { child, baseUrl, csrfToken } = launched;
+  activeChild = child;
+
   const exitListeners = new Set<ServerExitCallback>();
   let disposing = false;
   let disposePromise: Promise<void> | undefined;
@@ -857,6 +1280,10 @@ export async function startLanguageServer(
       return;
     }
     unexpectedExit = { code, signal: sig };
+    activeChild = null;
+    detachProcessExitHook();
+    runIdempotentCleanupSync();
+
     for (const listener of [...exitListeners]) {
       try {
         listener(code, sig);
@@ -878,6 +1305,9 @@ export async function startLanguageServer(
   return {
     baseUrl,
     csrfToken,
+    ...(isolation.persistentHomeDir !== undefined
+      ? { persistentHomeDir: isolation.persistentHomeDir }
+      : {}),
     onExit(cb: ServerExitCallback): void {
       if (disposing) {
         return;
@@ -907,7 +1337,9 @@ export async function startLanguageServer(
         try {
           await terminateProcessTree(child, shutdownTimeoutMs);
         } finally {
-          cleanupIsolatedHome(isolatedSetup);
+          activeChild = null;
+          detachProcessExitHook();
+          runIdempotentCleanupSync();
         }
       })();
       return disposePromise;

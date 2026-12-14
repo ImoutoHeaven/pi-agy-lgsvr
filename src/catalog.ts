@@ -1,20 +1,18 @@
 /// <reference types="node" />
 
 /**
- * L2 Model Catalog & Quota snapshot (Spec §2.2, §3.7, §3.8).
+ * L2 Live Model Catalog & TTL Quota Cache (Spec §2.2, §3.7).
  *
  * Exclusive owner of `GetAvailableModels({})`:
  * - Parses live model inventory, 1M context windows, max output tokens, capabilities,
  *   and real-time quota snapshots from `language_server.exe`
- * - Maps `CatalogModel[]` to Pi 1.9.1 `ProviderModelConfig[]`
+ * - Caches live catalog snapshots with a 120s TTL (`ModelCatalogCache`, starts `null`,
+ *   zero static placeholder models)
  * - Formats `/agy-lgsvr quota` summaries
- * - Provides static fallback placeholder models prior to server startup / `refreshModels`
  *
- * Strictly L2: runtime dependencies are limited to `./types.ts` and `./connect-client.ts`.
+ * Strictly L2: depends only on `./types.ts` and `./connect-client.ts`.
  */
 
-import type { ThinkingLevelMap } from '@earendil-works/pi-ai';
-import type { ProviderModelConfig } from '@earendil-works/pi-coding-agent';
 import type { ConnectClient } from './connect-client.ts';
 import { DEFAULT_CONFIG } from './types.ts';
 import type { CatalogModel, ModelQuotaInfo, WireAvailableModel } from './types.ts';
@@ -31,41 +29,6 @@ const UNSUPPORTED_MODEL_ENUMS: ReadonlySet<string> = new Set([
   'MODEL_UNSPECIFIED',
   'MODEL_UNKNOWN',
 ]);
-
-/**
- * Built-in static placeholder models used before `language_server.exe` starts
- * or before Pi invokes `refreshModels`.
- */
-export const FALLBACK_CATALOG_MODELS: readonly CatalogModel[] = Object.freeze([
-  Object.freeze({
-    id: 'gemini-3-flash',
-    modelEnum: 'MODEL_PLACEHOLDER_M18',
-    name: 'Gemini 3 Flash',
-    contextWindow: 1_048_576,
-    maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS,
-    supportsImages: true,
-    supportsThinking: true,
-  }),
-  Object.freeze({
-    id: 'claude-opus-5-5-high',
-    modelEnum: 'MODEL_PLACEHOLDER_M402',
-    name: 'Claude Opus 5.5 High',
-    contextWindow: 1_048_576,
-    maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS,
-    supportsImages: true,
-    supportsThinking: true,
-  }),
-]);
-
-/**
- * Returns mutable shallow copies of the built-in fallback catalog models.
- */
-export function getFallbackCatalogModels(): CatalogModel[] {
-  return FALLBACK_CATALOG_MODELS.map((model) => ({
-    ...model,
-    ...(model.quota ? { quota: { ...model.quota } } : {}),
-  }));
-}
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -210,53 +173,6 @@ export async function fetchModelCatalog(
   return catalog;
 }
 
-function buildThinkingLevelMap(model: CatalogModel): ThinkingLevelMap | undefined {
-  if (!model.supportsThinking) {
-    return undefined;
-  }
-  return {
-    minimal: 'minimal',
-    low: 'low',
-    medium: 'medium',
-    high: 'high',
-  };
-}
-
-/**
- * Maps internal `CatalogModel` entries to Pi 1.9.1 `ProviderModelConfig` entries.
- * Note: Pi's `maxTokens` field represents maximum output tokens (Spec §3.8).
- */
-export function toProviderModelConfigs(models: readonly CatalogModel[]): ProviderModelConfig[] {
-  return models.map((model): ProviderModelConfig => {
-    const contextWindow =
-      Number.isFinite(model.contextWindow) && model.contextWindow >= MIN_VALID_CONTEXT_WINDOW
-        ? Math.floor(model.contextWindow)
-        : DEFAULT_CONTEXT_WINDOW;
-    const rawMaxOut =
-      Number.isFinite(model.maxOutputTokens) && model.maxOutputTokens > 0
-        ? Math.floor(model.maxOutputTokens)
-        : DEFAULT_MAX_OUTPUT_TOKENS;
-    const maxTokens = Math.min(rawMaxOut, contextWindow);
-    const thinkingLevelMap = buildThinkingLevelMap(model);
-
-    return {
-      id: model.id,
-      name: model.name,
-      input: model.supportsImages ? ['text', 'image'] : ['text'],
-      reasoning: model.supportsThinking,
-      ...(thinkingLevelMap !== undefined ? { thinkingLevelMap } : {}),
-      cost: {
-        input: 0,
-        output: 0,
-        cacheRead: 0,
-        cacheWrite: 0,
-      },
-      contextWindow,
-      maxTokens,
-    };
-  });
-}
-
 /**
  * Formats live model quota information for the `/agy-lgsvr quota` command.
  */
@@ -295,6 +211,7 @@ export interface ModelCatalogCacheOptions {
 
 /**
  * Lightweight TTL cache for live model catalog & quota snapshots (Spec §3.7).
+ * Starts empty (`null`) with zero static placeholder models.
  */
 export class ModelCatalogCache {
   readonly #ttlMs: number;
@@ -337,7 +254,9 @@ export class ModelCatalogCache {
   }
 
   findModel(idOrEnum: string): CatalogModel | undefined {
-    const source = this.#models ?? FALLBACK_CATALOG_MODELS;
-    return source.find((m) => m.id === idOrEnum || m.modelEnum === idOrEnum);
+    if (this.#models === null) {
+      return undefined;
+    }
+    return this.#models.find((m) => m.id === idOrEnum || m.modelEnum === idOrEnum);
   }
 }

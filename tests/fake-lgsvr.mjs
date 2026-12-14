@@ -2,6 +2,13 @@ import { randomBytes } from 'node:crypto';
 import * as http from 'node:http';
 
 const SERVICE_PREFIX = '/exa.language_server_pb.LanguageServerService/';
+const DEFAULT_TRAJECTORY_PAGE_SIZE = 256;
+
+const NON_TERMINAL_STEP_STATUSES = new Set([
+  'CORTEX_STEP_STATUS_GENERATING',
+  'CORTEX_STEP_STATUS_PENDING',
+  'CORTEX_STEP_STATUS_RUNNING',
+]);
 
 export const DEFAULT_FAKE_MODELS = {
   'gemini-3-flash': {
@@ -42,6 +49,67 @@ export const DEFAULT_FAKE_MODELS = {
     },
   },
 };
+
+/**
+ * Creates a shareable durable trajectory store that can be passed across multiple
+ * `createFakeLgsvr({ trajectoryStore })` instances to simulate `language_server.exe`
+ * SQLite `.db` persistence across server crashes and restarts.
+ */
+export function createTrajectoryStore() {
+  return {
+    cascades: new Map(),
+    nextSeq: 0,
+  };
+}
+
+function resolveStoreHandle(rawStore) {
+  if (!rawStore) {
+    return null;
+  }
+  if (rawStore instanceof Map) {
+    return {
+      map: rawStore,
+      bumpSeq(currentSeq) {
+        let maxSeq = currentSeq;
+        for (const id of rawStore.keys()) {
+          const match = /^fake-cascade-(\d+)$/.exec(String(id));
+          if (match) {
+            maxSeq = Math.max(maxSeq, Number(match[1]));
+          }
+        }
+        return maxSeq + 1;
+      },
+      recordSeq() {
+        // Map-only store derives sequence from keys.
+      },
+    };
+  }
+  if (typeof rawStore === 'object') {
+    if (!(rawStore.cascades instanceof Map)) {
+      rawStore.cascades = new Map();
+    }
+    if (!Number.isInteger(rawStore.nextSeq) || rawStore.nextSeq < 0) {
+      rawStore.nextSeq = 0;
+    }
+    for (const id of rawStore.cascades.keys()) {
+      const match = /^fake-cascade-(\d+)$/.exec(String(id));
+      if (match) {
+        rawStore.nextSeq = Math.max(rawStore.nextSeq, Number(match[1]));
+      }
+    }
+    return {
+      map: rawStore.cascades,
+      bumpSeq(currentSeq) {
+        rawStore.nextSeq = Math.max(rawStore.nextSeq, currentSeq) + 1;
+        return rawStore.nextSeq;
+      },
+      recordSeq(seq) {
+        rawStore.nextSeq = Math.max(rawStore.nextSeq, seq);
+      },
+    };
+  }
+  return null;
+}
 
 export function encodeConnectFrame(flags, payloadObj) {
   const payload = Buffer.from(JSON.stringify(payloadObj ?? {}), 'utf8');
@@ -95,6 +163,7 @@ function sleep(ms, signal) {
       signal?.removeEventListener('abort', onAbort);
       resolve();
     }, ms);
+    timer.unref();
     signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
@@ -223,53 +292,168 @@ export function postMcpRpc(mcpUrl, mcpToken, rpcBody, options = {}) {
   });
 }
 
+function sliceMetadataUpToStep(cascade, maxStepIndex) {
+  const meta = cascade.generatorMetadata ?? [];
+  const stepIndices = cascade.metaStepIndices ?? [];
+  if (stepIndices.length === meta.length) {
+    const nextMeta = [];
+    const nextIndices = [];
+    for (let i = 0; i < meta.length; i++) {
+      if (stepIndices[i] <= maxStepIndex) {
+        nextMeta.push(structuredClone(meta[i]));
+        nextIndices.push(stepIndices[i]);
+      }
+    }
+    return { nextMeta, nextIndices };
+  }
+
+  // Fallback when tests manually mutated cascade.generatorMetadata directly:
+  // align count with surviving PLANNER_RESPONSE steps up to maxStepIndex.
+  let survivingPlanners = 0;
+  for (let i = 0; i <= maxStepIndex && i < cascade.steps.length; i++) {
+    if (cascade.steps[i]?.type === 'CORTEX_STEP_TYPE_PLANNER_RESPONSE') {
+      survivingPlanners += 1;
+    }
+  }
+  const nextMeta = structuredClone(meta.slice(0, survivingPlanners));
+  const nextIndices = nextMeta.map((_, idx) => Math.min(idx, Math.max(0, maxStepIndex)));
+  return { nextMeta, nextIndices };
+}
+
 /**
  * Creates a programmable 100% offline fake LanguageServerService Connect-RPC server
- * bound to `127.0.0.1:0`, capable of making real loopback HTTP/SSE MCP calls back to
- * `McpBridge`.
+ * bound to `127.0.0.1:0`, aligned with real `language_server.exe` binary wire contracts:
+ * - 256-step `GetCascadeTrajectorySteps` clamping + `stepOffset`
+ * - Strict `0 <= stepIndex < steps.length - 1` `RevertToCascadeStep` bounds + non-terminal rejection
+ * - 0-based inclusive `ForkConversation` returning `{ newCascadeId, forkedAtStepIndex }`
+ * - `RefreshMcpServers({ shallow: true, serverName: 'host' })` in-place reload vs non-shallow skip
+ * - Concurrent multi-cascade SSE streaming & `_meta["antigravity.google/conversation_id"]` MCP calls
+ * - Optional shared `trajectoryStore` / `exportTrajectories` / `importTrajectories` across restarts
  */
 export async function createFakeLgsvr(options = {}) {
   const csrfToken = options.csrfToken ?? randomBytes(16).toString('hex');
   const mcpUrl = options.mcpUrl ?? null;
   const mcpToken = options.mcpToken ?? null;
+  const trajectoryPageSize = options.trajectoryPageSize ?? DEFAULT_TRAJECTORY_PAGE_SIZE;
+  const requireForkAtTurnBoundary = options.requireForkAtTurnBoundary ?? true;
   let hasValidAuth = options.hasValidAuth ?? true;
   let modelsMap = structuredClone(options.models ?? DEFAULT_FAKE_MODELS);
   let failRevert = options.failRevert ?? false;
   let failFork = options.failFork ?? false;
   const sendInitialIdle = options.sendInitialIdle ?? true;
 
+  const store = resolveStoreHandle(options.trajectoryStore);
+
   const rpcLog = [];
+  const refreshCalls = [];
   const mcpCallLog = [];
   let mcpTools = [];
+  let hostMcpLoaded = false;
+  let mcpInitialized = false;
   let mcpRpcId = 1;
   let cascadeSeq = 0;
 
-  /** @type {Map<string, { cascadeId: string, model: string, steps: any[], generatorMetadata: any[], subscribers: Set<http.ServerResponse>, activeAbort: AbortController | null }>} */
+  /**
+   * @type {Map<string, {
+   *   cascadeId: string,
+   *   model: string,
+   *   steps: any[],
+   *   generatorMetadata: any[],
+   *   metaStepIndices: number[],
+   *   subscribers: Set<http.ServerResponse>,
+   *   activeAbort: AbortController | null,
+   * }>}
+   */
   const cascades = new Map();
+
+  if (store) {
+    for (const [id, persisted] of store.map.entries()) {
+      const match = /^fake-cascade-(\d+)$/.exec(String(id));
+      if (match) {
+        cascadeSeq = Math.max(cascadeSeq, Number(match[1]));
+      }
+      const steps = structuredClone(persisted.steps ?? []);
+      const generatorMetadata = structuredClone(persisted.generatorMetadata ?? []);
+      const metaStepIndices = Array.isArray(persisted.metaStepIndices)
+        ? [...persisted.metaStepIndices]
+        : generatorMetadata.map(() => Math.max(0, steps.length - 1));
+      cascades.set(id, {
+        cascadeId: id,
+        model: persisted.model ?? '',
+        steps,
+        generatorMetadata,
+        metaStepIndices,
+        subscribers: new Set(),
+        activeAbort: null,
+      });
+    }
+    store.recordSeq(cascadeSeq);
+  }
+
   const scenarioQueue = [];
+  const cascadeScenarioQueues = new Map();
   let scenarioHandler = options.scenarioHandler ?? null;
 
   const exitListeners = new Set();
   let exited = false;
   let closed = false;
 
+  function persistCascade(cascade) {
+    if (!store) return;
+    store.map.set(cascade.cascadeId, {
+      cascadeId: cascade.cascadeId,
+      model: cascade.model,
+      steps: structuredClone(cascade.steps),
+      generatorMetadata: structuredClone(cascade.generatorMetadata),
+      metaStepIndices: [...cascade.metaStepIndices],
+    });
+  }
+
+  function deletePersistedCascade(cascadeId) {
+    if (!store) return;
+    store.map.delete(cascadeId);
+  }
+
+  function allocateCascadeId() {
+    if (store) {
+      cascadeSeq = store.bumpSeq(cascadeSeq);
+    } else {
+      cascadeSeq += 1;
+    }
+    return `fake-cascade-${cascadeSeq}`;
+  }
+
+  function appendUsageEntry(cascade, usage, stepIdx = Math.max(0, cascade.steps.length - 1)) {
+    cascade.generatorMetadata.push({
+      chatModel: { usage: structuredClone(usage) },
+    });
+    cascade.metaStepIndices.push(stepIdx);
+    persistCascade(cascade);
+  }
+
   async function syncMcpToolsFromBridge() {
     if (!mcpUrl || !mcpToken) return;
-    await postMcpRpc(mcpUrl, mcpToken, {
-      jsonrpc: '2.0',
-      id: mcpRpcId++,
-      method: 'initialize',
-      params: { protocolVersion: '2025-03-26', clientInfo: { name: 'fake-lgsvr', version: '1.0' } },
-    });
-    await postMcpRpc(
-      mcpUrl,
-      mcpToken,
-      {
+    if (!mcpInitialized) {
+      await postMcpRpc(mcpUrl, mcpToken, {
         jsonrpc: '2.0',
-        method: 'notifications/initialized',
-      },
-      { expectNotification: true },
-    );
+        id: mcpRpcId++,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          clientInfo: { name: 'fake-lgsvr', version: '1.0' },
+        },
+      });
+      await postMcpRpc(
+        mcpUrl,
+        mcpToken,
+        {
+          jsonrpc: '2.0',
+          method: 'notifications/initialized',
+        },
+        { expectNotification: true },
+      );
+      mcpInitialized = true;
+    }
     const listRes = await postMcpRpc(mcpUrl, mcpToken, {
       jsonrpc: '2.0',
       id: mcpRpcId++,
@@ -277,14 +461,23 @@ export async function createFakeLgsvr(options = {}) {
       params: {},
     });
     mcpTools = listRes.jsonrpc?.result?.tools ?? [];
+    hostMcpLoaded = true;
+  }
+
+  async function ensureInitialHostMcpLoaded() {
+    if (!hostMcpLoaded && mcpUrl && mcpToken) {
+      await syncMcpToolsFromBridge();
+    }
   }
 
   async function invokeMcpTool(name, args, opts = {}) {
     if (!mcpUrl || !mcpToken) {
       throw new Error('fake-lgsvr has no mcpUrl/mcpToken configured');
     }
+    await ensureInitialHostMcpLoaded();
+
     const meta = {};
-    if (opts.conversationId !== undefined) {
+    if (!opts.omitConversationId) {
       meta['antigravity.google/conversation_id'] = opts.conversationId;
     }
     if (opts.progressToken !== undefined) {
@@ -306,12 +499,12 @@ export async function createFakeLgsvr(options = {}) {
       {
         jsonrpc: '2.0',
         id: mcpRpcId++,
-        method: 'tools/call',
         params: {
           name,
           arguments: args ?? {},
           ...(Object.keys(meta).length > 0 ? { _meta: meta } : {}),
         },
+        method: 'tools/call',
       },
       { signal: opts.signal },
     );
@@ -333,12 +526,14 @@ export async function createFakeLgsvr(options = {}) {
     }
   }
 
-  function endStreamsForCascade(cascade, errorObj) {
-    const endFrame = encodeConnectFrame(0x02, errorObj ? { error: errorObj } : {});
+  function endStreamsForCascade(cascade, errorObj, rawDrop = false) {
+    const endFrame = rawDrop ? null : encodeConnectFrame(0x02, errorObj ? { error: errorObj } : {});
     for (const sub of [...cascade.subscribers]) {
       cascade.subscribers.delete(sub);
       if (!sub.writableEnded && !sub.destroyed) {
-        sub.write(endFrame);
+        if (endFrame) {
+          sub.write(endFrame);
+        }
         sub.end();
       }
     }
@@ -347,6 +542,7 @@ export async function createFakeLgsvr(options = {}) {
   async function executeDefaultScenario(cascade, requestBody, scenario, signal) {
     const emitStep = (stepIndex, stepObj, status = 'CASCADE_RUN_STATUS_RUNNING') => {
       cascade.steps[stepIndex] = structuredClone(stepObj);
+      persistCascade(cascade);
       pushUpdateToCascade(cascade, {
         status,
         mainTrajectoryUpdate: {
@@ -361,6 +557,12 @@ export async function createFakeLgsvr(options = {}) {
     if (scenario.streamError) {
       if (scenario.delayMs) await sleep(scenario.delayMs, signal);
       endStreamsForCascade(cascade, scenario.streamError);
+      return;
+    }
+
+    if (scenario.prematureStreamClose) {
+      if (scenario.delayMs) await sleep(scenario.delayMs, signal);
+      endStreamsForCascade(cascade, undefined, true);
       return;
     }
 
@@ -383,11 +585,51 @@ export async function createFakeLgsvr(options = {}) {
         status: 'CORTEX_STEP_STATUS_ERROR',
         errorMessage: {
           error: {
-            userErrorMessage: scenario.errorStep.message ?? 'Fake error',
+            ...(scenario.errorStep.userErrorMessage !== undefined ||
+            scenario.errorStep.message !== undefined
+              ? {
+                  userErrorMessage:
+                    scenario.errorStep.userErrorMessage ??
+                    scenario.errorStep.message ??
+                    'Fake error',
+                }
+              : {}),
+            ...(scenario.errorStep.shortError !== undefined
+              ? { shortError: scenario.errorStep.shortError }
+              : {}),
+            ...(scenario.errorStep.fullError !== undefined
+              ? { fullError: scenario.errorStep.fullError }
+              : {}),
             errorCode: scenario.errorStep.code ?? 'INTERNAL',
           },
+          ...(scenario.errorStep.detailMessage !== undefined
+            ? { message: scenario.errorStep.detailMessage }
+            : {}),
         },
       });
+      return;
+    }
+
+    if (scenario.emptyOutput) {
+      const plannerIdx = cascade.steps.length;
+      emitStep(plannerIdx, {
+        type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+        status: 'CORTEX_STEP_STATUS_DONE',
+        plannerResponse: { response: '' },
+      });
+      appendUsageEntry(
+        cascade,
+        scenario.usage ?? {
+          inputTokens: 100,
+          outputTokens: 0,
+          cacheReadTokens: 0,
+          cacheCreationTokens: 0,
+        },
+        plannerIdx,
+      );
+      if (!signal.aborted) {
+        pushUpdateToCascade(cascade, { status: 'CASCADE_RUN_STATUS_IDLE' });
+      }
       return;
     }
 
@@ -433,6 +675,10 @@ export async function createFakeLgsvr(options = {}) {
         },
       });
 
+      if (scenario.preToolUsage) {
+        appendUsageEntry(cascade, scenario.preToolUsage, plannerIdx);
+      }
+
       // Pre-create MCP_TOOL steps as PENDING for all batches
       const stepIndexByCall = new Map();
       for (const tc of allPlannedCalls) {
@@ -458,7 +704,6 @@ export async function createFakeLgsvr(options = {}) {
       for (const batch of scenario.toolBatches) {
         if (signal.aborted) return;
 
-        // Mark batch steps RUNNING
         for (const tc of batch) {
           const idx = stepIndexByCall.get(tc);
           emitStep(idx, {
@@ -475,15 +720,14 @@ export async function createFakeLgsvr(options = {}) {
           });
         }
 
-        // Fire real HTTP/SSE MCP tools/call requests in parallel
         const batchResults = await Promise.all(
           batch.map(async (tc) => {
-            const convId =
-              tc.conversationIdOverride !== undefined
-                ? tc.conversationIdOverride
-                : cascade.cascadeId;
+            const convId = Object.prototype.hasOwnProperty.call(tc, 'conversationIdOverride')
+              ? tc.conversationIdOverride
+              : cascade.cascadeId;
             const mcpRes = await invokeMcpTool(tc.name, tc.args ?? {}, {
               conversationId: convId,
+              omitConversationId: Boolean(tc.omitConversationId),
               progressToken: tc.progressToken,
               signal,
             });
@@ -518,6 +762,13 @@ export async function createFakeLgsvr(options = {}) {
       }
 
       if (signal.aborted) return;
+
+      if (scenario.settleSilentlyAfterTools) {
+        if (!signal.aborted) {
+          pushUpdateToCascade(cascade, { status: 'CASCADE_RUN_STATUS_IDLE' });
+        }
+        return;
+      }
 
       // Post-tool planner response
       const finalPlannerIdx = cascade.steps.length;
@@ -554,6 +805,17 @@ export async function createFakeLgsvr(options = {}) {
           ...(scenario.stopReason ? { stopReason: scenario.stopReason } : {}),
         },
       });
+
+      appendUsageEntry(
+        cascade,
+        scenario.usage ?? {
+          inputTokens: 100,
+          outputTokens: 25,
+          cacheReadTokens: 0,
+          cacheCreationTokens: 0,
+        },
+        finalPlannerIdx,
+      );
     } else {
       // Simple text / thinking response
       const plannerIdx = cascade.steps.length;
@@ -590,28 +852,33 @@ export async function createFakeLgsvr(options = {}) {
           ...(scenario.stopReason ? { stopReason: scenario.stopReason } : {}),
         },
       });
-    }
 
-    if (scenario.usage) {
-      cascade.generatorMetadata.push({
-        chatModel: { usage: scenario.usage },
-      });
-    } else {
-      cascade.generatorMetadata.push({
-        chatModel: {
-          usage: {
-            inputTokens: 100,
-            outputTokens: 25,
-            cacheReadTokens: 0,
-            cacheCreationTokens: 0,
-          },
+      appendUsageEntry(
+        cascade,
+        scenario.usage ?? {
+          inputTokens: 100,
+          outputTokens: 25,
+          cacheReadTokens: 0,
+          cacheCreationTokens: 0,
         },
-      });
+        plannerIdx,
+      );
     }
 
     if (!signal.aborted) {
       pushUpdateToCascade(cascade, { status: 'CASCADE_RUN_STATUS_IDLE' });
     }
+  }
+
+  function dequeueScenarioFor(cascadeId) {
+    const perCascade = cascadeScenarioQueues.get(cascadeId);
+    if (perCascade && perCascade.length > 0) {
+      return perCascade.shift();
+    }
+    if (scenarioQueue.length > 0) {
+      return scenarioQueue.shift();
+    }
+    return null;
   }
 
   function runCascadeTurn(cascade, requestBody) {
@@ -621,13 +888,16 @@ export async function createFakeLgsvr(options = {}) {
     const abortController = new AbortController();
     cascade.activeAbort = abortController;
 
-    const nextScenario = scenarioQueue.length > 0 ? scenarioQueue.shift() : null;
+    const nextScenario = dequeueScenarioFor(cascade.cascadeId);
 
     const ctx = {
       cascadeId: cascade.cascadeId,
       cascade,
       request: requestBody,
       signal: abortController.signal,
+      get mcpTools() {
+        return mcpTools;
+      },
       pushUpdate: (update) => pushUpdateToCascade(cascade, update),
       endStream: (errorObj) => endStreamsForCascade(cascade, errorObj),
       callMcpTool: (name, args, opts) =>
@@ -639,18 +909,21 @@ export async function createFakeLgsvr(options = {}) {
       appendStep: (step) => {
         const idx = cascade.steps.length;
         cascade.steps.push(structuredClone(step));
+        persistCascade(cascade);
         return idx;
       },
       updateStep: (idx, step) => {
         cascade.steps[idx] = structuredClone(step);
+        persistCascade(cascade);
       },
-      addUsage: (usage) => {
-        cascade.generatorMetadata.push({ chatModel: { usage } });
+      addUsage: (usage, stepIdx) => {
+        appendUsageEntry(cascade, usage, stepIdx);
       },
     };
 
     const runner = async () => {
       try {
+        await ensureInitialHostMcpLoaded();
         if (typeof nextScenario === 'function') {
           await nextScenario(ctx);
         } else if (nextScenario !== null) {
@@ -775,22 +1048,40 @@ export async function createFakeLgsvr(options = {}) {
         }
 
         case 'RefreshMcpServers': {
-          await syncMcpToolsFromBridge();
+          const shallow = body.shallow === true;
+          const serverName = body.serverName;
+          const targetsHost = serverName === undefined || serverName === '' || serverName === 'host';
+          let reloaded = false;
+
+          if (targetsHost && (!hostMcpLoaded || shallow)) {
+            await syncMcpToolsFromBridge();
+            reloaded = true;
+          }
+
+          refreshCalls.push({
+            shallow,
+            serverName,
+            reloaded,
+            timestamp: Date.now(),
+          });
+
           sendConnectJson(res, 200, {});
           return;
         }
 
         case 'StartCascade': {
-          cascadeSeq += 1;
-          const cascadeId = `fake-cascade-${cascadeSeq}`;
-          cascades.set(cascadeId, {
+          const cascadeId = allocateCascadeId();
+          const record = {
             cascadeId,
             model: body.requestedModel ?? '',
             steps: [],
             generatorMetadata: [],
+            metaStepIndices: [],
             subscribers: new Set(),
             activeAbort: null,
-          });
+          };
+          cascades.set(cascadeId, record);
+          persistCascade(record);
           sendConnectJson(res, 200, { cascadeId });
           return;
         }
@@ -818,7 +1109,25 @@ export async function createFakeLgsvr(options = {}) {
             });
             return;
           }
-          sendConnectJson(res, 200, { steps: structuredClone(cascade.steps) });
+
+          let offset = 0;
+          if (body.stepOffset !== undefined) {
+            if (
+              typeof body.stepOffset !== 'number' ||
+              !Number.isInteger(body.stepOffset) ||
+              body.stepOffset < 0
+            ) {
+              sendConnectJson(res, 400, {
+                code: 'invalid_argument',
+                message: `Invalid stepOffset: ${String(body.stepOffset)}`,
+              });
+              return;
+            }
+            offset = body.stepOffset;
+          }
+
+          const slice = cascade.steps.slice(offset, offset + trajectoryPageSize);
+          sendConnectJson(res, 200, { steps: structuredClone(slice) });
           return;
         }
 
@@ -863,15 +1172,38 @@ export async function createFakeLgsvr(options = {}) {
             });
             return;
           }
-          const stepIndex = Number(body.stepIndex ?? 0);
-          if (!Number.isInteger(stepIndex) || stepIndex < 0 || stepIndex > cascade.steps.length) {
+
+          const stepIndex = body.stepIndex ?? 0;
+          if (
+            typeof stepIndex !== 'number' ||
+            !Number.isInteger(stepIndex) ||
+            stepIndex < 0 ||
+            stepIndex >= cascade.steps.length - 1
+          ) {
             sendConnectJson(res, 400, {
               code: 'invalid_argument',
-              message: `Invalid stepIndex: ${stepIndex}`,
+              message: `step_index out of bounds: ${String(stepIndex)} (steps=${cascade.steps.length})`,
             });
             return;
           }
-          cascade.steps = cascade.steps.slice(0, stepIndex);
+
+          for (let i = stepIndex + 1; i < cascade.steps.length; i++) {
+            const removedStatus = cascade.steps[i]?.status;
+            if (NON_TERMINAL_STEP_STATUSES.has(removedStatus)) {
+              sendConnectJson(res, 412, {
+                code: 'failed_precondition',
+                message: `cannot revert non-terminal step at index ${i} (status=${String(removedStatus)})`,
+              });
+              return;
+            }
+          }
+
+          const { nextMeta, nextIndices } = sliceMetadataUpToStep(cascade, stepIndex);
+          cascade.steps = cascade.steps.slice(0, stepIndex + 1);
+          cascade.generatorMetadata = nextMeta;
+          cascade.metaStepIndices = nextIndices;
+          persistCascade(cascade);
+
           sendConnectJson(res, 200, {});
           return;
         }
@@ -892,25 +1224,56 @@ export async function createFakeLgsvr(options = {}) {
             });
             return;
           }
-          const forkAt = Number(body.forkAtStepIndex ?? 0);
-          if (!Number.isInteger(forkAt) || forkAt < 0 || forkAt > source.steps.length) {
+
+          const forkAt = body.forkAtStepIndex;
+          if (
+            typeof forkAt !== 'number' ||
+            !Number.isInteger(forkAt) ||
+            forkAt < 0 ||
+            forkAt >= source.steps.length
+          ) {
             sendConnectJson(res, 400, {
               code: 'invalid_argument',
-              message: `Invalid forkAtStepIndex: ${forkAt}`,
+              message: `fork_at_step_index out of bounds: ${String(forkAt)} (steps=${source.steps.length})`,
             });
             return;
           }
-          cascadeSeq += 1;
-          const newCascadeId = `fake-cascade-${cascadeSeq}`;
-          cascades.set(newCascadeId, {
+
+          if (requireForkAtTurnBoundary) {
+            const targetStep = source.steps[forkAt];
+            const nextStep = forkAt + 1 < source.steps.length ? source.steps[forkAt + 1] : null;
+            const validBoundary =
+              targetStep &&
+              targetStep.type !== 'CORTEX_STEP_TYPE_USER_INPUT' &&
+              targetStep.status === 'CORTEX_STEP_STATUS_DONE' &&
+              (nextStep === null || nextStep.type === 'CORTEX_STEP_TYPE_USER_INPUT');
+            if (!validBoundary) {
+              sendConnectJson(res, 412, {
+                code: 'failed_precondition',
+                message: `forkAtStepIndex ${forkAt} is not a completed turn boundary`,
+              });
+              return;
+            }
+          }
+
+          const newCascadeId = allocateCascadeId();
+          const { nextMeta, nextIndices } = sliceMetadataUpToStep(source, forkAt);
+          const forkedRecord = {
             cascadeId: newCascadeId,
             model: source.model,
-            steps: structuredClone(source.steps.slice(0, forkAt)),
-            generatorMetadata: structuredClone(source.generatorMetadata),
+            steps: structuredClone(source.steps.slice(0, forkAt + 1)),
+            generatorMetadata: nextMeta,
+            metaStepIndices: nextIndices,
             subscribers: new Set(),
             activeAbort: null,
+          };
+          cascades.set(newCascadeId, forkedRecord);
+          persistCascade(forkedRecord);
+
+          sendConnectJson(res, 200, {
+            newCascadeId,
+            forkedAtStepIndex: forkAt,
           });
-          sendConnectJson(res, 200, { cascadeId: newCascadeId });
           return;
         }
 
@@ -921,6 +1284,7 @@ export async function createFakeLgsvr(options = {}) {
             endStreamsForCascade(cascade);
             cascades.delete(body.cascadeId);
           }
+          deletePersistedCascade(body.cascadeId);
           sendConnectJson(res, 200, {});
           return;
         }
@@ -952,6 +1316,65 @@ export async function createFakeLgsvr(options = {}) {
   const addr = server.address();
   const baseUrl = `http://127.0.0.1:${addr.port}`;
 
+  function seedSteps(cascadeId, steps, seedOptions = {}) {
+    const existing = cascades.get(cascadeId);
+    const clonedSteps = structuredClone(steps ?? []);
+    const clonedMeta = structuredClone(
+      seedOptions.generatorMetadata ?? existing?.generatorMetadata ?? [],
+    );
+    const metaStepIndices = Array.isArray(seedOptions.metaStepIndices)
+      ? [...seedOptions.metaStepIndices]
+      : clonedMeta.map(() => Math.max(0, clonedSteps.length - 1));
+    const record = {
+      cascadeId,
+      model: seedOptions.model ?? existing?.model ?? 'MODEL_PLACEHOLDER_M18',
+      steps: clonedSteps,
+      generatorMetadata: clonedMeta,
+      metaStepIndices,
+      subscribers: existing?.subscribers ?? new Set(),
+      activeAbort: existing?.activeAbort ?? null,
+    };
+    cascades.set(cascadeId, record);
+    const match = /^fake-cascade-(\d+)$/.exec(String(cascadeId));
+    if (match) {
+      cascadeSeq = Math.max(cascadeSeq, Number(match[1]));
+      store?.recordSeq(cascadeSeq);
+    }
+    persistCascade(record);
+    return record;
+  }
+
+  function exportTrajectories() {
+    const snapshot = {};
+    for (const [id, cascade] of cascades.entries()) {
+      snapshot[id] = {
+        cascadeId: cascade.cascadeId,
+        model: cascade.model,
+        steps: structuredClone(cascade.steps),
+        generatorMetadata: structuredClone(cascade.generatorMetadata),
+        metaStepIndices: [...cascade.metaStepIndices],
+      };
+    }
+    return { cascadeSeq, cascades: snapshot };
+  }
+
+  function importTrajectories(snapshot) {
+    if (!snapshot || typeof snapshot !== 'object') return;
+    if (Number.isInteger(snapshot.cascadeSeq) && snapshot.cascadeSeq > cascadeSeq) {
+      cascadeSeq = snapshot.cascadeSeq;
+      store?.recordSeq(cascadeSeq);
+    }
+    const entries = snapshot.cascades ?? snapshot;
+    for (const [id, data] of Object.entries(entries)) {
+      if (!data || typeof data !== 'object') continue;
+      seedSteps(id, data.steps ?? [], {
+        model: data.model,
+        generatorMetadata: data.generatorMetadata ?? [],
+        metaStepIndices: data.metaStepIndices,
+      });
+    }
+  }
+
   async function close() {
     if (closed) return;
     closed = true;
@@ -978,10 +1401,13 @@ export async function createFakeLgsvr(options = {}) {
     }
   }
 
-  function toServerHandle() {
+  function toServerHandle(handleOptions = {}) {
     return {
       baseUrl,
       csrfToken,
+      ...(handleOptions.persistentHomeDir !== undefined
+        ? { persistentHomeDir: handleOptions.persistentHomeDir }
+        : {}),
       onExit(cb) {
         exitListeners.add(cb);
       },
@@ -996,10 +1422,14 @@ export async function createFakeLgsvr(options = {}) {
     baseUrl,
     csrfToken,
     rpcLog,
+    refreshCalls,
     mcpCallLog,
     cascades,
     get mcpTools() {
       return mcpTools;
+    },
+    get hostMcpLoaded() {
+      return hostMcpLoaded;
     },
     setModels(nextModels) {
       modelsMap = structuredClone(nextModels);
@@ -1016,9 +1446,20 @@ export async function createFakeLgsvr(options = {}) {
     enqueueScenario(scenario) {
       scenarioQueue.push(scenario);
     },
+    enqueueScenarioForCascade(cascadeId, scenario) {
+      let queue = cascadeScenarioQueues.get(cascadeId);
+      if (!queue) {
+        queue = [];
+        cascadeScenarioQueues.set(cascadeId, queue);
+      }
+      queue.push(scenario);
+    },
     setScenarioHandler(fn) {
       scenarioHandler = fn;
     },
+    seedSteps,
+    exportTrajectories,
+    importTrajectories,
     simulateExit,
     toServerHandle,
     close,

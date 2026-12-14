@@ -1,23 +1,25 @@
 /// <reference types="node" />
 
 /**
- * L2 single-turn state machine & deadlock-free batch parking coordinator.
+ * L2 single-turn state machine, batch parking coordinator, stream filter,
+ * occupancy usage calculator, and error classifier (Spec §3.5).
  *
  * Owns one active Cascade turn (its live `StreamAgentStateUpdates` stream and
  * suspended `parkedCalls` across Pi's tool-execution yield/resume cycle).
  *
  * Strictly L2: depends only on `./types.ts`, `./connect-client.ts`, and Node
- * built-in modules. Never imports `./mcp-bridge.ts`.
+ * built-in modules. Zero `./mcp-bridge.ts` imports, zero `@earendil-works/*`
+ * imports, and zero awareness of L3 synthetic tool routing.
  */
 
 import { randomUUID } from 'node:crypto';
-import { redactSecrets } from './connect-client.ts';
+import { fetchTrajectoryStepsFrom } from './connect-client.ts';
 import type {
   ConnectCallOptions,
   ConnectClient,
   ConnectStreamOptions,
 } from './connect-client.ts';
-import { DEFAULT_CONFIG, LgsvrError } from './types.ts';
+import { DEFAULT_CONFIG, LgsvrError, redactSecrets } from './types.ts';
 import type {
   ActiveTurnHandle,
   CascadeMediaItem,
@@ -33,6 +35,10 @@ import type {
   TurnUsage,
 } from './types.ts';
 
+const SYSTEM_MESSAGE_MARKER = 'The following is a <SYSTEM_MESSAGE>';
+const SYSTEM_MESSAGE_CLOSE = '</SYSTEM_MESSAGE>';
+const MAX_SYSTEM_MESSAGE_HOLDBACK_BYTES = 8_192;
+
 export type TurnCoordinatorClient = Pick<
   ConnectClient,
   | 'sendUserCascadeMessage'
@@ -46,7 +52,8 @@ export interface TurnCoordinatorOptions {
   client: TurnCoordinatorClient;
   cascadeId: string;
   baselineStepCount: number;
-  preToolPrefixKeys?: readonly string[];
+  baselineMetaCount?: number;
+  expectedPreToolPrefixKeys?: readonly string[];
   microSettleMs?: number;
   cancelTimeoutMs?: number;
   subscriberId?: string;
@@ -59,9 +66,26 @@ export interface StartTurnParams {
   signal?: AbortSignal;
 }
 
+export interface CascadeErrorInput {
+  errorCode?: string | number;
+  httpStatus?: number;
+  userErrorMessage?: string;
+  shortError?: string;
+  fullError?: string;
+  message?: string;
+  fallbackCode?: LgsvrErrorCode;
+  cause?: unknown;
+}
+
 interface EmittedLengths {
   text: number;
   thinking: number;
+  releasedMarkerOffsets: Set<number>;
+}
+
+interface PendingShortCircuit {
+  name: string;
+  canonicalArgs: string;
 }
 
 interface UncorrelatedCall {
@@ -121,30 +145,45 @@ function canonicalizeArgumentsJson(argumentsJson: string | undefined): string {
 
 function parseTokenCount(raw: number | string | undefined): number {
   if (typeof raw === 'number') {
-    return Number.isFinite(raw) && raw > 0 ? raw : 0;
+    return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
   }
   if (typeof raw === 'string' && raw.trim().length > 0) {
     const parsed = Number(raw);
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+    return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
   }
   return 0;
 }
 
-function aggregateUsage(usages: readonly CortexStepUsage[]): TurnUsage {
-  let input = 0;
+/**
+ * Computes per-turn usage from a turn's new usage entries (Spec §3.5 item 4):
+ * - Prompt occupancy (`input`, `cacheRead`, `cacheWrite`) comes from the FINAL
+ *   entry in the turn slice (preventing O(N^2) cumulative inflation).
+ * - Generated tokens (`output`, `thinkingOutput`) sum across all entries in the slice.
+ */
+export function computeTurnUsage(usages: readonly CortexStepUsage[]): TurnUsage {
+  if (usages.length === 0) {
+    return {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 0,
+    };
+  }
+
+  const finalEntry = usages[usages.length - 1]!;
+  const input = parseTokenCount(finalEntry.inputTokens);
+  const cacheRead = parseTokenCount(finalEntry.cacheReadTokens);
+  const cacheWrite = parseTokenCount(finalEntry.cacheCreationTokens);
+
   let output = 0;
-  let cacheRead = 0;
-  let cacheWrite = 0;
   let thinkingOutput = 0;
 
   for (const u of usages) {
-    input += parseTokenCount(u.inputTokens);
     const directOutput = parseTokenCount(u.outputTokens);
     const thinking = parseTokenCount(u.thinkingOutputTokens);
     const responseOut = parseTokenCount(u.responseOutputTokens);
     output += directOutput > 0 ? directOutput : responseOut + thinking;
-    cacheRead += parseTokenCount(u.cacheReadTokens);
-    cacheWrite += parseTokenCount(u.cacheCreationTokens);
     thinkingOutput += thinking;
   }
 
@@ -153,6 +192,108 @@ function aggregateUsage(usages: readonly CortexStepUsage[]): TurnUsage {
     return { input, output, cacheRead, cacheWrite, thinkingOutput, totalTokens };
   }
   return { input, output, cacheRead, cacheWrite, totalTokens };
+}
+
+/**
+ * Strips regurgitated `The following is a <SYSTEM_MESSAGE>...</SYSTEM_MESSAGE>[ \t]*(?:\r?\n)?`
+ * blocks starting only at index `0` or immediately after `\n` (never consuming an
+ * already-emitted preceding `\n`), holding back incomplete markers up to `8 KiB`
+ * while `!isDone`.
+ */
+export function stripSystemMessageRegurgitation(
+  rawText: string,
+  isDone: boolean,
+  releasedMarkerOffsets?: Set<number>,
+): string {
+  if (rawText.length === 0) {
+    return '';
+  }
+
+  let out = '';
+  let pos = 0;
+
+  while (pos < rawText.length) {
+    const atLineStart = pos === 0 || rawText.charCodeAt(pos - 1) === 0x0a;
+
+    // Only strip at index 0 or immediately after '\n', and never retroactively
+    // strip a marker offset that was already released verbatim after exceeding 8 KiB unclosed.
+    if (atLineStart && releasedMarkerOffsets?.has(pos) !== true) {
+      const remaining = rawText.length - pos;
+
+      if (remaining < SYSTEM_MESSAGE_MARKER.length) {
+        const tail = rawText.slice(pos);
+        if (SYSTEM_MESSAGE_MARKER.startsWith(tail)) {
+          if (!isDone) {
+            break;
+          }
+          out += tail;
+          break;
+        }
+      } else if (rawText.startsWith(SYSTEM_MESSAGE_MARKER, pos)) {
+        const closeIdx = rawText.indexOf(
+          SYSTEM_MESSAGE_CLOSE,
+          pos + SYSTEM_MESSAGE_MARKER.length,
+        );
+
+        if (closeIdx === -1) {
+          const unclosed = rawText.slice(pos);
+          if (
+            !isDone &&
+            Buffer.byteLength(unclosed, 'utf8') <= MAX_SYSTEM_MESSAGE_HOLDBACK_BYTES
+          ) {
+            break;
+          }
+          // Exceeded 8 KiB holdback cap (or step reached DONE unclosed): record so
+          // subsequent frames never retroactively strip already-emitted text.
+          releasedMarkerOffsets?.add(pos);
+        } else {
+          let afterClose = closeIdx + SYSTEM_MESSAGE_CLOSE.length;
+          while (afterClose < rawText.length) {
+            const ch = rawText.charCodeAt(afterClose);
+            if (ch === 0x20 || ch === 0x09) {
+              afterClose += 1;
+            } else {
+              break;
+            }
+          }
+
+          // Wait one frame at buffer end while !isDone in case trailing spaces or \r?\n follow.
+          if (!isDone && afterClose === rawText.length) {
+            break;
+          }
+
+          if (afterClose < rawText.length && rawText.charCodeAt(afterClose) === 0x0d) {
+            if (!isDone && afterClose + 1 === rawText.length) {
+              break;
+            }
+            pos =
+              afterClose + 1 < rawText.length && rawText.charCodeAt(afterClose + 1) === 0x0a
+                ? afterClose + 2
+                : afterClose;
+            continue;
+          }
+
+          if (afterClose < rawText.length && rawText.charCodeAt(afterClose) === 0x0a) {
+            pos = afterClose + 1;
+            continue;
+          }
+
+          pos = afterClose;
+          continue;
+        }
+      }
+    }
+
+    const nextNewline = rawText.indexOf('\n', pos);
+    if (nextNewline === -1) {
+      out += rawText.slice(pos);
+      break;
+    }
+    out += rawText.slice(pos, nextNewline + 1);
+    pos = nextNewline + 1;
+  }
+
+  return out;
 }
 
 function mapStopReason(raw: string | undefined): 'stop' | 'length' {
@@ -166,46 +307,343 @@ function mapStopReason(raw: string | undefined): 'stop' | 'length' {
   return 'stop';
 }
 
-function mapStepErrorCode(rawCode: string | number | undefined): LgsvrErrorCode {
-  if (typeof rawCode !== 'string') {
-    return 'internal';
-  }
-  const upper = rawCode.trim().toUpperCase();
-  if (upper.includes('UNAUTHENTICATED') || upper.includes('PERMISSION_DENIED')) {
-    return 'unauthenticated';
-  }
-  if (upper.includes('INVALID_ARGUMENT') || upper.includes('OUT_OF_RANGE')) {
-    return 'invalid_argument';
-  }
-  if (upper.includes('FAILED_PRECONDITION') || upper.includes('NOT_FOUND')) {
-    return 'failed_precondition';
-  }
-  if (upper.includes('RESOURCE_EXHAUSTED') || upper.includes('QUOTA')) {
-    return 'resource_exhausted';
-  }
-  if (upper.includes('UNAVAILABLE') || upper.includes('DEADLINE_EXCEEDED')) {
-    return 'unavailable';
-  }
-  if (upper.includes('CANCELED') || upper.includes('CANCELLED')) {
-    return 'canceled';
-  }
-  return 'internal';
+function isTerminalMcpStatus(status: string | undefined): boolean {
+  return (
+    status === 'CORTEX_STEP_STATUS_DONE' ||
+    status === 'CORTEX_STEP_STATUS_ERROR' ||
+    status === 'CORTEX_STEP_STATUS_CANCELED'
+  );
 }
 
-function toLgsvrError(err: unknown, fallbackCode: LgsvrErrorCode = 'internal'): LgsvrError {
-  if (err instanceof LgsvrError) {
-    return err;
+interface ParsedErrorCodes {
+  grpcCode?: number;
+  httpStatus?: number;
+  upperCode?: string;
+}
+
+function parseErrorCodes(
+  rawCode: string | number | undefined,
+  explicitHttpStatus: number | undefined,
+): ParsedErrorCodes {
+  let grpcCode: number | undefined;
+  let httpStatus = explicitHttpStatus;
+  let upperCode: string | undefined;
+
+  if (typeof rawCode === 'number' && Number.isFinite(rawCode)) {
+    const n = Math.trunc(rawCode);
+    if (n >= 100 && n <= 599) {
+      httpStatus = httpStatus ?? n;
+    } else if (n >= 0 && n <= 16) {
+      grpcCode = n;
+    }
+  } else if (typeof rawCode === 'string') {
+    const trimmed = rawCode.trim();
+    if (trimmed.length > 0) {
+      if (/^\d+$/.test(trimmed)) {
+        const n = Number(trimmed);
+        if (n >= 100 && n <= 599) {
+          httpStatus = httpStatus ?? n;
+        } else if (n >= 0 && n <= 16) {
+          grpcCode = n;
+        }
+      } else {
+        upperCode = trimmed.toUpperCase();
+      }
+    }
   }
-  const message = err instanceof Error ? err.message : String(err);
-  return new LgsvrError(fallbackCode, redactSecrets(message), { cause: err });
+
+  return { grpcCode, httpStatus, upperCode };
+}
+
+const EXPLICIT_CONTEXT_OVERFLOW_RE =
+  /context[_ ](?:window|length|size|limit)|model_context_window_exceeded|prompt (?:is )?too long|prompt exceeds max|request_too_large|decoded body exceeds \d+ bytes|input (?:is )?too long for requested model|input (?:length|token count).*?exceeds|input \(\d+ tokens\) is longer than|maximum (?:context|prompt|allowed input) length|reduce the length of the messages|exceeded model token limit|token limit exceeded|too large for model with \d+ maximum context|range of input length should be|tokens to keep from the initial prompt is greater than/i;
+
+const THROTTLE_WORDING_RE =
+  /\b(?:(?:user)?rate[ _-]?limit(?:ed|ing|s|exceeded)?|too many requests|throttl(?:ed|ing)|(?:requests?|tokens?|queries) per (?:minute|second|hour|day)|rpm|rps|tpm|qps|slow[ _-]?down|rate increased too quickly)\b/i;
+
+const HARD_QUOTA_RE =
+  /\b(?:insufficient_quota|out of budget|billing|payment required|credit balance|available balance|upgrade your plan|plan limit|GoUsageLimitError|FreeUsageLimitError)\b|subscription_sharing_[a-z_]*limit_exceeded|(?:monthly|daily|weekly|today'?s)\s+(?:[\w.-]+\s+){0,6}?(?:allowance|limit|quota)\b|is not available on the [\w\s.-]+ plan\b|remaining[_ ]?fraction["']?\s*[:=]\s*0(?:\.0+)?\b|(?:resets?|retry|try again)\s+(?:in|after)\s+\d+\s*(?:h|hr|hrs|hours?|d|days?)\b|"code"\s*:\s*"?1308(?![0-9])/i;
+
+const GENERIC_QUOTA_EXHAUSTED_RE =
+  /\b(?:quota exceeded|exhausted your quota|quota has been exhausted|usage limit (?:reached|exceeded)|quota limit (?:reached|exceeded))\b/i;
+
+const SHORT_RETRY_HINT_RE =
+  /retry[-_ ]?after[:=\s]+(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|sec|secs|seconds?)?\b|(?:retry|try again)\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|sec|secs|seconds?)\b|\b(?:per[ _-]?(?:minute|second)|rpm|rps|tpm|qps|burst|slow[ _-]?down|rate increased too quickly|too many concurrent)\b/i;
+
+const TRANSIENT_RATE_LIMIT_RE =
+  /\b(?:429|(?:user)?rate[ _-]?limit(?:ed|ing|s|exceeded)?|too many requests|throttl(?:ed|ing)|(?:requests?|tokens?|queries) per (?:minute|second)|slow[ _-]?down|rate increased too quickly|admission ceiling)\b/i;
+
+const TRANSIENT_UNAVAILABLE_RE =
+  /\b(?:overloaded|model is at capacity|at capacity|server_busy|servers are currently busy|currently experiencing high demand|service (?:is )?(?:temporarily )?unavailable|provider (?:is )?temporarily unavailable|temporarily unavailable|deadline[ _-]?exceeded|timed? out|timeout|ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|EPIPE|ENOTFOUND|EAI_AGAIN|socket hang up|socket connection was closed|connection (?:reset|closed|lost|refused)|other side closed|reset before headers|stream (?:was interrupted|disconnected|ended before)|http\/?2 stream failed|http2 request did not get a response|upstream (?:error|request failed|sse stream failed|stream_read_error|connect)|unable to forward upstream|fetch failed)\b/i;
+
+const AUTH_FAILURE_RE =
+  /\b(?:unauthenticated|unauthorized|permission[ _-]?denied|invalid[ _-]?(?:api[ _-]?key|credentials?|auth|oauth|access[ _-]?token)|expired[ _-]?(?:token|credentials?|oauth)|login required|not logged in)\b/i;
+
+function hasShortRetryHint(text: string): boolean {
+  const match = SHORT_RETRY_HINT_RE.exec(text);
+  if (!match) {
+    return false;
+  }
+  const rawVal = match[1] ?? match[3];
+  const rawUnit = (match[2] ?? match[4] ?? 's').toLowerCase();
+  if (rawVal === undefined) {
+    return true;
+  }
+  const num = Number(rawVal);
+  if (!Number.isFinite(num) || num < 0) {
+    return false;
+  }
+  const seconds = rawUnit.startsWith('ms') || rawUnit.startsWith('millisecond') ? num / 1000 : num;
+  return seconds <= 300;
+}
+
+function withNormalizedPrefix(prefix: string, detail: string): string {
+  if (detail.toLowerCase().startsWith(prefix.toLowerCase())) {
+    return detail;
+  }
+  return `${prefix} ${detail}`;
+}
+
+/**
+ * Classifies Cascade error steps and Connect/transport failures into Spec §3.5
+ * error categories with canonical L0 secret redaction.
+ */
+export function classifyCascadeError(input: CascadeErrorInput | unknown): LgsvrError {
+  if (input instanceof LgsvrError) {
+    if (
+      input.code === 'canceled' ||
+      input.code === 'protocol_error' ||
+      input.code === 'doorstop_misconfigured'
+    ) {
+      return new LgsvrError(input.code, redactSecrets(input.message), {
+        httpStatus: input.httpStatus,
+        retryable: false,
+        cause: input.cause,
+      });
+    }
+    if (
+      input.code === 'unavailable' &&
+      input.message === 'provider stopped with: malformed_response'
+    ) {
+      return input;
+    }
+    return classifyCascadeError({
+      httpStatus: input.httpStatus,
+      message: input.message,
+      fallbackCode: input.code,
+      cause: input,
+    });
+  }
+
+  const normalized: CascadeErrorInput =
+    input !== null && typeof input === 'object' && ! (input instanceof Error)
+      ? (input as CascadeErrorInput)
+      : {
+          message: input instanceof Error ? input.message : String(input),
+          cause: input,
+        };
+
+  const candidates = [
+    normalized.userErrorMessage,
+    normalized.shortError,
+    normalized.message,
+    normalized.fullError,
+  ]
+    .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+    .map((s) => redactSecrets(s.trim()));
+
+  const primaryDetail = candidates[0] ?? 'Cascade reported an error';
+  const { grpcCode, httpStatus, upperCode } = parseErrorCodes(
+    normalized.errorCode,
+    normalized.httpStatus,
+  );
+
+  const combinedParts = [...candidates];
+  if (upperCode !== undefined) {
+    combinedParts.push(redactSecrets(upperCode));
+  }
+  const combined = combinedParts.join(' | ');
+  const fallback = normalized.fallbackCode;
+
+  // 0. Canceled
+  if (
+    grpcCode === 1 ||
+    httpStatus === 499 ||
+    upperCode?.includes('CANCELED') === true ||
+    upperCode?.includes('CANCELLED') === true ||
+    fallback === 'canceled'
+  ) {
+    return new LgsvrError('canceled', primaryDetail, {
+      httpStatus,
+      retryable: false,
+      cause: normalized.cause,
+    });
+  }
+
+  // 1. Context Window Overflow -> invalid_argument (non-retryable, triggers Pi compaction)
+  const isThrottled = THROTTLE_WORDING_RE.test(combined);
+  const isOverflow =
+    httpStatus === 413 ||
+    EXPLICIT_CONTEXT_OVERFLOW_RE.test(combined) ||
+    (!isThrottled && /\btoo many tokens\b/i.test(combined));
+  if (isOverflow) {
+    return new LgsvrError(
+      'invalid_argument',
+      withNormalizedPrefix('context window exceeded:', primaryDetail),
+      {
+        httpStatus,
+        retryable: false,
+        cause: normalized.cause,
+      },
+    );
+  }
+
+  // 2. Hard Quota / Plan / Billing Exhaustion -> resource_exhausted (non-retryable)
+  const shortRetry = hasShortRetryHint(combined);
+  const explicitHardQuota = HARD_QUOTA_RE.test(combined);
+  const genericQuotaOnly =
+    GENERIC_QUOTA_EXHAUSTED_RE.test(combined) &&
+    !shortRetry &&
+    !TRANSIENT_RATE_LIMIT_RE.test(combined);
+
+  if (explicitHardQuota || genericQuotaOnly) {
+    return new LgsvrError(
+      'resource_exhausted',
+      withNormalizedPrefix('quota exceeded:', primaryDetail),
+      {
+        httpStatus,
+        retryable: false,
+        cause: normalized.cause,
+      },
+    );
+  }
+
+  // 3. Transient Rate Limit (429 / RESOURCE_EXHAUSTED / HTTP 403 per-minute burst throttle)
+  const isResourceExhaustedCode =
+    grpcCode === 8 ||
+    httpStatus === 429 ||
+    upperCode?.includes('RESOURCE_EXHAUSTED') === true ||
+    upperCode?.includes('RATE_LIMIT') === true ||
+    upperCode?.includes('QUOTA') === true ||
+    fallback === 'resource_exhausted';
+
+  if (
+    isResourceExhaustedCode ||
+    TRANSIENT_RATE_LIMIT_RE.test(combined) ||
+    (GENERIC_QUOTA_EXHAUSTED_RE.test(combined) && shortRetry)
+  ) {
+    return new LgsvrError(
+      'resource_exhausted',
+      withNormalizedPrefix('429 rate limit exceeded:', primaryDetail),
+      {
+        httpStatus: httpStatus ?? 429,
+        retryable: true,
+        cause: normalized.cause,
+      },
+    );
+  }
+
+  const hasExplicitAuthSignal =
+    grpcCode === 16 ||
+    grpcCode === 7 ||
+    httpStatus === 401 ||
+    httpStatus === 403 ||
+    upperCode?.includes('UNAUTHENTICATED') === true ||
+    upperCode?.includes('PERMISSION_DENIED') === true ||
+    AUTH_FAILURE_RE.test(combined);
+
+  // 4. Transient Upstream / Capacity / Transport (5xx / Overload / Network)
+  const isTransientHttp =
+    httpStatus !== undefined &&
+    (httpStatus === 408 ||
+      httpStatus === 500 ||
+      httpStatus === 502 ||
+      httpStatus === 503 ||
+      httpStatus === 504 ||
+      httpStatus === 520 ||
+      httpStatus === 524 ||
+      httpStatus === 525 ||
+      httpStatus === 529);
+
+  if (
+    grpcCode === 14 ||
+    grpcCode === 4 ||
+    isTransientHttp ||
+    upperCode?.includes('UNAVAILABLE') === true ||
+    upperCode?.includes('DEADLINE_EXCEEDED') === true ||
+    upperCode?.includes('OVERLOADED') === true ||
+    (!hasExplicitAuthSignal &&
+      (fallback === 'unavailable' || TRANSIENT_UNAVAILABLE_RE.test(combined)))
+  ) {
+    return new LgsvrError(
+      'unavailable',
+      withNormalizedPrefix('503 service unavailable:', primaryDetail),
+      {
+        httpStatus,
+        retryable: true,
+        cause: normalized.cause,
+      },
+    );
+  }
+
+  // 5. Auth / Permission (401 / 403 / gRPC 16 / 7)
+  if (hasExplicitAuthSignal || fallback === 'unauthenticated') {
+    return new LgsvrError('unauthenticated', primaryDetail, {
+      httpStatus,
+      retryable: false,
+      cause: normalized.cause,
+    });
+  }
+
+  // 6. Remaining non-retryable permanent errors
+  let permanentCode: LgsvrErrorCode = fallback ?? 'internal';
+  if (
+    grpcCode === 3 ||
+    grpcCode === 11 ||
+    httpStatus === 400 ||
+    upperCode?.includes('INVALID_ARGUMENT') === true ||
+    upperCode?.includes('OUT_OF_RANGE') === true
+  ) {
+    permanentCode = 'invalid_argument';
+  } else if (
+    grpcCode === 5 ||
+    grpcCode === 9 ||
+    grpcCode === 10 ||
+    httpStatus === 404 ||
+    httpStatus === 409 ||
+    httpStatus === 412 ||
+    upperCode?.includes('FAILED_PRECONDITION') === true ||
+    upperCode?.includes('NOT_FOUND') === true ||
+    upperCode?.includes('ABORTED') === true
+  ) {
+    permanentCode = 'failed_precondition';
+  } else if (grpcCode === 2 || upperCode === 'UNKNOWN') {
+    permanentCode = 'unknown';
+  } else if (
+    grpcCode === 13 ||
+    grpcCode === 12 ||
+    grpcCode === 15 ||
+    upperCode?.includes('INTERNAL') === true ||
+    upperCode?.includes('UNIMPLEMENTED') === true ||
+    upperCode?.includes('DATA_LOSS') === true
+  ) {
+    permanentCode = 'internal';
+  }
+
+  return new LgsvrError(permanentCode, primaryDetail, {
+    httpStatus,
+    retryable: false,
+    cause: normalized.cause,
+  });
 }
 
 export class TurnCoordinator implements ActiveTurnHandle {
   readonly cascadeId: string;
-  readonly preToolPrefixKeys: readonly string[];
+  expectedPreToolPrefixKeys: string[];
 
   readonly #client: TurnCoordinatorClient;
   readonly #baselineStepCount: number;
+  readonly #baselineMetaCount: number;
   readonly #microSettleMs: number;
   readonly #cancelTimeoutMs: number;
   readonly #subscriberId: string;
@@ -213,22 +651,29 @@ export class TurnCoordinator implements ActiveTurnHandle {
   // Per-step state tables (Spec §3.5)
   readonly #emittedLengthsByStep = new Map<number, EmittedLengths>();
   readonly #mcpStepStatusByIndex = new Map<number, string>();
+  readonly #retiredMcpStepIndices = new Set<number>();
   #activePlannerStepIndex = -1;
   #plannerResponseDone = false;
   #activePlannerPopulatedTools = false;
   #remainingExpectedToolCalls: CortexToolCall[] = [];
+  #pendingShortCircuitedCalls: PendingShortCircuit[] = [];
+  #shortCircuitedInBatchCount = 0;
   #lastStopReason: 'stop' | 'length' = 'stop';
 
   // Turn lifecycle & stream state
   #started = false;
   #sawTurnActivity = false;
+  #phaseSubstantiveOutput = false;
   #pendingIdle = false;
   #settlingIdle = false;
   #terminated = false;
   #canceled = false;
   #cancelPromise: Promise<void> | null = null;
+  #cancelRpcAbortController: AbortController | null = null;
   #streamAbortController: AbortController | null = null;
   #streamGenerator: AsyncGenerator<StreamAgentStateUpdatesResponse, void, undefined> | null = null;
+  #resolveStreamOpen: (() => void) | null = null;
+  #streamOpened = false;
   #fallbackCallSeq = 0;
 
   // Dual-connection tool call parking state
@@ -245,7 +690,10 @@ export class TurnCoordinator implements ActiveTurnHandle {
     this.#client = options.client;
     this.cascadeId = options.cascadeId;
     this.#baselineStepCount = Math.max(0, Math.floor(options.baselineStepCount));
-    this.preToolPrefixKeys = options.preToolPrefixKeys ? [...options.preToolPrefixKeys] : [];
+    this.#baselineMetaCount = Math.max(0, Math.floor(options.baselineMetaCount ?? 0));
+    this.expectedPreToolPrefixKeys = options.expectedPreToolPrefixKeys
+      ? [...options.expectedPreToolPrefixKeys]
+      : [];
     this.#microSettleMs = options.microSettleMs ?? DEFAULT_CONFIG.microSettleMs;
     this.#cancelTimeoutMs = options.cancelTimeoutMs ?? DEFAULT_CONFIG.cancelTimeoutMs;
     this.#subscriberId = options.subscriberId ?? `lgsvr-${randomUUID()}`;
@@ -253,6 +701,10 @@ export class TurnCoordinator implements ActiveTurnHandle {
 
   get baselineStepCount(): number {
     return this.#baselineStepCount;
+  }
+
+  get baselineMetaCount(): number {
+    return this.#baselineMetaCount;
   }
 
   get parkedCallCount(): number {
@@ -271,11 +723,45 @@ export class TurnCoordinator implements ActiveTurnHandle {
     return this.#enqueueToolCall(name, args, signal);
   };
 
+  noteShortCircuitedToolCall(rawName: string, rawArgs: Record<string, unknown>): void {
+    if (this.#terminated || this.#canceled) {
+      return;
+    }
+
+    this.#sawTurnActivity = true;
+    this.#phaseSubstantiveOutput = true;
+    const canonicalArgs = stableCanonicalJson(rawArgs);
+
+    if (this.#plannerResponseDone) {
+      const matched = this.#findAndConsumeExpectedToolCall(rawName, canonicalArgs);
+      if (matched !== undefined) {
+        this.#shortCircuitedInBatchCount += 1;
+        if (
+          this.#remainingExpectedToolCalls.length === 0 &&
+          this.#arrivedCalls.length === 0 &&
+          this.#parkedCalls.size === 0
+        ) {
+          this.#plannerResponseDone = false;
+          this.#maybeSettlePendingIdle();
+        } else {
+          this.#evaluateYield('tool_call');
+        }
+      } else {
+        this.#pendingShortCircuitedCalls.push({ name: rawName, canonicalArgs });
+      }
+    } else {
+      this.#pendingShortCircuitedCalls.push({ name: rawName, canonicalArgs });
+    }
+  }
+
   async *start(params: StartTurnParams): AsyncGenerator<TurnEvent, void, undefined> {
     if (this.#started) {
-      throw new LgsvrError('failed_precondition', 'TurnCoordinator has already been started');
+      throw new LgsvrError('failed_precondition', 'TurnCoordinator has already been started', {
+        retryable: false,
+      });
     }
     this.#started = true;
+    this.#phaseSubstantiveOutput = false;
 
     if (this.#terminated || this.#canceled) {
       yield {
@@ -300,11 +786,20 @@ export class TurnCoordinator implements ActiveTurnHandle {
     const detachPhaseSignal = this.#attachPhaseSignal(params.signal);
 
     try {
-      // 1. Subscribe to StreamAgentStateUpdates BEFORE sending SendUserCascadeMessage
+      // 1. Open StreamAgentStateUpdates and await onOpen handshake BEFORE SendUserCascadeMessage
       this.#streamAbortController = new AbortController();
+      const openPromise = new Promise<void>((resolve) => {
+        this.#resolveStreamOpen = resolve;
+      });
+
       const streamOpts: ConnectStreamOptions = {
         signal: this.#streamAbortController.signal,
+        onOpen: () => {
+          this.#streamOpened = true;
+          this.#notifyStreamOpen();
+        },
       };
+
       const stream = this.#client.streamAgentStateUpdates(
         {
           conversationId: this.cascadeId,
@@ -314,10 +809,10 @@ export class TurnCoordinator implements ActiveTurnHandle {
       );
       this.#streamGenerator = stream;
 
-      // Kick off stream pump immediately so the Connect-RPC subscription request
-      // is dispatched before SendUserCascadeMessage is sent.
+      // Start pump synchronously so the async generator initiates the HTTP request,
+      // then await HTTP 2xx headers (`onOpen`) racing stream error/EOF/abort.
       this.#startStreamPump(stream);
-      await Promise.resolve();
+      await openPromise;
 
       if (this.#terminated) {
         yield* this.#drainPhaseEvents();
@@ -347,7 +842,7 @@ export class TurnCoordinator implements ActiveTurnHandle {
         );
       } catch (err) {
         if (!this.#terminated) {
-          this.#failTurn(toLgsvrError(err, 'unavailable'));
+          this.#failTurn(classifyCascadeError(err));
         }
         yield* this.#drainPhaseEvents();
         return;
@@ -356,6 +851,7 @@ export class TurnCoordinator implements ActiveTurnHandle {
       // 3. Drain events until tool_use yield, IDLE done, or error
       yield* this.#drainPhaseEvents();
     } finally {
+      this.#notifyStreamOpen();
       detachPhaseSignal();
     }
   }
@@ -365,13 +861,19 @@ export class TurnCoordinator implements ActiveTurnHandle {
     signal?: AbortSignal,
   ): AsyncGenerator<TurnEvent, void, undefined> {
     if (!this.#started) {
-      throw new LgsvrError('failed_precondition', 'TurnCoordinator has not been started');
+      throw new LgsvrError('failed_precondition', 'TurnCoordinator has not been started', {
+        retryable: false,
+      });
     }
     if (this.#terminated || this.#canceled) {
-      throw new LgsvrError('failed_precondition', 'Cannot resume a terminated turn');
+      throw new LgsvrError('failed_precondition', 'Cannot resume a terminated turn', {
+        retryable: false,
+      });
     }
     if (this.#parkedCalls.size === 0) {
-      throw new LgsvrError('failed_precondition', 'No parked tool calls to resume');
+      throw new LgsvrError('failed_precondition', 'No parked tool calls to resume', {
+        retryable: false,
+      });
     }
 
     // Validate all parked toolCallIds are provided before resolving any of them
@@ -385,6 +887,7 @@ export class TurnCoordinator implements ActiveTurnHandle {
       throw new LgsvrError(
         'invalid_argument',
         `Missing tool results for parked call IDs: ${missingIds.join(', ')}`,
+        { retryable: false },
       );
     }
 
@@ -403,9 +906,15 @@ export class TurnCoordinator implements ActiveTurnHandle {
     const detachPhaseSignal = this.#attachPhaseSignal(signal);
 
     try {
-      // Reset phase gate before resolving parked promises so subsequent events
-      // (including synchronous or immediate microtask arrivals) are captured cleanly.
+      // Reset phase gate and substantive-output flag before resolving parked promises
       this.#phaseDone = false;
+      this.#phaseSubstantiveOutput = false;
+
+      const resolvedBatchCount = this.#parkedCalls.size;
+      this.#retireResolvedMcpStepsOnResume(resolvedBatchCount);
+      if (this.#remainingExpectedToolCalls.length === 0 && this.#arrivedCalls.length === 0) {
+        this.#plannerResponseDone = false;
+      }
 
       // Resolve every parked call and decrement parkedCallCount
       const parkedEntries = Array.from(this.#parkedCalls.entries());
@@ -429,8 +938,11 @@ export class TurnCoordinator implements ActiveTurnHandle {
     }
   }
 
-  async cancel(): Promise<void> {
+  async cancel(options?: { skipRpc?: boolean }): Promise<void> {
     if (this.#canceled) {
+      if (options?.skipRpc === true && this.#cancelRpcAbortController !== null) {
+        this.#cancelRpcAbortController.abort();
+      }
       if (this.#cancelPromise !== null) {
         await this.#cancelPromise;
       }
@@ -440,8 +952,9 @@ export class TurnCoordinator implements ActiveTurnHandle {
     this.#canceled = true;
     this.#terminated = true;
 
-    // 1. Synchronously clear debounce timer
+    // 1. Synchronously clear debounce timer & unblock any pending onOpen await
     this.#clearMicroSettleTimer();
+    this.#notifyStreamOpen();
 
     // 2. Synchronously reject ALL parked and uncorrelated calls & zero parkedCallCount
     const cancelError = new LgsvrError('canceled', 'Turn canceled', { retryable: false });
@@ -457,7 +970,12 @@ export class TurnCoordinator implements ActiveTurnHandle {
       this.#wakeEventWaiter();
     }
 
-    // 5. Last: best-effort CancelCascadeInvocation with short timeout, swallowing errors
+    // 5. Last: best-effort CancelCascadeInvocation unless skipRpc === true (dead server)
+    if (options?.skipRpc === true) {
+      this.#cancelPromise = Promise.resolve();
+      return;
+    }
+
     this.#cancelPromise = this.#bestEffortCancelRpc();
     await this.#cancelPromise;
   }
@@ -465,6 +983,14 @@ export class TurnCoordinator implements ActiveTurnHandle {
   // -------------------------------------------------------------------------
   // Internal: Phase Consumer & Signal Handling
   // -------------------------------------------------------------------------
+
+  #notifyStreamOpen(): void {
+    const waiter = this.#resolveStreamOpen;
+    if (waiter !== null) {
+      this.#resolveStreamOpen = null;
+      waiter();
+    }
+  }
 
   #attachPhaseSignal(signal?: AbortSignal): () => void {
     if (!signal) {
@@ -525,9 +1051,19 @@ export class TurnCoordinator implements ActiveTurnHandle {
               new LgsvrError(
                 'protocol_error',
                 'StreamAgentStateUpdates ended unexpectedly before turn settled',
+                { retryable: false },
               ),
             );
             return;
+          }
+          if (!this.#streamOpened) {
+            // Fallback for minimal test stubs that yield frames without invoking opts.onOpen()
+            this.#streamOpened = true;
+            this.#notifyStreamOpen();
+            await Promise.resolve();
+            if (this.#terminated || this.#settlingIdle) {
+              return;
+            }
           }
           this.#handleStreamFrame(next.value);
         }
@@ -535,11 +1071,12 @@ export class TurnCoordinator implements ActiveTurnHandle {
         if (this.#terminated || this.#settlingIdle) {
           return;
         }
-        this.#failTurn(toLgsvrError(err, 'unavailable'));
+        this.#failTurn(classifyCascadeError(err));
+      } finally {
+        this.#notifyStreamOpen();
       }
     };
 
-    // Start synchronously up to the first `await stream.next()`
     void pump();
   }
 
@@ -611,61 +1148,125 @@ export class TurnCoordinator implements ActiveTurnHandle {
     }
   }
 
+  #emitPlannerDeltas(stepIndex: number, step: CortexStep, isDone: boolean): void {
+    const pr = step.plannerResponse;
+    if (!pr) {
+      return;
+    }
+
+    const emitted = this.#emittedLengthsByStep.get(stepIndex) ?? {
+      text: 0,
+      thinking: 0,
+      releasedMarkerOffsets: new Set<number>(),
+    };
+
+    const thinking = pr.thinking ?? '';
+    if (thinking.length < emitted.thinking) {
+      emitted.thinking = thinking.length;
+    }
+    if (thinking.length > emitted.thinking) {
+      const delta = thinking.slice(emitted.thinking);
+      emitted.thinking = thinking.length;
+      if (/\S/.test(delta)) {
+        this.#phaseSubstantiveOutput = true;
+      }
+      this.#pushEvent({ type: 'thinking_delta', delta });
+    }
+
+    const rawText = pr.response ?? pr.modifiedResponse ?? '';
+    const cleanedText = stripSystemMessageRegurgitation(
+      rawText,
+      isDone,
+      emitted.releasedMarkerOffsets,
+    );
+    if (cleanedText.length < emitted.text) {
+      emitted.text = cleanedText.length;
+    }
+    if (cleanedText.length > emitted.text) {
+      const delta = cleanedText.slice(emitted.text);
+      emitted.text = cleanedText.length;
+      if (/\S/.test(delta)) {
+        this.#phaseSubstantiveOutput = true;
+      }
+      this.#pushEvent({ type: 'text_delta', delta });
+    }
+
+    this.#emittedLengthsByStep.set(stepIndex, emitted);
+  }
+
   #processPlannerResponseStep(stepIndex: number, step: CortexStep): void {
-    // Only reset planner state when a strictly newer PLANNER_RESPONSE step arrives
+    // Only reset planner & MCP round state when a strictly newer PLANNER_RESPONSE arrives.
+    // Reset #shortCircuitedInBatchCount for the new round while keeping any pre-arrival
+    // #pendingShortCircuitedCalls queued for this incoming PLANNER_RESPONSE.
     if (stepIndex > this.#activePlannerStepIndex) {
+      for (const idx of this.#mcpStepStatusByIndex.keys()) {
+        this.#retiredMcpStepIndices.add(idx);
+      }
+      this.#mcpStepStatusByIndex.clear();
+      this.#shortCircuitedInBatchCount = 0;
+
       this.#activePlannerStepIndex = stepIndex;
       this.#plannerResponseDone = false;
       this.#activePlannerPopulatedTools = false;
       this.#remainingExpectedToolCalls = [];
     }
 
+    const isDone = step.status === 'CORTEX_STEP_STATUS_DONE';
+    this.#emitPlannerDeltas(stepIndex, step, isDone);
+
     const pr = step.plannerResponse;
-    if (pr) {
-      const emitted = this.#emittedLengthsByStep.get(stepIndex) ?? {
-        text: 0,
-        thinking: 0,
-      };
-
-      const thinking = pr.thinking ?? '';
-      if (thinking.length > emitted.thinking) {
-        const delta = thinking.slice(emitted.thinking);
-        emitted.thinking = thinking.length;
-        this.#pushEvent({ type: 'thinking_delta', delta });
-      }
-
-      const text = pr.response ?? pr.modifiedResponse ?? '';
-      if (text.length > emitted.text) {
-        const delta = text.slice(emitted.text);
-        emitted.text = text.length;
-        this.#pushEvent({ type: 'text_delta', delta });
-      }
-
-      this.#emittedLengthsByStep.set(stepIndex, emitted);
-
-      if (pr.stopReason !== undefined && stepIndex === this.#activePlannerStepIndex) {
-        this.#lastStopReason = mapStopReason(pr.stopReason);
-      }
+    if (pr?.stopReason !== undefined && stepIndex === this.#activePlannerStepIndex) {
+      this.#lastStopReason = mapStopReason(pr.stopReason);
     }
 
-    if (
-      stepIndex === this.#activePlannerStepIndex &&
-      step.status === 'CORTEX_STEP_STATUS_DONE'
-    ) {
+    if (stepIndex === this.#activePlannerStepIndex && isDone) {
       if (!this.#activePlannerPopulatedTools) {
+        const plannedCalls = pr?.toolCalls ?? [];
         this.#activePlannerPopulatedTools = true;
         this.#plannerResponseDone = true;
-        this.#remainingExpectedToolCalls = (pr?.toolCalls ?? []).map((tc) => ({
+        this.#remainingExpectedToolCalls = plannedCalls.map((tc) => ({
           id: tc.id,
           name: tc.name,
           argumentsJson: tc.argumentsJson,
         }));
-        this.#evaluateYield('planner_done');
+
+        if (this.#pendingShortCircuitedCalls.length > 0) {
+          const queued = this.#pendingShortCircuitedCalls.splice(
+            0,
+            this.#pendingShortCircuitedCalls.length,
+          );
+          for (const sc of queued) {
+            if (this.#findAndConsumeExpectedToolCall(sc.name, sc.canonicalArgs) !== undefined) {
+              this.#shortCircuitedInBatchCount += 1;
+            } else {
+              this.#pendingShortCircuitedCalls.push(sc);
+            }
+          }
+        }
+
+        if (
+          plannedCalls.length > 0 &&
+          this.#remainingExpectedToolCalls.length === 0 &&
+          this.#arrivedCalls.length === 0 &&
+          this.#parkedCalls.size === 0
+        ) {
+          this.#plannerResponseDone = false;
+          this.#maybeSettlePendingIdle();
+        } else {
+          this.#evaluateYield('planner_done');
+        }
       }
     }
   }
 
   #processMcpToolStep(stepIndex: number, step: CortexStep): void {
+    if (
+      this.#retiredMcpStepIndices.has(stepIndex) ||
+      (this.#activePlannerStepIndex >= 0 && stepIndex < this.#activePlannerStepIndex)
+    ) {
+      return;
+    }
+
     const prevStatus = this.#mcpStepStatusByIndex.get(stepIndex);
     const nextStatus = step.status ?? 'CORTEX_STEP_STATUS_UNSPECIFIED';
     this.#mcpStepStatusByIndex.set(stepIndex, nextStatus);
@@ -677,16 +1278,44 @@ export class TurnCoordinator implements ActiveTurnHandle {
     this.#evaluateYield(becameRunning ? 'mcp_running' : 'mcp_status');
   }
 
+  #retireResolvedMcpStepsOnResume(resolvedParkedCount: number): void {
+    let terminalCount = 0;
+    const runningIndices: number[] = [];
+
+    for (const [idx, status] of this.#mcpStepStatusByIndex.entries()) {
+      if (isTerminalMcpStatus(status)) {
+        terminalCount += 1;
+        this.#retiredMcpStepIndices.add(idx);
+        this.#mcpStepStatusByIndex.delete(idx);
+      } else if (status === 'CORTEX_STEP_STATUS_RUNNING') {
+        runningIndices.push(idx);
+      }
+    }
+
+    runningIndices.sort((a, b) => a - b);
+    const unretiredShortCircuits = Math.max(0, this.#shortCircuitedInBatchCount - terminalCount);
+    const toRetireRunning = resolvedParkedCount + unretiredShortCircuits;
+
+    for (let i = 0; i < runningIndices.length && i < toRetireRunning; i++) {
+      const idx = runningIndices[i]!;
+      this.#retiredMcpStepIndices.add(idx);
+      this.#mcpStepStatusByIndex.delete(idx);
+    }
+
+    this.#shortCircuitedInBatchCount = 0;
+  }
+
   #processErrorStep(step: CortexStep): void {
     const errObj = step.errorMessage?.error;
-    const rawMsg =
-      errObj?.userErrorMessage ||
-      errObj?.shortError ||
-      errObj?.fullError ||
-      step.errorMessage?.message ||
-      'Cascade reported an error step';
-    const code = mapStepErrorCode(errObj?.errorCode);
-    this.#failTurn(new LgsvrError(code, redactSecrets(rawMsg)));
+    this.#failTurn(
+      classifyCascadeError({
+        errorCode: errObj?.errorCode,
+        userErrorMessage: errObj?.userErrorMessage,
+        shortError: errObj?.shortError,
+        fullError: errObj?.fullError,
+        message: step.errorMessage?.message,
+      }),
+    );
   }
 
   // -------------------------------------------------------------------------
@@ -750,13 +1379,20 @@ export class TurnCoordinator implements ActiveTurnHandle {
   }
 
   #getRunningMcpCount(): number {
-    let count = 0;
+    let rawRunning = 0;
+    let terminalCount = 0;
     for (const status of this.#mcpStepStatusByIndex.values()) {
       if (status === 'CORTEX_STEP_STATUS_RUNNING') {
-        count += 1;
+        rawRunning += 1;
+      } else if (isTerminalMcpStatus(status)) {
+        terminalCount += 1;
       }
     }
-    return count;
+    if (rawRunning === 0) {
+      return 0;
+    }
+    const unresolvedShortCircuits = Math.max(0, this.#shortCircuitedInBatchCount - terminalCount);
+    return Math.max(0, rawRunning - unresolvedShortCircuits);
   }
 
   #evaluateYield(_trigger: 'tool_call' | 'planner_done' | 'mcp_running' | 'mcp_status'): void {
@@ -811,6 +1447,7 @@ export class TurnCoordinator implements ActiveTurnHandle {
       }
       this.#triggerToolBatchYield();
     }, this.#microSettleMs);
+    this.#microSettleTimer.unref();
   }
 
   #clearMicroSettleTimer(): void {
@@ -875,34 +1512,42 @@ export class TurnCoordinator implements ActiveTurnHandle {
       return;
     }
 
+    this.#phaseSubstantiveOutput = true;
     this.#pendingEvents.push({ type: 'tool_use', toolCalls: yieldedCalls });
     this.#phaseDone = true;
     this.#wakeEventWaiter();
   }
 
-  #correlateToolCallId(name: string, canonicalArgs: string): string {
-    // 1. Primary match: exact (name, stableCanonicalJson(args)) in FIFO order
+  #findAndConsumeExpectedToolCall(
+    name: string,
+    canonicalArgs: string,
+  ): CortexToolCall | undefined {
     let matchIdx = this.#remainingExpectedToolCalls.findIndex(
       (expected) =>
         expected.name === name &&
         canonicalizeArgumentsJson(expected.argumentsJson) === canonicalArgs,
     );
 
-    // 2. Fallback match: FIFO by tool name
     if (matchIdx === -1) {
       matchIdx = this.#remainingExpectedToolCalls.findIndex(
         (expected) => expected.name === name,
       );
     }
 
-    if (matchIdx !== -1) {
-      const [matched] = this.#remainingExpectedToolCalls.splice(matchIdx, 1);
-      if (matched && matched.id && !this.#parkedCalls.has(matched.id)) {
-        return matched.id;
-      }
+    if (matchIdx === -1) {
+      return undefined;
     }
 
-    // 3. Fallback stable generated ID
+    const [matched] = this.#remainingExpectedToolCalls.splice(matchIdx, 1);
+    return matched;
+  }
+
+  #correlateToolCallId(name: string, canonicalArgs: string): string {
+    const matched = this.#findAndConsumeExpectedToolCall(name, canonicalArgs);
+    if (matched && matched.id && !this.#parkedCalls.has(matched.id)) {
+      return matched.id;
+    }
+
     let fallbackId: string;
     do {
       this.#fallbackCallSeq += 1;
@@ -931,8 +1576,8 @@ export class TurnCoordinator implements ActiveTurnHandle {
 
   async #settleIdle(): Promise<void> {
     try {
-      const [stepsRes, metaRes] = await Promise.all([
-        this.#client.getCascadeTrajectorySteps({ cascadeId: this.cascadeId }),
+      const [newSteps, metaRes] = await Promise.all([
+        fetchTrajectoryStepsFrom(this.#client, this.cascadeId, this.#baselineStepCount),
         this.#client.getCascadeTrajectoryGeneratorMetadata({ cascadeId: this.cascadeId }),
       ]);
 
@@ -940,12 +1585,37 @@ export class TurnCoordinator implements ActiveTurnHandle {
         return;
       }
 
-      const steps = stepsRes.steps ?? [];
-      const finalStepCount = steps.length;
+      const finalStepCount = this.#baselineStepCount + newSteps.length;
+      const allMeta = metaRes.generatorMetadata ?? [];
+      const finalMetaCount = allMeta.length;
 
-      // Extract usage from generatorMetadata, falling back to step metadata if empty
+      // Flush any unstreamed final cleaned thinking/text using absolute step index
+      for (let j = 0; j < newSteps.length; j++) {
+        const step = newSteps[j];
+        if (step?.type !== 'CORTEX_STEP_TYPE_PLANNER_RESPONSE') {
+          continue;
+        }
+        const absStepIndex = this.#baselineStepCount + j;
+        this.#emitPlannerDeltas(absStepIndex, step, true);
+        if (step.plannerResponse?.stopReason !== undefined) {
+          this.#lastStopReason = mapStopReason(step.plannerResponse.stopReason);
+        }
+      }
+
+      // Empty-output guard (Spec §3.5 item 4)
+      if (!this.#phaseSubstantiveOutput) {
+        this.#failTurn(
+          new LgsvrError('unavailable', 'provider stopped with: malformed_response', {
+            retryable: true,
+          }),
+        );
+        return;
+      }
+
+      // Per-turn watermark & occupancy usage calculation (Spec §3.5 item 4)
+      const newMeta = allMeta.slice(this.#baselineMetaCount);
       const generatorUsages: CortexStepUsage[] = [];
-      for (const entry of metaRes.generatorMetadata ?? []) {
+      for (const entry of newMeta) {
         if (entry.chatModel?.usage) {
           generatorUsages.push(entry.chatModel.usage);
         }
@@ -953,27 +1623,16 @@ export class TurnCoordinator implements ActiveTurnHandle {
 
       let usage: TurnUsage;
       if (generatorUsages.length > 0) {
-        usage = aggregateUsage(generatorUsages);
+        usage = computeTurnUsage(generatorUsages);
       } else {
         const stepUsages: CortexStepUsage[] = [];
-        for (let i = this.#baselineStepCount; i < steps.length; i++) {
-          const stepUsage = steps[i]?.metadata?.usage;
+        for (const step of newSteps) {
+          const stepUsage = step?.metadata?.usage;
           if (stepUsage) {
             stepUsages.push(stepUsage);
           }
         }
-        usage = aggregateUsage(stepUsages);
-      }
-
-      // Check latest planner stopReason from authoritative steps if needed
-      for (let i = steps.length - 1; i >= this.#baselineStepCount; i--) {
-        const step = steps[i];
-        if (step?.type === 'CORTEX_STEP_TYPE_PLANNER_RESPONSE') {
-          if (step.plannerResponse?.stopReason !== undefined) {
-            this.#lastStopReason = mapStopReason(step.plannerResponse.stopReason);
-          }
-          break;
-        }
+        usage = computeTurnUsage(stepUsages);
       }
 
       this.#terminated = true;
@@ -983,6 +1642,7 @@ export class TurnCoordinator implements ActiveTurnHandle {
         stopReason: this.#lastStopReason,
         usage,
         finalStepCount,
+        finalMetaCount,
       });
       this.#phaseDone = true;
       this.#wakeEventWaiter();
@@ -990,7 +1650,7 @@ export class TurnCoordinator implements ActiveTurnHandle {
       if (this.#terminated) {
         return;
       }
-      this.#failTurn(toLgsvrError(err, 'unavailable'));
+      this.#failTurn(classifyCascadeError(err));
     }
   }
 
@@ -1000,6 +1660,7 @@ export class TurnCoordinator implements ActiveTurnHandle {
     }
     this.#terminated = true;
     this.#clearMicroSettleTimer();
+    this.#notifyStreamOpen();
     this.#rejectAllPendingCallsSync(error);
     this.#abortStreamSync();
     this.#pendingEvents.push({ type: 'error', error });
@@ -1044,36 +1705,48 @@ export class TurnCoordinator implements ActiveTurnHandle {
 
   async #bestEffortCancelRpc(): Promise<void> {
     const rpcAbort = new AbortController();
+    this.#cancelRpcAbortController = rpcAbort;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
+      const abortPromise = new Promise<void>((resolve) => {
+        if (rpcAbort.signal.aborted) {
+          resolve();
+          return;
+        }
+        rpcAbort.signal.addEventListener('abort', () => resolve(), { once: true });
+      });
+
       const timeoutPromise = new Promise<void>((resolve) => {
         timer = setTimeout(() => {
           rpcAbort.abort();
           resolve();
         }, this.#cancelTimeoutMs);
+        timer.unref();
       });
 
       const rpcPromise = Promise.resolve()
-        .then(() =>
-          this.#client.cancelCascadeInvocation(
+        .then(() => {
+          if (rpcAbort.signal.aborted) {
+            return undefined;
+          }
+          return this.#client.cancelCascadeInvocation(
             { cascadeId: this.cascadeId },
             { timeoutMs: this.#cancelTimeoutMs, signal: rpcAbort.signal },
-          ),
-        )
+          );
+        })
         .then(() => undefined)
         .catch(() => undefined);
 
-      await Promise.race([rpcPromise, timeoutPromise]);
+      await Promise.race([rpcPromise, timeoutPromise, abortPromise]);
     } catch {
       // Best-effort: swallow all errors.
     } finally {
+      if (this.#cancelRpcAbortController === rpcAbort) {
+        this.#cancelRpcAbortController = null;
+      }
       if (timer !== undefined) {
         clearTimeout(timer);
       }
     }
   }
-}
-
-export function createTurnCoordinator(options: TurnCoordinatorOptions): TurnCoordinator {
-  return new TurnCoordinator(options);
 }
