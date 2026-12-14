@@ -1105,14 +1105,16 @@ export function createStreamSimple(
         currentTurnRequest = turnRequest;
 
         // Only short-circuit pre-aborted signals for ephemeral / sessionless turns.
-        // Persistent sessions pass through to `runtime.runTurn(turnRequest)` so Step 0
-        // tears down any parked turn on that session before aborting (Spec §3.6.D, §3.8.A).
+        // Persistent sessions still run `options.onPayload` (so `before_provider_request`
+        // resolves per-runner subagent `sessionId` scoping) and pass through to
+        // `runtime.runTurn(turnRequest)` so Step 0 tears down any parked turn on that
+        // resolved session before aborting (Spec §3.6.D, §3.8.A, §3.8.B).
         if (options?.signal?.aborted && (turnRequest.ephemeral || turnRequest.sessionId === undefined)) {
           terminateWithError('aborted', 'Request aborted');
           return;
         }
 
-        if (!options?.signal?.aborted && options?.onPayload) {
+        if (options?.onPayload) {
           const serializable = {
             ...(turnRequest.sessionId !== undefined ? { sessionId: turnRequest.sessionId } : {}),
             ephemeral: turnRequest.ephemeral,

@@ -705,4 +705,425 @@ describe('L5 Pi Coding Agent Extension Lifecycle & /agy-lgsvr Suite (100% offlin
       }
     }
   });
+
+  it('Mode A (shared ModelRuntime): preserves parent UI Step 1 continuation after subagent provider overwrite + quit, and namespaces subagents after /agy-lgsvr refresh + pre-aborted turns', async () => {
+    await cleanupGlobalSingleton();
+    let fake = null;
+
+    const sharedModelRuntime = new Map();
+    function createSharedRuntimePi() {
+      const base = createMockPi();
+      const origRegister = base.api.registerProvider.bind(base.api);
+      base.api.registerProvider = (name, config) => {
+        origRegister(name, config);
+        sharedModelRuntime.set(name, config);
+      };
+      return base;
+    }
+
+    function makeRunnerOnPayload(runnerPi, runnerCtx) {
+      return async (payload) => {
+        let current = payload;
+        const results = await runnerPi.emit(
+          'before_provider_request',
+          { type: 'before_provider_request', payload: current },
+          runnerCtx,
+        );
+        for (const res of results) {
+          if (res !== undefined) {
+            current = res;
+          }
+        }
+        return current;
+      };
+    }
+
+    try {
+      const seedPi = createMockPi();
+      agyLgsvrExtension(seedPi.api);
+      const sharedState = globalThis[SINGLETON_KEY];
+      await seedPi.emit('session_shutdown', { type: 'session_shutdown', reason: 'quit' });
+
+      const { LgsvrRuntime } = await import('../src/runtime.ts');
+      sharedState.runtime = new LgsvrRuntime(
+        { microSettleMs: 15, sseKeepaliveMs: 5_000 },
+        {
+          async startServer(mcpUrl, mcpToken) {
+            fake = await createFakeLgsvr({ mcpUrl, mcpToken });
+            return fake.toServerHandle();
+          },
+        },
+      );
+
+      const model = {
+        id: 'gemini-3-flash',
+        name: 'Gemini 3 Flash',
+        api: PROVIDER_API,
+        provider: PROVIDER_ID,
+        baseUrl: 'lgsvr://local',
+        input: ['text', 'image'],
+        reasoning: true,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: 1_048_576,
+        maxTokens: 65_536,
+      };
+      const toolDef = {
+        name: 'read_file',
+        description: 'Read file',
+        parameters: { type: 'object', properties: { path: { type: 'string' } } },
+      };
+
+      const piUi = createSharedRuntimePi();
+      agyLgsvrExtension(piUi.api);
+      const uiCtx = { ...createSessionCtx('ui-sid', true), modelRegistry: {} };
+      await piUi.emit('session_start', { type: 'session_start', reason: 'startup' }, uiCtx);
+
+      await sharedState.runtime.listModels();
+
+      // 1. UI parks 'ui-sid' on tool_use
+      const userMsg1 = { role: 'user', content: 'Inspect ui.txt', timestamp: 100 };
+      fake.enqueueScenario({
+        toolBatches: [[{ id: 'tc-mode-a-1', name: 'read_file', args: { path: 'ui.txt' } }]],
+        postToolText: ['UI Step 1 resumed cleanly.'],
+      });
+      const uiTurn1 = await sharedModelRuntime
+        .get(PROVIDER_ID)
+        .streamSimple(
+          model,
+          normalizeContext({ tools: [toolDef], messages: [userMsg1] }),
+          { sessionId: 'ui-sid', onPayload: makeRunnerOnPayload(piUi, uiCtx) },
+        )
+        .result();
+      assert.equal(uiTurn1.stopReason, 'toolUse');
+      assert.equal(sharedState.runtime.getStatus().parkedSessionCount, 1);
+
+      // 2. Subagent mounts onto the same shared ModelRuntime (overwriting streamSimple with piSub's closure!),
+      // runs its own turn on 'sub-sid', and shuts down.
+      const piSub = createSharedRuntimePi();
+      agyLgsvrExtension(piSub.api);
+      const subCtx = { ...createSessionCtx('sub-sid', false), modelRegistry: {} };
+      await piSub.emit('session_start', { type: 'session_start', reason: 'startup' }, subCtx);
+
+      fake.enqueueScenario({ text: ['Subagent standalone reply.'] });
+      const subTurn = await sharedModelRuntime
+        .get(PROVIDER_ID)
+        .streamSimple(
+          model,
+          normalizeContext({
+            tools: [toolDef],
+            messages: [{ role: 'user', content: 'Run subagent', timestamp: 101 }],
+          }),
+          { sessionId: 'sub-sid', onPayload: makeRunnerOnPayload(piSub, subCtx) },
+        )
+        .result();
+      assert.equal(subTurn.stopReason, 'stop');
+      await piSub.emit('session_shutdown', { type: 'session_shutdown', reason: 'quit' }, subCtx);
+
+      // 3. Parent UI resumes Step 1 on 'ui-sid' through the shared ModelRuntime provider left behind by piSub!
+      const startCallsBeforeResume = fake.rpcLog.filter((r) => r.method === 'StartCascade').length;
+      const uiTurn2 = await sharedModelRuntime
+        .get(PROVIDER_ID)
+        .streamSimple(
+          model,
+          normalizeContext({
+            tools: [toolDef],
+            messages: [
+              userMsg1,
+              uiTurn1,
+              {
+                role: 'toolResult',
+                toolCallId: 'tc-mode-a-1',
+                toolName: 'read_file',
+                content: [{ type: 'text', text: 'ui.txt contents' }],
+                isError: false,
+                timestamp: 102,
+              },
+            ],
+          }),
+          { sessionId: 'ui-sid', onPayload: makeRunnerOnPayload(piUi, uiCtx) },
+        )
+        .result();
+      assert.equal(uiTurn2.stopReason, 'stop');
+      assert.equal(
+        fake.rpcLog.filter((r) => r.method === 'StartCascade').length,
+        startCallsBeforeResume,
+        'UI Step 1 resume through shared ModelRuntime must hit parked cascade without starting a new cascade',
+      );
+      assert.equal(sharedState.runtime.getStatus().parkedSessionCount, 0);
+
+      // 4. Park 'ui-sid' again, mount a shared-sessionId subagent, then run /agy-lgsvr refresh on piUi
+      // (so sharedModelRuntime reverts to piUi's closure!) and verify both pre-aborted and live subagent turns stay isolated!
+      const userMsg2 = { role: 'user', content: 'Park UI second time', timestamp: 200 };
+      fake.enqueueScenario({
+        toolBatches: [[{ id: 'tc-mode-a-2', name: 'read_file', args: { path: 'ui2.txt' } }]],
+        postToolText: ['UI second resume ok.'],
+      });
+      const uiPark2 = await sharedModelRuntime
+        .get(PROVIDER_ID)
+        .streamSimple(
+          model,
+          normalizeContext({
+            tools: [toolDef],
+            messages: [
+              userMsg1,
+              uiTurn1,
+              {
+                role: 'toolResult',
+                toolCallId: 'tc-mode-a-1',
+                toolName: 'read_file',
+                content: [{ type: 'text', text: 'ui.txt contents' }],
+                isError: false,
+                timestamp: 102,
+              },
+              uiTurn2,
+              userMsg2,
+            ],
+          }),
+          { sessionId: 'ui-sid', onPayload: makeRunnerOnPayload(piUi, uiCtx) },
+        )
+        .result();
+      assert.equal(uiPark2.stopReason, 'toolUse');
+      assert.equal(sharedState.runtime.getStatus().parkedSessionCount, 1);
+
+      const piSubShared = createSharedRuntimePi();
+      agyLgsvrExtension(piSubShared.api);
+      const subSharedCtx = { ...createSessionCtx('ui-sid', false), modelRegistry: {} };
+      await piSubShared.emit(
+        'session_start',
+        { type: 'session_start', reason: 'startup' },
+        subSharedCtx,
+      );
+
+      // /agy-lgsvr refresh on piUi overwrites sharedModelRuntime back to piUi's streamSimple closure
+      const refreshCmdCtx = createMockCommandContext();
+      await piUi.commands.get('agy-lgsvr').handler('refresh', refreshCmdCtx.ctx);
+
+      // Pre-aborted subagent turn borrowing 'ui-sid' must run onPayload first and NOT tear down UI's parked turn!
+      const preAborted = new AbortController();
+      preAborted.abort();
+      const subAborted = await sharedModelRuntime
+        .get(PROVIDER_ID)
+        .streamSimple(
+          model,
+          normalizeContext({
+            tools: [toolDef],
+            messages: [{ role: 'user', content: 'Aborted subagent', timestamp: 201 }],
+          }),
+          {
+            sessionId: 'ui-sid',
+            signal: preAborted.signal,
+            onPayload: makeRunnerOnPayload(piSubShared, subSharedCtx),
+          },
+        )
+        .result();
+      assert.equal(subAborted.stopReason, 'aborted');
+      assert.equal(
+        sharedState.runtime.getStatus().parkedSessionCount,
+        1,
+        'pre-aborted subagent turn must not cancel parent UI parked turn',
+      );
+
+      // Live subagent turn borrowing 'ui-sid' after piUi refresh must still namespace to runner:<N>:ui-sid!
+      fake.enqueueScenario({ text: ['Subagent isolated after refresh.'] });
+      const subAfterRefresh = await sharedModelRuntime
+        .get(PROVIDER_ID)
+        .streamSimple(
+          model,
+          normalizeContext({
+            tools: [toolDef],
+            messages: [{ role: 'user', content: 'Live subagent after refresh', timestamp: 202 }],
+          }),
+          { sessionId: 'ui-sid', onPayload: makeRunnerOnPayload(piSubShared, subSharedCtx) },
+        )
+        .result();
+      assert.equal(subAfterRefresh.stopReason, 'stop');
+      assert.equal(sharedState.runtime.getStatus().parkedSessionCount, 1);
+      assert.ok(
+        sharedState.runtime
+          .getStatus()
+          .sessions.some((s) => /^runner:\d+:ui-sid$/.test(s.sessionId)),
+      );
+
+      await piSubShared.emit(
+        'session_shutdown',
+        { type: 'session_shutdown', reason: 'quit' },
+        subSharedCtx,
+      );
+      assert.equal(sharedState.runtime.getStatus().disposed, false);
+      assert.equal(sharedState.runtime.getStatus().parkedSessionCount, 1);
+
+      await piUi.emit('session_shutdown', { type: 'session_shutdown', reason: 'quit' }, uiCtx);
+      assert.equal(sharedState.runtime.getStatus().disposed, true);
+    } finally {
+      await cleanupGlobalSingleton();
+      if (fake) {
+        await fake.close();
+      }
+    }
+  });
+
+  it('Mode B (shared ResourceLoader single mount): isolates UI and subagent runners sharing one agyLgsvrExtension(sharedPi) mount', async () => {
+    await cleanupGlobalSingleton();
+    let fake = null;
+
+    function makeRunnerOnPayload(sharedPi, runnerCtx) {
+      return async (payload) => {
+        let current = payload;
+        const results = await sharedPi.emit(
+          'before_provider_request',
+          { type: 'before_provider_request', payload: current },
+          runnerCtx,
+        );
+        for (const res of results) {
+          if (res !== undefined) {
+            current = res;
+          }
+        }
+        return current;
+      };
+    }
+
+    try {
+      const seedPi = createMockPi();
+      agyLgsvrExtension(seedPi.api);
+      const sharedState = globalThis[SINGLETON_KEY];
+      await seedPi.emit('session_shutdown', { type: 'session_shutdown', reason: 'quit' });
+
+      const { LgsvrRuntime } = await import('../src/runtime.ts');
+      sharedState.runtime = new LgsvrRuntime(
+        { microSettleMs: 15, sseKeepaliveMs: 5_000 },
+        {
+          async startServer(mcpUrl, mcpToken) {
+            fake = await createFakeLgsvr({ mcpUrl, mcpToken });
+            return fake.toServerHandle();
+          },
+        },
+      );
+
+      // Single extension factory call shared across parent UI AgentSession and child subagent AgentSession!
+      const sharedPi = createMockPi();
+      agyLgsvrExtension(sharedPi.api);
+
+      const sharedSessionManager = {
+        getSessionId() {
+          return 'ui-sid';
+        },
+      };
+      const uiCtx = {
+        hasUI: true,
+        model: { id: 'gemini-3-flash', provider: PROVIDER_ID, api: PROVIDER_API },
+        modelRegistry: {},
+        sessionManager: sharedSessionManager,
+      };
+      const subCtx = {
+        hasUI: false,
+        model: { id: 'gemini-3-flash', provider: PROVIDER_ID, api: PROVIDER_API },
+        modelRegistry: {},
+        sessionManager: sharedSessionManager,
+      };
+
+      await sharedPi.emit('session_start', { type: 'session_start', reason: 'startup' }, uiCtx);
+      await sharedPi.emit('session_start', { type: 'session_start', reason: 'startup' }, subCtx);
+
+      const model = {
+        id: 'gemini-3-flash',
+        name: 'Gemini 3 Flash',
+        api: PROVIDER_API,
+        provider: PROVIDER_ID,
+        baseUrl: 'lgsvr://local',
+        input: ['text', 'image'],
+        reasoning: true,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: 1_048_576,
+        maxTokens: 65_536,
+      };
+      const toolDef = {
+        name: 'read_file',
+        description: 'Read file',
+        parameters: { type: 'object', properties: { path: { type: 'string' } } },
+      };
+
+      await sharedState.runtime.listModels();
+      const providerCfg = sharedPi.providers.get(PROVIDER_ID);
+
+      // 1. Park 'ui-sid' on uiCtx
+      const uiPrompt = { role: 'user', content: 'Mode B park UI', timestamp: 300 };
+      fake.enqueueScenario({
+        toolBatches: [[{ id: 'tc-mode-b-1', name: 'read_file', args: { path: 'b.txt' } }]],
+        postToolText: ['Mode B UI completed after subagent quit.'],
+      });
+      const uiParked = await providerCfg
+        .streamSimple(
+          model,
+          normalizeContext({ tools: [toolDef], messages: [uiPrompt] }),
+          { sessionId: 'ui-sid', onPayload: makeRunnerOnPayload(sharedPi, uiCtx) },
+        )
+        .result();
+      assert.equal(uiParked.stopReason, 'toolUse');
+      assert.equal(sharedState.runtime.getStatus().parkedSessionCount, 1);
+
+      // 2. Run a turn on subCtx sharing 'ui-sid' on the same sharedPi mount -> namespaced to runner:<N>:ui-sid
+      fake.enqueueScenario({ text: ['Mode B subagent reply.'] });
+      const subReply = await providerCfg
+        .streamSimple(
+          model,
+          normalizeContext({
+            tools: [toolDef],
+            messages: [{ role: 'user', content: 'Mode B subagent work', timestamp: 301 }],
+          }),
+          { sessionId: 'ui-sid', onPayload: makeRunnerOnPayload(sharedPi, subCtx) },
+        )
+        .result();
+      assert.equal(subReply.stopReason, 'stop');
+      assert.equal(sharedState.runtime.getStatus().parkedSessionCount, 1);
+
+      // 3. Emit session_shutdown(quit) for subCtx on sharedPi -> UI parked turn and runtime MUST survive!
+      await sharedPi.emit('session_shutdown', { type: 'session_shutdown', reason: 'quit' }, subCtx);
+      assert.equal(
+        sharedState.runtime.getStatus().disposed,
+        false,
+        'Mode B subagent shutdown must not dispose runtime while UI runner remains open',
+      );
+      assert.equal(
+        sharedState.runtime.getStatus().parkedSessionCount,
+        1,
+        'Mode B subagent shutdown must not tear down UI runner parked turn',
+      );
+      assert.equal(sharedState.mountedInstances.size, 1);
+
+      // 4. Resume 'ui-sid' Step 1 to completion on uiCtx
+      const uiDone = await providerCfg
+        .streamSimple(
+          model,
+          normalizeContext({
+            tools: [toolDef],
+            messages: [
+              uiPrompt,
+              uiParked,
+              {
+                role: 'toolResult',
+                toolCallId: 'tc-mode-b-1',
+                toolName: 'read_file',
+                content: [{ type: 'text', text: 'b.txt data' }],
+                isError: false,
+                timestamp: 302,
+              },
+            ],
+          }),
+          { sessionId: 'ui-sid', onPayload: makeRunnerOnPayload(sharedPi, uiCtx) },
+        )
+        .result();
+      assert.equal(uiDone.stopReason, 'stop');
+      assert.equal(sharedState.runtime.getStatus().parkedSessionCount, 0);
+
+      // 5. Emit session_shutdown(quit) on uiCtx -> now disposes shared runtime cleanly!
+      await sharedPi.emit('session_shutdown', { type: 'session_shutdown', reason: 'quit' }, uiCtx);
+      assert.equal(sharedState.runtime.getStatus().disposed, true);
+    } finally {
+      await cleanupGlobalSingleton();
+      if (fake) {
+        await fake.close();
+      }
+    }
+  });
 });
