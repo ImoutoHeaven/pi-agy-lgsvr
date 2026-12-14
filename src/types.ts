@@ -1,0 +1,515 @@
+/// <reference types="node" />
+
+/**
+ * L0 shared domain types, Connect-RPC wire DTOs, error taxonomy, configuration,
+ * and cross-layer contracts for pi-agy-lgsvr.
+ *
+ * Zero internal dependencies; compatible with TypeScript 7 `erasableSyntaxOnly`
+ * and `verbatimModuleSyntax`.
+ */
+
+// ---------------------------------------------------------------------------
+// Error Taxonomy
+// ---------------------------------------------------------------------------
+
+export type LgsvrErrorCode =
+  | 'unauthenticated'
+  | 'invalid_argument'
+  | 'failed_precondition'
+  | 'resource_exhausted'
+  | 'unavailable'
+  | 'canceled'
+  | 'internal'
+  | 'doorstop_misconfigured'
+  | 'protocol_error'
+  | 'unknown';
+
+export interface LgsvrErrorOptions {
+  httpStatus?: number;
+  retryable?: boolean;
+  cause?: unknown;
+}
+
+export class LgsvrError extends Error {
+  readonly code: LgsvrErrorCode;
+  readonly httpStatus: number | undefined;
+  readonly retryable: boolean;
+
+  constructor(code: LgsvrErrorCode, message: string, options?: LgsvrErrorOptions) {
+    super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
+    this.name = 'LgsvrError';
+    this.code = code;
+    this.httpStatus = options?.httpStatus;
+    this.retryable =
+      options?.retryable ?? (code === 'unavailable' || code === 'resource_exhausted');
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Required Doorstop Mods (16 Cascade-Engine Mods, Spec §3.3)
+// ---------------------------------------------------------------------------
+
+export const REQUIRED_MOD_NAMES = [
+  'no-builtin-tools',
+  'no-checkpoint',
+  'no-customization-truncation',
+  'no-dynamic-reminders',
+  'no-lazy-mcp',
+  'no-mcp-desc-prefix',
+  'no-mcp-prefix',
+  'no-mcp-timeout',
+  'no-restart-notice',
+  'no-retry-notices',
+  'no-settings-change',
+  'no-step-truncation',
+  'no-tool-output-truncation',
+  'no-tool-summary',
+  'no-tool-timestamp',
+  'pre-stream-api-retry',
+] as const;
+
+export type RequiredModName = (typeof REQUIRED_MOD_NAMES)[number];
+
+export interface DoorstopPreflightResult {
+  commandPath: string;
+  binDir: string;
+  dbghelpPath: string;
+  modsDir: string;
+  modFiles: Record<RequiredModName, string>;
+}
+
+// ---------------------------------------------------------------------------
+// Configuration & Process Lifecycle Contracts
+// ---------------------------------------------------------------------------
+
+/**
+ * Production runtime configuration.
+ * Intentionally contains NO `requireDoorstop` disable toggle (Spec §1, §2.2).
+ */
+export interface LgsvrConfig {
+  readonly command?: string;
+  readonly isolatedHome?: string;
+  readonly startupTimeoutMs: number;
+  readonly unaryTimeoutMs: number;
+  readonly cancelTimeoutMs: number;
+  readonly quotaTtlMs: number;
+  readonly idleSessionTtlMs: number;
+  readonly maxLiveSessions: number;
+  readonly microSettleMs: number;
+  readonly sseKeepaliveMs: number;
+  readonly maxFrameBytes: number;
+  readonly maxMcpBodyBytes: number;
+  readonly cloudCodeEndpoint: string;
+  readonly apiServerUrl: string;
+  readonly ideVersion: string;
+}
+
+export type LgsvrConfigInput = Partial<LgsvrConfig>;
+
+export const DEFAULT_CONFIG: LgsvrConfig = {
+  startupTimeoutMs: 15_000,
+  unaryTimeoutMs: 30_000,
+  cancelTimeoutMs: 5_000,
+  quotaTtlMs: 120_000,
+  idleSessionTtlMs: 1_800_000,
+  maxLiveSessions: 16,
+  microSettleMs: 40,
+  sseKeepaliveMs: 15_000,
+  maxFrameBytes: 16 * 1024 * 1024,
+  maxMcpBodyBytes: 8 * 1024 * 1024,
+  cloudCodeEndpoint: 'https://daily-cloudcode-pa.googleapis.com',
+  apiServerUrl: 'https://generativelanguage.googleapis.com',
+  ideVersion: '2.40.0',
+};
+
+export interface ServerHandle {
+  baseUrl: string;
+  csrfToken: string;
+  onExit(cb: (code: number | null, signal: NodeJS.Signals | null) => void): void;
+  dispose(): Promise<void>;
+}
+
+/**
+ * Offline test-only host injection hook (Spec §1, §3.8).
+ * Never read from environment variables or public config files.
+ * @internal
+ */
+export interface TestHostOverrides {
+  /** Optional custom server starter for offline fake-server and process-lifecycle tests; bypasses ServerProcess & doorstop. */
+  startServer?: (mcpUrl: string, mcpToken: string) => Promise<ServerHandle>;
+}
+
+// ---------------------------------------------------------------------------
+// Connect-RPC Wire DTOs (12 LanguageServerService RPCs, Spec §3.1)
+// ---------------------------------------------------------------------------
+
+export type EmptyObject = Record<string, never>;
+
+// 1. GetAuthStatus
+export type GetAuthStatusRequest = EmptyObject;
+
+export interface GetAuthStatusResponse {
+  authResult?: {
+    hasValidAuth?: boolean;
+  };
+}
+
+// 2. GetAvailableModels
+export type GetAvailableModelsRequest = EmptyObject;
+
+export interface WireQuotaInfo {
+  remainingFraction?: number;
+  resetTime?: string;
+}
+
+export interface WireAvailableModel {
+  displayName?: string;
+  model?: string;
+  maxTokens?: number;
+  maxOutputTokens?: number;
+  supportsImages?: boolean;
+  supportsThinking?: boolean;
+  thinkingLevel?: string;
+  quotaInfo?: WireQuotaInfo;
+}
+
+export interface GetAvailableModelsResponse {
+  response?: {
+    models?: Record<string, WireAvailableModel>;
+  };
+}
+
+// 3. RefreshMcpServers
+export type RefreshMcpServersRequest = EmptyObject;
+export type RefreshMcpServersResponse = EmptyObject;
+
+// 4. StartCascade
+export interface StartCascadeRequest {
+  source: 1;
+  requestedModel: string;
+}
+
+export interface StartCascadeResponse {
+  cascadeId: string;
+}
+
+// 5. SendUserCascadeMessage
+export interface CascadeMediaItem {
+  mimeType: string;
+  inlineData: string;
+}
+
+export interface SendUserCascadeMessageRequest {
+  cascadeId: string;
+  items: Array<{ text: string }>;
+  media?: CascadeMediaItem[];
+  cascadeConfig: {
+    plannerConfig: {
+      requestedModel: {
+        model: string;
+      };
+    };
+  };
+  blocking: false;
+}
+
+export type SendUserCascadeMessageResponse = EmptyObject;
+
+// 6. StreamAgentStateUpdates
+export interface StreamAgentStateUpdatesRequest {
+  conversationId: string;
+  subscriberId: string;
+}
+
+export type CascadeRunStatus =
+  | 'CASCADE_RUN_STATUS_UNSPECIFIED'
+  | 'CASCADE_RUN_STATUS_IDLE'
+  | 'CASCADE_RUN_STATUS_RUNNING'
+  | 'CASCADE_RUN_STATUS_CANCELING'
+  | 'CASCADE_RUN_STATUS_WAITING_FOR_USER'
+  | (string & {});
+
+export type CortexStepStatus =
+  | 'CORTEX_STEP_STATUS_UNSPECIFIED'
+  | 'CORTEX_STEP_STATUS_GENERATING'
+  | 'CORTEX_STEP_STATUS_PENDING'
+  | 'CORTEX_STEP_STATUS_RUNNING'
+  | 'CORTEX_STEP_STATUS_DONE'
+  | 'CORTEX_STEP_STATUS_ERROR'
+  | 'CORTEX_STEP_STATUS_CANCELED'
+  | (string & {});
+
+export type CortexStepType =
+  | 'CORTEX_STEP_TYPE_USER_INPUT'
+  | 'CORTEX_STEP_TYPE_PLANNER_RESPONSE'
+  | 'CORTEX_STEP_TYPE_MCP_TOOL'
+  | 'CORTEX_STEP_TYPE_ERROR_MESSAGE'
+  | (string & {});
+
+export interface CortexToolCall {
+  id: string;
+  name: string;
+  argumentsJson?: string;
+}
+
+export interface CortexStepUsage {
+  inputTokens?: number | string;
+  outputTokens?: number | string;
+  cacheReadTokens?: number | string;
+  cacheCreationTokens?: number | string;
+  thinkingOutputTokens?: number | string;
+  responseOutputTokens?: number | string;
+}
+
+export interface CortexStep {
+  type?: CortexStepType;
+  status?: CortexStepStatus;
+  metadata?: {
+    generatorModel?: string;
+    usage?: CortexStepUsage;
+  };
+  plannerResponse?: {
+    thinking?: string;
+    response?: string;
+    modifiedResponse?: string;
+    toolCalls?: CortexToolCall[];
+    stopReason?: string;
+  };
+  mcpTool?: {
+    toolCall?: CortexToolCall;
+    serverName?: string;
+    toolName?: string;
+    argumentsJson?: string;
+    resultString?: string;
+    isError?: boolean;
+  };
+  errorMessage?: {
+    error?: {
+      userErrorMessage?: string;
+      shortError?: string;
+      fullError?: string;
+      errorCode?: string | number;
+    };
+    message?: string;
+  };
+}
+
+export interface StreamAgentStateUpdatesResponse {
+  update?: {
+    status?: CascadeRunStatus;
+    mainTrajectoryUpdate?: {
+      stepsUpdate?: {
+        indices?: number[];
+        steps?: CortexStep[];
+      };
+    };
+  };
+}
+
+// 7. GetCascadeTrajectorySteps
+export interface GetCascadeTrajectoryStepsRequest {
+  cascadeId: string;
+}
+
+export interface GetCascadeTrajectoryStepsResponse {
+  steps?: CortexStep[];
+}
+
+// 8. GetCascadeTrajectoryGeneratorMetadata
+export interface GetCascadeTrajectoryGeneratorMetadataRequest {
+  cascadeId: string;
+}
+
+export interface GeneratorMetadataEntry {
+  chatModel?: {
+    usage?: CortexStepUsage;
+  };
+}
+
+export interface GetCascadeTrajectoryGeneratorMetadataResponse {
+  generatorMetadata?: GeneratorMetadataEntry[];
+}
+
+// 9. CancelCascadeInvocation
+export interface CancelCascadeInvocationRequest {
+  cascadeId: string;
+}
+
+export type CancelCascadeInvocationResponse = EmptyObject;
+
+// 10. RevertToCascadeStep
+export interface RevertToCascadeStepRequest {
+  cascadeId: string;
+  stepIndex: number;
+  conversationOnly: true;
+}
+
+export type RevertToCascadeStepResponse = EmptyObject;
+
+// 11. ForkConversation
+export interface ForkConversationRequest {
+  sourceCascadeId: string;
+  forkAtStepIndex: number;
+}
+
+export interface ForkConversationResponse {
+  cascadeId: string;
+}
+
+// 12. DeleteCascadeTrajectory
+export interface DeleteCascadeTrajectoryRequest {
+  cascadeId: string;
+}
+
+export type DeleteCascadeTrajectoryResponse = EmptyObject;
+
+// ---------------------------------------------------------------------------
+// Catalog & Quota Domain Types
+// ---------------------------------------------------------------------------
+
+export interface ModelQuotaInfo {
+  remainingFraction: number;
+  resetTime?: string;
+}
+
+export interface CatalogModel {
+  id: string;
+  modelEnum: string;
+  name: string;
+  contextWindow: number;
+  maxOutputTokens: number;
+  supportsImages: boolean;
+  supportsThinking: boolean;
+  thinkingLevel?: string;
+  quota?: ModelQuotaInfo;
+}
+
+// ---------------------------------------------------------------------------
+// MCP Bridge Types (Spec §3.4)
+// ---------------------------------------------------------------------------
+
+export interface PiToolDef {
+  name: string;
+  description?: string;
+  inputSchema: Record<string, unknown>;
+}
+
+export type McpToolContentItem =
+  | { type: 'text'; text: string }
+  | { type: 'image'; data: string; mimeType: string };
+
+export interface McpToolResult {
+  content: McpToolContentItem[];
+  isError?: boolean;
+}
+
+export type McpToolCallHandler = (
+  name: string,
+  args: Record<string, unknown>,
+  signal: AbortSignal,
+) => Promise<McpToolResult>;
+
+export interface McpBridge {
+  readonly url: string;
+  readonly token: string;
+  setTools(tools: readonly PiToolDef[]): void;
+  setActiveToolCallHandler(
+    handler: McpToolCallHandler | null,
+    expectedConversationId?: string,
+  ): void;
+  close(): Promise<void>;
+}
+
+// ---------------------------------------------------------------------------
+// Turn Coordinator & Session Runtime Types (Spec §3.5, §3.6)
+// ---------------------------------------------------------------------------
+
+export interface TurnUsage {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  thinkingOutput?: number;
+  totalTokens: number;
+}
+
+export interface TurnToolCall {
+  id: string;
+  name: string;
+  arguments: Record<string, unknown>;
+}
+
+export type TurnEvent =
+  | { type: 'thinking_delta'; delta: string }
+  | { type: 'text_delta'; delta: string }
+  | { type: 'tool_use'; toolCalls: TurnToolCall[] }
+  | { type: 'done'; stopReason: 'stop' | 'length'; usage: TurnUsage; finalStepCount: number }
+  | { type: 'error'; error: LgsvrError };
+
+export interface TurnAnchor {
+  prefixKeys: string[];
+  /** Exclusive step count (`steps.length` after IDLE settle). */
+  stepCount: number;
+}
+
+export interface ActiveTurnHandle {
+  readonly cascadeId: string;
+  readonly parkedCallCount: number;
+  readonly parkedCallIds: readonly string[];
+  readonly preToolPrefixKeys: readonly string[];
+  handleToolCall: McpToolCallHandler;
+  resumeWithToolResults(
+    results: ReadonlyMap<string, McpToolResult>,
+    signal?: AbortSignal,
+  ): AsyncIterable<TurnEvent>;
+  cancel(): Promise<void>;
+}
+
+export interface CascadeSession {
+  sessionId: string;
+  cascadeId: string;
+  modelId: string;
+  modelEnum: string;
+  dirty: boolean;
+  lastStepCount: number;
+  turnAnchors: TurnAnchor[];
+  activeTurn: ActiveTurnHandle | null;
+  lastUsedAt: number;
+}
+
+export interface NormalizedUserMessage {
+  role: 'user';
+  text: string;
+  images: CascadeMediaItem[];
+}
+
+export interface NormalizedAssistantMessage {
+  role: 'assistant';
+  text: string;
+  thinking: string;
+  toolCalls: TurnToolCall[];
+}
+
+export interface NormalizedToolResultMessage {
+  role: 'toolResult';
+  toolCallId: string;
+  toolName: string;
+  content: McpToolContentItem[];
+  isError: boolean;
+}
+
+export type NormalizedMessage =
+  | NormalizedUserMessage
+  | NormalizedAssistantMessage
+  | NormalizedToolResultMessage;
+
+export interface RuntimeTurnRequest {
+  sessionId?: string;
+  ephemeral: boolean;
+  modelId: string;
+  reasoningEffort?: string;
+  systemPrompt: string;
+  tools: readonly PiToolDef[];
+  messages: readonly NormalizedMessage[];
+  signal?: AbortSignal;
+}

@@ -1,0 +1,12 @@
+node_modules/
+package-lock.json
+doorstop/build/
+doorstop/dist/
+vendor/
+*.dll
+*.o
+*.exe
+*.def
+*.log
+.DS_Store
+Thumbs.db

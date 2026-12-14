@@ -1,0 +1,32 @@
+{
+  "name": "pi-agy-lgsvr",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "description": "Google Antigravity LanguageServerService Cascade RPC provider extension for Pi Coding Agent",
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "node --test tests/*.test.mjs",
+    "build:doorstop": "node doorstop/scripts/build.mjs",
+    "test:doorstop": "node doorstop/scripts/test.mjs",
+    "pin:lgsvr": "node scripts/pin-lgsvr.mjs"
+  },
+  "devDependencies": {
+    "typescript": "7.0.2",
+    "@types/node": "22.20.7",
+    "@earendil-works/pi-ai": "1.9.1",
+    "@earendil-works/pi-coding-agent": "1.9.1"
+  }
+}
