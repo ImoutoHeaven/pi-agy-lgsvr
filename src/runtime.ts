@@ -37,7 +37,14 @@ import {
 } from './connect-client.ts';
 import { assertNoSymlinkAncestors } from './doorstop.ts';
 import { createMcpBridge } from './mcp-bridge.ts';
-import { startLanguageServer } from './server-process.ts';
+import {
+  enumerateSiblingSlotDirs,
+  isSafeCascadeId,
+  removeTrajectoryDb,
+  stageAndCommitTrajectoryDb,
+  startLanguageServer,
+  withIdleSlotLock,
+} from './server-process.ts';
 import { stableCanonicalJson, TurnCoordinator } from './turn-coordinator.ts';
 import type { TurnCoordinatorClient } from './turn-coordinator.ts';
 import {
@@ -203,6 +210,52 @@ interface PersistedCascadeSession {
 interface PersistedSessionsFile {
   version: 1;
   sessions: PersistedCascadeSession[];
+}
+
+function samePath(a: string, b: string): boolean {
+  const resolvedA = resolve(a);
+  const resolvedB = resolve(b);
+  return process.platform === 'win32'
+    ? resolvedA.toLowerCase() === resolvedB.toLowerCase()
+    : resolvedA === resolvedB;
+}
+
+function sanitizeLastUsedAt(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
+function verifiedCascadeKey(sessionId: string, cascadeId: string): string {
+  return `${sessionId}\0${cascadeId}`;
+}
+
+function parsePersistedSessionEntries(rawText: string): PersistedCascadeSession[] | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText.replace(/^\uFEFF/, ''));
+  } catch {
+    return null;
+  }
+  if (!isPlainRecord(parsed) || parsed['version'] !== 1 || !Array.isArray(parsed['sessions'])) {
+    return null;
+  }
+  const entries: PersistedCascadeSession[] = [];
+  for (const raw of parsed['sessions']) {
+    if (
+      isPlainRecord(raw) &&
+      typeof raw['sessionId'] === 'string' &&
+      raw['sessionId'].length > 0 &&
+      typeof raw['cascadeId'] === 'string' &&
+      isSafeCascadeId(raw['cascadeId']) &&
+      typeof raw['modelId'] === 'string' &&
+      typeof raw['modelEnum'] === 'string'
+    ) {
+      entries.push({
+        ...(raw as unknown as PersistedCascadeSession),
+        lastUsedAt: sanitizeLastUsedAt(raw['lastUsedAt']),
+      });
+    }
+  }
+  return entries;
 }
 
 function sha256Hex(input: string): string {
@@ -1286,10 +1339,7 @@ function hydrateSessionFromDisk(persisted: PersistedCascadeSession): CascadeSess
       : new Set(),
     allowedTools: new Map(),
     activeTurn: null,
-    lastUsedAt:
-      typeof persisted.lastUsedAt === 'number' && Number.isFinite(persisted.lastUsedAt)
-        ? persisted.lastUsedAt
-        : 0,
+    lastUsedAt: sanitizeLastUsedAt(persisted.lastUsedAt),
   };
 }
 
@@ -1365,7 +1415,9 @@ export class LgsvrRuntime {
   readonly #sessionLocks = new Map<string, SessionLockQueue>();
   readonly #sessions = new Map<string, CascadeSession>();
   readonly #persistedSessions = new Map<string, PersistedCascadeSession>();
+  readonly #verifiedPersistedCascades = new Set<string>();
   readonly #activeEphemeralTurns = new Set<ActiveTurnHandle>();
+  #lastStartedSessionsHomeDir: string | null | undefined = undefined;
   #loadedSessionsHomeDir: string | null = null;
   #sessionsLoadCorruptedHomeDir: string | null = null;
   #persistSeq = 0;
@@ -1374,6 +1426,7 @@ export class LgsvrRuntime {
   // Model change subscribers & quota display mode preference
   readonly #modelsChangedListeners = new Set<(models: readonly CatalogModel[]) => void>();
   #quotaDisplayMode: QuotaDisplayMode | null = null;
+  #quotaDisplayModeDirty = false;
   #loadedQuotaModeHomeDir: string | null = null;
 
   constructor(configInput?: LgsvrConfigInput, testHost?: TestHostOverrides) {
@@ -1470,8 +1523,11 @@ export class LgsvrRuntime {
     if (this.#quotaDisplayMode !== null) {
       return this.#quotaDisplayMode;
     }
-    const homeDir = this.#serverHandle !== null ? this.#resolveSessionsHomeDir() : undefined;
-    if (homeDir !== undefined && this.#loadedQuotaModeHomeDir !== homeDir) {
+    const homeDir = this.#resolveQuotaHomeDir();
+    if (
+      homeDir !== undefined &&
+      (this.#loadedQuotaModeHomeDir === null || !samePath(this.#loadedQuotaModeHomeDir, homeDir))
+    ) {
       this.#loadedQuotaModeHomeDir = homeDir;
       try {
         assertSafePersistencePath(homeDir, 'quota display home directory');
@@ -1497,76 +1553,14 @@ export class LgsvrRuntime {
 
   setQuotaDisplayMode(mode: QuotaDisplayMode): void {
     this.#quotaDisplayMode = mode;
-    const homeDir = this.#serverHandle !== null ? this.#resolveSessionsHomeDir() : undefined;
+    const homeDir = this.#resolveQuotaHomeDir();
     if (homeDir === undefined) {
+      this.#quotaDisplayModeDirty = true;
       return;
     }
+    this.#writeJsonFileAtomicSync(homeDir, 'quota-display.json', { mode }, 'quota-display.json');
     this.#loadedQuotaModeHomeDir = homeDir;
-    assertSafePersistencePath(homeDir, 'quota display home directory');
-    mkdirSync(homeDir, { recursive: true, mode: 0o700 });
-    const homeSt = lstatSync(homeDir, { throwIfNoEntry: false });
-    if (homeSt === undefined || homeSt.isSymbolicLink() || !homeSt.isDirectory()) {
-      throw new LgsvrError(
-        'failed_precondition',
-        `Invalid quota display home directory: ${homeDir}`,
-        { retryable: false },
-      );
-    }
-    const prefPath = join(homeDir, 'quota-display.json');
-    assertSafePersistencePath(prefPath, 'quota-display.json');
-    const existingSt = lstatSync(prefPath, { throwIfNoEntry: false });
-    if (existingSt !== undefined && (existingSt.isSymbolicLink() || !existingSt.isFile())) {
-      throw new LgsvrError(
-        'failed_precondition',
-        `Refusing to overwrite symlink or non-file quota-display.json: ${prefPath}`,
-        { retryable: false },
-      );
-    }
-
-    this.#persistSeq += 1;
-    const tmpPath = join(homeDir, `quota-display.json.${process.pid}.${this.#persistSeq}.tmp`);
-    try {
-      writeFileSync(tmpPath, `${JSON.stringify({ mode }, null, 2)}\n`, {
-        encoding: 'utf8',
-        mode: 0o600,
-      });
-      if (process.platform !== 'win32') {
-        try {
-          chmodSync(tmpPath, 0o600);
-        } catch (err) {
-          reportError('runtime: chmod quota-display.json temp file', err);
-        }
-      }
-      for (let retry = 0; ; retry++) {
-        const preRenameSt = lstatSync(prefPath, { throwIfNoEntry: false });
-        if (preRenameSt !== undefined && (preRenameSt.isSymbolicLink() || !preRenameSt.isFile())) {
-          throw new LgsvrError(
-            'failed_precondition',
-            `Refusing to overwrite symlink or non-file quota-display.json: ${prefPath}`,
-            { retryable: false },
-          );
-        }
-        try {
-          renameSync(tmpPath, prefPath);
-          break;
-        } catch (err) {
-          const code = (err as NodeJS.ErrnoException | undefined)?.code;
-          if ((code === 'EPERM' || code === 'EACCES') && retry < RENAME_MAX_RETRIES) {
-            sleepSyncBrief(10 * (retry + 1));
-            continue;
-          }
-          throw err;
-        }
-      }
-    } finally {
-      if (existsSync(tmpPath)) {
-        try {
-          unlinkSync(tmpPath);
-        } catch (err) {
-          reportError('runtime: remove quota-display.json temp file', err);
-        }
-      }
-    }
+    this.#quotaDisplayModeDirty = false;
   }
 
   async teardownSessionTurn(sessionId: string): Promise<void> {
@@ -1618,6 +1612,7 @@ export class LgsvrRuntime {
         }
         this.#sessions.delete(sessionId);
         this.#persistedSessions.delete(sessionId);
+        this.#deleteVerifiedPersistedBySessionId(sessionId);
 
         if (resident) {
           const cid = await this.#cancelResidentSessionTurn(resident);
@@ -1647,7 +1642,9 @@ export class LgsvrRuntime {
     }
     this.#sessions.clear();
     this.#persistedSessions.clear();
+    this.#verifiedPersistedCascades.clear();
     this.#parkedSessions.clear();
+    this.#sessionsLoadCorruptedHomeDir = null;
 
     const residentCascades = await Promise.all(
       allResident.map((s) => this.#cancelResidentSessionTurn(s)),
@@ -1954,6 +1951,22 @@ export class LgsvrRuntime {
           }
         }
 
+        if (
+          isPersistent &&
+          currentSession === undefined &&
+          isEpochCurrent() &&
+          !request.signal?.aborted &&
+          this.#canRunCrossSlotMigration(host.serverHandle) !== null
+        ) {
+          currentSession = await this.#tryMigrateCrossSlotDirectSession(
+            host,
+            sessionKey!,
+            incomingPrefixKeys,
+            turnResetEpoch,
+            request.signal,
+          );
+        }
+
         let baselineStepCount = 0;
         let baselineMetaCount = 0;
         let payload: { text: string; media: CascadeMediaItem[] } | null = null;
@@ -2073,18 +2086,16 @@ export class LgsvrRuntime {
         // Step 5: Branch fork (ForkConversation across peers and self)
         // -------------------------------------------------------------------
         if (targetCascadeId === null && isPersistent && isEpochCurrent()) {
-          const forkCandidates = await this.#findVerifiedForkCandidates(
-            host,
-            sessionKey!,
-            incomingPrefixKeys,
-            request.signal,
-            turnResetEpoch,
-          );
-
-          for (const candidate of forkCandidates) {
+          const triedCascadeIds = new Set<string>();
+          const tryForkFromVerifiedCandidate = async (candidate: {
+            sourceSession: CascadeSession;
+            anchor: TurnAnchor;
+            index: number;
+          }): Promise<boolean> => {
             if (!isEpochCurrent()) {
-              break;
+              return false;
             }
+            triedCascadeIds.add(candidate.sourceSession.cascadeId);
             const deltaMessages = request.messages.slice(
               candidate.anchor.prefixKeys.length - 1,
             );
@@ -2177,7 +2188,7 @@ export class LgsvrRuntime {
               payload = candidatePayload;
               sessionForTurn = forkedSession;
               pendingToolDelta = toolDelta;
-              break;
+              return true;
             } catch (err) {
               if (
                 request.signal?.aborted ||
@@ -2189,7 +2200,67 @@ export class LgsvrRuntime {
                 });
               }
               reportRecoveryFailure('runtime: fork conversation', err);
-              // Try next verified fork candidate before falling back to Step 6
+              return false;
+            }
+          };
+
+          const forkCandidates = await this.#findVerifiedForkCandidates(
+            host,
+            sessionKey!,
+            incomingPrefixKeys,
+            request.signal,
+            turnResetEpoch,
+          );
+
+          for (const candidate of forkCandidates) {
+            if (!isEpochCurrent()) {
+              break;
+            }
+            if (triedCascadeIds.has(candidate.sourceSession.cascadeId)) {
+              continue;
+            }
+            if (await tryForkFromVerifiedCandidate(candidate)) {
+              break;
+            }
+          }
+
+          if (
+            targetCascadeId === null &&
+            isEpochCurrent() &&
+            !request.signal?.aborted &&
+            this.#canRunCrossSlotMigration(host.serverHandle) !== null
+          ) {
+            const forkedCrossSlot = await this.#tryForkCrossSlotPeer(
+              host,
+              incomingPrefixKeys,
+              turnResetEpoch,
+              request.signal,
+              tryForkFromVerifiedCandidate,
+            );
+            if (
+              !forkedCrossSlot &&
+              targetCascadeId === null &&
+              isEpochCurrent() &&
+              !request.signal?.aborted
+            ) {
+              const postMigrationLocal = await this.#findVerifiedForkCandidates(
+                host,
+                sessionKey!,
+                incomingPrefixKeys,
+                request.signal,
+                turnResetEpoch,
+              );
+              for (const candidate of postMigrationLocal) {
+                if (!isEpochCurrent()) {
+                  break;
+                }
+                if (triedCascadeIds.has(candidate.sourceSession.cascadeId)) {
+                  continue;
+                }
+                if (await tryForkFromVerifiedCandidate(candidate)) {
+                  break;
+                }
+              }
             }
           }
         }
@@ -2560,6 +2631,39 @@ export class LgsvrRuntime {
       this.#serverToolDigests.clear();
       this.#serverToolSchemaDigests.clear();
 
+      const nextHomeDir = this.#resolveSessionsHomeDir() ?? null;
+      if (
+        this.#lastStartedSessionsHomeDir !== undefined &&
+        (nextHomeDir === null ||
+          this.#lastStartedSessionsHomeDir === null ||
+          !samePath(nextHomeDir, this.#lastStartedSessionsHomeDir))
+      ) {
+        this.#sessions.clear();
+        this.#persistedSessions.clear();
+        this.#verifiedPersistedCascades.clear();
+        this.#loadedSessionsHomeDir = null;
+        this.#sessionsLoadCorruptedHomeDir = null;
+      }
+      this.#lastStartedSessionsHomeDir = nextHomeDir;
+
+      if (this.#quotaDisplayModeDirty && this.#quotaDisplayMode !== null) {
+        const quotaHomeDir = this.#resolveQuotaHomeDir();
+        if (quotaHomeDir !== undefined) {
+          try {
+            this.#writeJsonFileAtomicSync(
+              quotaHomeDir,
+              'quota-display.json',
+              { mode: this.#quotaDisplayMode },
+              'quota-display.json',
+            );
+            this.#loadedQuotaModeHomeDir = quotaHomeDir;
+          } catch (err) {
+            reportError('runtime: flush quota-display.json', err);
+          }
+          this.#quotaDisplayModeDirty = false;
+        }
+      }
+
       this.#ensurePersistedLoaded();
 
       serverHandle.onExit((_code, _sig) => {
@@ -2599,6 +2703,7 @@ export class LgsvrRuntime {
     this.#serverTools.clear();
     this.#serverToolDigests.clear();
     this.#serverToolSchemaDigests.clear();
+    this.#verifiedPersistedCascades.clear();
     this.#catalogCache.invalidate();
 
     for (const ephTurn of Array.from(this.#activeEphemeralTurns)) {
@@ -2698,6 +2803,7 @@ export class LgsvrRuntime {
     }
 
     this.#sessions.clear();
+    this.#verifiedPersistedCascades.clear();
 
     await Promise.all([
       ...ephTurns.map(async (turn) => {
@@ -3106,6 +3212,705 @@ export class LgsvrRuntime {
   // Internal: Durable sessions.json, Eviction & Lazy Pure-RPC Verification
   // -------------------------------------------------------------------------
 
+  #resolveQuotaHomeDir(): string | undefined {
+    if (this.#serverHandle === null) {
+      return undefined;
+    }
+    if (this.#serverHandle.rootHomeDir !== undefined) {
+      return resolve(this.#serverHandle.rootHomeDir);
+    }
+    if (this.#serverHandle.persistentHomeDir !== undefined) {
+      return resolve(this.#serverHandle.persistentHomeDir);
+    }
+    if (this.#testHost?.startServer !== undefined) {
+      const fromConfig = this.#config.isolatedHome?.trim();
+      if (fromConfig && fromConfig.length > 0) {
+        return resolve(fromConfig);
+      }
+      const fromEnv = getEnvCaseInsensitive(process.env, 'PI_AGY_LGSVR_HOME')?.trim();
+      if (fromEnv && fromEnv.length > 0) {
+        return resolve(fromEnv);
+      }
+    }
+    return undefined;
+  }
+
+  #writeJsonFileAtomicSync(
+    dirPath: string,
+    fileName: string,
+    payload: unknown,
+    label: string,
+  ): void {
+    assertSafePersistencePath(dirPath, `${label} home directory`);
+    mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+    const dirSt = lstatSync(dirPath, { throwIfNoEntry: false });
+    if (dirSt === undefined || dirSt.isSymbolicLink() || !dirSt.isDirectory()) {
+      throw new LgsvrError(
+        'failed_precondition',
+        `Invalid ${label} home directory: ${dirPath}`,
+        { retryable: false },
+      );
+    }
+
+    const targetPath = join(dirPath, fileName);
+    assertSafePersistencePath(targetPath, label);
+    const existingSt = lstatSync(targetPath, { throwIfNoEntry: false });
+    if (existingSt !== undefined && (existingSt.isSymbolicLink() || !existingSt.isFile())) {
+      throw new LgsvrError(
+        'failed_precondition',
+        `Refusing to overwrite symlink or non-file ${label}: ${targetPath}`,
+        { retryable: false },
+      );
+    }
+
+    this.#persistSeq += 1;
+    const tmpPath = join(dirPath, `${fileName}.${process.pid}.${this.#persistSeq}.tmp`);
+    try {
+      writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+      if (process.platform !== 'win32') {
+        try {
+          chmodSync(tmpPath, 0o600);
+        } catch (err) {
+          reportError(`runtime: chmod ${label} temp file`, err);
+        }
+      }
+
+      for (let retry = 0; ; retry++) {
+        const preRenameSt = lstatSync(targetPath, { throwIfNoEntry: false });
+        if (
+          preRenameSt !== undefined &&
+          (preRenameSt.isSymbolicLink() || !preRenameSt.isFile())
+        ) {
+          throw new LgsvrError(
+            'failed_precondition',
+            `Refusing to overwrite symlink or non-file ${label}: ${targetPath}`,
+            { retryable: false },
+          );
+        }
+        try {
+          renameSync(tmpPath, targetPath);
+          break;
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException | undefined)?.code;
+          if (
+            (code === 'EPERM' || code === 'EACCES' || code === 'EBUSY') &&
+            retry < RENAME_MAX_RETRIES
+          ) {
+            sleepSyncBrief(10 * (retry + 1));
+            continue;
+          }
+          throw err;
+        }
+      }
+    } finally {
+      if (existsSync(tmpPath)) {
+        try {
+          unlinkSync(tmpPath);
+        } catch (err) {
+          reportError(`runtime: remove ${label} temp file`, err);
+        }
+      }
+    }
+  }
+
+  #deleteVerifiedPersistedBySessionId(sessionId: string): void {
+    const prefix = `${sessionId}\0`;
+    for (const key of this.#verifiedPersistedCascades) {
+      if (key.startsWith(prefix)) {
+        this.#verifiedPersistedCascades.delete(key);
+      }
+    }
+  }
+
+  #canRunCrossSlotMigration(serverHandle: ServerHandle): {
+    persistentHomeDir: string;
+    rootHomeDir: string;
+  } | null {
+    if (
+      serverHandle.persistentHomeDir === undefined ||
+      serverHandle.rootHomeDir === undefined
+    ) {
+      return null;
+    }
+    const persistentHomeDir = resolve(serverHandle.persistentHomeDir);
+    const rootHomeDir = resolve(serverHandle.rootHomeDir);
+    if (
+      this.#sessionsLoadCorruptedHomeDir !== null &&
+      samePath(this.#sessionsLoadCorruptedHomeDir, persistentHomeDir)
+    ) {
+      return null;
+    }
+    return { persistentHomeDir, rootHomeDir };
+  }
+
+  #readSlotSessionsFileSync(slotDir: string): PersistedCascadeSession[] | null {
+    assertSafePersistencePath(slotDir, 'sibling slot directory');
+    const sessionsPath = join(slotDir, 'sessions.json');
+    assertSafePersistencePath(sessionsPath, 'sibling sessions.json');
+    const st = lstatSync(sessionsPath, { throwIfNoEntry: false });
+    if (st === undefined) {
+      return null;
+    }
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new LgsvrError(
+        'failed_precondition',
+        `Expected regular non-symlink file for sibling sessions.json: ${sessionsPath}`,
+        { retryable: false },
+      );
+    }
+
+    let rawText: string;
+    try {
+      rawText = readFileSync(sessionsPath, 'utf8');
+    } catch (err) {
+      reportError('runtime: read sibling sessions.json', err);
+      return null;
+    }
+
+    const entries = parsePersistedSessionEntries(rawText);
+    if (entries === null) {
+      reportError('runtime: parse sibling sessions.json', new SyntaxError());
+      return null;
+    }
+    return entries;
+  }
+
+  #pruneSessionFromSlotFileSync(slotDir: string, sessionId: string): void {
+    try {
+      const entries = this.#readSlotSessionsFileSync(slotDir);
+      if (entries === null) {
+        return;
+      }
+      const remaining = entries.filter((entry) => entry.sessionId !== sessionId);
+      const payload: PersistedSessionsFile = {
+        version: 1,
+        sessions: remaining,
+      };
+      this.#writeJsonFileAtomicSync(slotDir, 'sessions.json', payload, 'sibling sessions.json');
+    } catch (err) {
+      reportError('runtime: prune sibling sessions.json', err);
+    }
+  }
+
+  #isCascadeTrackedLocally(cascadeId: string): boolean {
+    for (const session of this.#sessions.values()) {
+      if (session.cascadeId === cascadeId) {
+        return true;
+      }
+    }
+    for (const persisted of this.#persistedSessions.values()) {
+      if (persisted.cascadeId === cascadeId) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  #findLocallyTrackedSessionByCascadeId(cascadeId: string): {
+    peerId: string;
+    snapshot: CascadeSession;
+    isResident: boolean;
+    residentRef: CascadeSession | undefined;
+  } | null {
+    for (const resident of this.#sessions.values()) {
+      if (resident.cascadeId === cascadeId) {
+        return {
+          peerId: resident.sessionId,
+          snapshot: cloneSessionSnapshot(resident),
+          isResident: true,
+          residentRef: resident,
+        };
+      }
+    }
+    for (const [peerId, persisted] of this.#persistedSessions.entries()) {
+      if (persisted.cascadeId === cascadeId) {
+        const snapshot = hydrateSessionFromDisk(persisted);
+        if (this.#verifiedPersistedCascades.has(verifiedCascadeKey(peerId, persisted.cascadeId))) {
+          snapshot.verified = true;
+        }
+        return {
+          peerId,
+          snapshot,
+          isResident: false,
+          residentRef: undefined,
+        };
+      }
+    }
+    return null;
+  }
+
+  async #tryMigrateCrossSlotDirectSession(
+    host: StartedHost,
+    sessionKey: string,
+    incomingPrefixKeys: readonly string[],
+    turnResetEpoch: number,
+    signal?: AbortSignal,
+  ): Promise<CascadeSession | undefined> {
+    const slotDirs = this.#canRunCrossSlotMigration(host.serverHandle);
+    if (slotDirs === null) {
+      return undefined;
+    }
+    const { persistentHomeDir, rootHomeDir } = slotDirs;
+    const isEpochCurrent = (): boolean => this.#resetEpoch === turnResetEpoch;
+
+    let siblings: string[];
+    try {
+      siblings = enumerateSiblingSlotDirs(rootHomeDir, persistentHomeDir);
+    } catch (err) {
+      reportError('runtime: cross-slot enumerate siblings', err);
+      return undefined;
+    }
+
+    interface DirectCandidate {
+      siblingDir: string;
+      cascadeId: string;
+      matchLen: number;
+      lastUsedAt: number;
+    }
+
+    const candidates: DirectCandidate[] = [];
+    for (const siblingDir of siblings) {
+      if (!isEpochCurrent() || signal?.aborted) {
+        return undefined;
+      }
+      try {
+        const lockRes = withIdleSlotLock(siblingDir, () => {
+          const entries = this.#readSlotSessionsFileSync(siblingDir);
+          if (entries === null) {
+            return null;
+          }
+          const entry = entries.find((e) => e.sessionId === sessionKey);
+          if (entry === undefined) {
+            return null;
+          }
+          const snapshot = hydrateSessionFromDisk(entry);
+          if (snapshot.turnAnchors.length === 0) {
+            return null;
+          }
+          const match = findLongestMatchingAnchorAnyTail(snapshot.turnAnchors, incomingPrefixKeys);
+          if (match === null) {
+            return null;
+          }
+          return {
+            siblingDir,
+            cascadeId: entry.cascadeId,
+            matchLen: match.anchor.prefixKeys.length,
+            lastUsedAt: entry.lastUsedAt,
+          };
+        });
+        if (lockRes.acquired && lockRes.value !== null) {
+          candidates.push(lockRes.value);
+        }
+      } catch (err) {
+        reportError('runtime: cross-slot sibling', err);
+        continue;
+      }
+    }
+
+    candidates.sort((a, b) => {
+      if (b.matchLen !== a.matchLen) {
+        return b.matchLen - a.matchLen;
+      }
+      return b.lastUsedAt - a.lastUsedAt;
+    });
+
+    let committedAdopted: PersistedCascadeSession | null = null;
+    for (const candidate of candidates) {
+      if (!isEpochCurrent() || signal?.aborted) {
+        return undefined;
+      }
+      let overflowCascades: string[] = [];
+      try {
+        const lockRes = withIdleSlotLock(candidate.siblingDir, () => {
+          const entries = this.#readSlotSessionsFileSync(candidate.siblingDir);
+          if (entries === null) {
+            return null;
+          }
+          const entry = entries.find(
+            (e) => e.sessionId === sessionKey && e.cascadeId === candidate.cascadeId,
+          );
+          if (entry === undefined) {
+            return null;
+          }
+          if (this.#isCascadeTrackedLocally(entry.cascadeId)) {
+            return null;
+          }
+          const stageRes = stageAndCommitTrajectoryDb({
+            sourceSlotDir: candidate.siblingDir,
+            targetHomeDir: persistentHomeDir,
+            cascadeId: entry.cascadeId,
+            overwriteExistingTarget: true,
+          });
+          if (stageRes !== 'migrated') {
+            return null;
+          }
+
+          const adopted: PersistedCascadeSession = {
+            ...entry,
+            lastUsedAt: Date.now(),
+          };
+          this.#persistedSessions.set(sessionKey, adopted);
+          let persistedOverflow: string[];
+          try {
+            persistedOverflow = this.#persistSessionsSync(persistentHomeDir);
+          } catch (persistErr) {
+            this.#persistedSessions.delete(sessionKey);
+            try {
+              removeTrajectoryDb(persistentHomeDir, entry.cascadeId);
+            } catch (rollbackErr) {
+              reportError('runtime: rollback target trajectory', rollbackErr);
+            }
+            throw persistErr;
+          }
+
+          this.#pruneSessionFromSlotFileSync(candidate.siblingDir, sessionKey);
+          removeTrajectoryDb(candidate.siblingDir, entry.cascadeId);
+          return { adopted, overflowCascades: persistedOverflow };
+        });
+
+        if (lockRes.acquired && lockRes.value !== null) {
+          committedAdopted = lockRes.value.adopted;
+          overflowCascades = lockRes.value.overflowCascades;
+          break;
+        }
+      } catch (err) {
+        reportError('runtime: cross-slot sibling', err);
+        continue;
+      } finally {
+        if (overflowCascades.length > 0) {
+          void this.#deleteServerCascadesBestEffort(overflowCascades);
+        }
+      }
+    }
+
+    if (committedAdopted === null) {
+      return undefined;
+    }
+
+    if (signal?.aborted || !isEpochCurrent()) {
+      return undefined;
+    }
+    await this.#ensureSessionCapacity(sessionKey);
+    if (signal?.aborted || !isEpochCurrent()) {
+      return undefined;
+    }
+
+    const migrated = hydrateSessionFromDisk(committedAdopted);
+    this.#sessions.set(sessionKey, migrated);
+
+    const verifiedOk = await this.#verifySessionTrajectory(
+      host,
+      migrated,
+      signal,
+      turnResetEpoch,
+    );
+    if (!verifiedOk) {
+      if (isEpochCurrent() && this.#sessions.get(sessionKey) === migrated) {
+        this.#sessions.delete(sessionKey);
+      }
+      return undefined;
+    }
+    if (!isEpochCurrent()) {
+      return undefined;
+    }
+    return migrated;
+  }
+
+  async #tryForkCrossSlotPeer(
+    host: StartedHost,
+    incomingPrefixKeys: readonly string[],
+    turnResetEpoch: number,
+    signal: AbortSignal | undefined,
+    tryForkFromVerifiedCandidate: (candidate: {
+      sourceSession: CascadeSession;
+      anchor: TurnAnchor;
+      index: number;
+    }) => Promise<boolean>,
+  ): Promise<boolean> {
+    const slotDirs = this.#canRunCrossSlotMigration(host.serverHandle);
+    if (slotDirs === null) {
+      return false;
+    }
+    const { persistentHomeDir, rootHomeDir } = slotDirs;
+    const isEpochCurrent = (): boolean => this.#resetEpoch === turnResetEpoch;
+
+    let siblings: string[];
+    try {
+      siblings = enumerateSiblingSlotDirs(rootHomeDir, persistentHomeDir);
+    } catch (err) {
+      reportError('runtime: cross-slot enumerate siblings', err);
+      return false;
+    }
+
+    interface PeerCandidate {
+      siblingDir: string;
+      peerId: string;
+      cascadeId: string;
+      matchLen: number;
+      lastUsedAt: number;
+    }
+
+    const candidates: PeerCandidate[] = [];
+    for (const siblingDir of siblings) {
+      if (!isEpochCurrent() || signal?.aborted) {
+        return false;
+      }
+      try {
+        const lockRes = withIdleSlotLock(siblingDir, () => {
+          const entries = this.#readSlotSessionsFileSync(siblingDir);
+          if (entries === null) {
+            return [];
+          }
+          const matched: PeerCandidate[] = [];
+          for (const entry of entries) {
+            if (this.#sessions.has(entry.sessionId) || this.#persistedSessions.has(entry.sessionId)) {
+              continue;
+            }
+            if (this.#isCascadeTrackedLocally(entry.cascadeId)) {
+              continue;
+            }
+            const snapshot = hydrateSessionFromDisk(entry);
+            if (snapshot.turnAnchors.length === 0) {
+              continue;
+            }
+            const match = findLongestMatchingAnchorAnyTail(snapshot.turnAnchors, incomingPrefixKeys);
+            if (match !== null) {
+              matched.push({
+                siblingDir,
+                peerId: entry.sessionId,
+                cascadeId: entry.cascadeId,
+                matchLen: match.anchor.prefixKeys.length,
+                lastUsedAt: entry.lastUsedAt,
+              });
+            }
+          }
+          return matched;
+        });
+        if (lockRes.acquired && lockRes.value.length > 0) {
+          candidates.push(...lockRes.value);
+        }
+      } catch (err) {
+        reportError('runtime: cross-slot sibling', err);
+        continue;
+      }
+    }
+
+    candidates.sort((a, b) => {
+      if (b.matchLen !== a.matchLen) {
+        return b.matchLen - a.matchLen;
+      }
+      return b.lastUsedAt - a.lastUsedAt;
+    });
+
+    for (const candidate of candidates) {
+      if (!isEpochCurrent() || signal?.aborted) {
+        break;
+      }
+
+      let peerId: string;
+      let peerSnapshot: CascadeSession;
+      let isResident: boolean;
+      let residentRef: CascadeSession | undefined;
+
+      const localReuseBeforeLock = this.#findLocallyTrackedSessionByCascadeId(candidate.cascadeId);
+      if (localReuseBeforeLock !== null) {
+        peerId = localReuseBeforeLock.peerId;
+        peerSnapshot = localReuseBeforeLock.snapshot;
+        isResident = localReuseBeforeLock.isResident;
+        residentRef = localReuseBeforeLock.residentRef;
+      } else if (
+        this.#sessions.has(candidate.peerId) ||
+        this.#persistedSessions.has(candidate.peerId)
+      ) {
+        continue;
+      } else {
+        let overflowCascades: string[] = [];
+        let migratedAdopted: PersistedCascadeSession | null = null;
+        let checkLocalReuseAfterMiss = false;
+
+        try {
+          const lockRes = withIdleSlotLock(candidate.siblingDir, () => {
+            const entries = this.#readSlotSessionsFileSync(candidate.siblingDir);
+            if (entries === null) {
+              return { status: 'toctou_miss' as const };
+            }
+            const entry = entries.find(
+              (e) => e.sessionId === candidate.peerId && e.cascadeId === candidate.cascadeId,
+            );
+            if (entry === undefined) {
+              return { status: 'toctou_miss' as const };
+            }
+            if (
+              this.#sessions.has(entry.sessionId) ||
+              this.#persistedSessions.has(entry.sessionId) ||
+              this.#isCascadeTrackedLocally(entry.cascadeId)
+            ) {
+              return { status: 'collision' as const };
+            }
+            const stageRes = stageAndCommitTrajectoryDb({
+              sourceSlotDir: candidate.siblingDir,
+              targetHomeDir: persistentHomeDir,
+              cascadeId: entry.cascadeId,
+              overwriteExistingTarget: true,
+            });
+            if (stageRes !== 'migrated') {
+              return { status: 'skip' as const };
+            }
+
+            const adopted: PersistedCascadeSession = {
+              ...entry,
+              lastUsedAt: Date.now(),
+            };
+            this.#persistedSessions.set(entry.sessionId, adopted);
+            let persistedOverflow: string[];
+            try {
+              persistedOverflow = this.#persistSessionsSync(persistentHomeDir);
+            } catch (persistErr) {
+              this.#persistedSessions.delete(entry.sessionId);
+              try {
+                removeTrajectoryDb(persistentHomeDir, entry.cascadeId);
+              } catch (rollbackErr) {
+                reportError('runtime: rollback target trajectory', rollbackErr);
+              }
+              throw persistErr;
+            }
+
+            this.#pruneSessionFromSlotFileSync(candidate.siblingDir, entry.sessionId);
+            removeTrajectoryDb(candidate.siblingDir, entry.cascadeId);
+            return {
+              status: 'migrated' as const,
+              adopted,
+              overflowCascades: persistedOverflow,
+            };
+          });
+
+          if (!lockRes.acquired) {
+            checkLocalReuseAfterMiss = true;
+          } else if (lockRes.value.status === 'toctou_miss') {
+            checkLocalReuseAfterMiss = true;
+          } else if (lockRes.value.status === 'migrated') {
+            migratedAdopted = lockRes.value.adopted;
+            overflowCascades = lockRes.value.overflowCascades;
+          } else {
+            continue;
+          }
+        } catch (err) {
+          reportError('runtime: cross-slot sibling', err);
+          continue;
+        } finally {
+          if (overflowCascades.length > 0) {
+            void this.#deleteServerCascadesBestEffort(overflowCascades);
+          }
+        }
+
+        if (checkLocalReuseAfterMiss) {
+          const localReuseAfterMiss = this.#findLocallyTrackedSessionByCascadeId(
+            candidate.cascadeId,
+          );
+          if (localReuseAfterMiss === null) {
+            continue;
+          }
+          peerId = localReuseAfterMiss.peerId;
+          peerSnapshot = localReuseAfterMiss.snapshot;
+          isResident = localReuseAfterMiss.isResident;
+          residentRef = localReuseAfterMiss.residentRef;
+        } else {
+          peerId = migratedAdopted!.sessionId;
+          peerSnapshot = hydrateSessionFromDisk(migratedAdopted!);
+          isResident = false;
+          residentRef = undefined;
+        }
+      }
+
+      const wasIdleBefore = this.#isPeerUnlockedAndIdle(peerId, this.#sessions.get(peerId));
+      let verifiedSource = peerSnapshot;
+      if (!verifiedSource.verified) {
+        const res = await this.#computeTrajectoryVerification(host, verifiedSource, signal);
+        if (!isEpochCurrent() || signal?.aborted) {
+          break;
+        }
+        const currentResident = this.#sessions.get(peerId);
+        const currentPersisted = this.#persistedSessions.get(peerId);
+        const stillIdle = this.#isPeerUnlockedAndIdle(peerId, currentResident);
+        const canWriteBack =
+          isEpochCurrent() &&
+          wasIdleBefore &&
+          stillIdle &&
+          (isResident
+            ? currentResident !== undefined &&
+              currentResident === residentRef &&
+              currentResident.cascadeId === candidate.cascadeId
+            : currentResident === undefined &&
+              currentPersisted !== undefined &&
+              currentPersisted.cascadeId === candidate.cascadeId);
+
+        if (!res.ok) {
+          if (canWriteBack) {
+            if (currentResident !== undefined) {
+              this.#sessions.delete(peerId);
+            }
+            this.#persistedSessions.delete(peerId);
+            this.#deleteVerifiedPersistedBySessionId(peerId);
+            this.#persistSessionsSync();
+            if (res.staleCascadeIdToDelete !== null) {
+              void host.client
+                .deleteCascadeTrajectory({ cascadeId: res.staleCascadeIdToDelete })
+                .catch(reportDeleteFailure);
+            }
+          }
+          continue;
+        }
+
+        if (canWriteBack) {
+          this.#verifiedPersistedCascades.add(
+            verifiedCascadeKey(peerId, res.verifiedSnapshot.cascadeId),
+          );
+          if (currentResident !== undefined) {
+            currentResident.turnAnchors = res.verifiedSnapshot.turnAnchors;
+            currentResident.verified = true;
+            currentResident.lastStepCount = res.verifiedSnapshot.lastStepCount;
+            currentResident.lastMetaCount = res.verifiedSnapshot.lastMetaCount;
+            currentResident.dirty = res.verifiedSnapshot.dirty;
+            currentResident.advertisedToolDigests = res.verifiedSnapshot.advertisedToolDigests;
+            currentResident.advertisedToolSchemaDigests =
+              res.verifiedSnapshot.advertisedToolSchemaDigests;
+            this.#syncResidentToPersistedAndSave(currentResident);
+          } else {
+            const nextPersisted = serializeSessionForDisk(res.verifiedSnapshot);
+            if (stableCanonicalJson(nextPersisted) !== stableCanonicalJson(currentPersisted)) {
+              this.#persistedSessions.set(peerId, nextPersisted);
+              this.#persistSessionsSync();
+            }
+          }
+        }
+        verifiedSource = res.verifiedSnapshot;
+      }
+
+      const verifiedMatch = findLongestMatchingAnchorAnyTail(
+        verifiedSource.turnAnchors,
+        incomingPrefixKeys,
+      );
+      if (verifiedMatch === null) {
+        continue;
+      }
+
+      if (
+        await tryForkFromVerifiedCandidate({
+          sourceSession: verifiedSource,
+          anchor: verifiedMatch.anchor,
+          index: verifiedMatch.index,
+        })
+      ) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
   #resolveSessionsHomeDir(overrideHomeDir?: string): string | undefined {
     if (overrideHomeDir !== undefined && overrideHomeDir.trim().length > 0) {
       return resolve(overrideHomeDir.trim());
@@ -3129,7 +3934,10 @@ export class LgsvrRuntime {
 
   #ensurePersistedLoaded(): void {
     const homeDir = this.#resolveSessionsHomeDir();
-    if (homeDir === undefined || this.#loadedSessionsHomeDir === homeDir) {
+    if (
+      homeDir === undefined ||
+      (this.#loadedSessionsHomeDir !== null && samePath(this.#loadedSessionsHomeDir, homeDir))
+    ) {
       return;
     }
 
@@ -3150,42 +3958,30 @@ export class LgsvrRuntime {
       );
     }
 
-    let parsed: unknown;
+    let rawText: string;
     try {
-      const rawText = readFileSync(sessionsPath, 'utf8').replace(/^\uFEFF/, '');
-      parsed = JSON.parse(rawText);
+      rawText = readFileSync(sessionsPath, 'utf8');
     } catch (err) {
       reportError('runtime: read sessions.json', err);
       this.#sessionsLoadCorruptedHomeDir = homeDir;
       return;
     }
 
-    if (!isPlainRecord(parsed) || parsed['version'] !== 1 || !Array.isArray(parsed['sessions'])) {
+    const entries = parsePersistedSessionEntries(rawText);
+    if (entries === null) {
       reportError('runtime: invalid sessions.json format or version', new SyntaxError());
       this.#sessionsLoadCorruptedHomeDir = homeDir;
       return;
     }
 
-    if (this.#sessionsLoadCorruptedHomeDir === homeDir) {
+    if (
+      this.#sessionsLoadCorruptedHomeDir !== null &&
+      samePath(this.#sessionsLoadCorruptedHomeDir, homeDir)
+    ) {
       this.#sessionsLoadCorruptedHomeDir = null;
     }
 
-    const entries: PersistedCascadeSession[] = [];
-    for (const raw of parsed['sessions']) {
-      if (
-        isPlainRecord(raw) &&
-        typeof raw['sessionId'] === 'string' &&
-        raw['sessionId'].length > 0 &&
-        typeof raw['cascadeId'] === 'string' &&
-        raw['cascadeId'].length > 0 &&
-        typeof raw['modelId'] === 'string' &&
-        typeof raw['modelEnum'] === 'string'
-      ) {
-        entries.push(raw as unknown as PersistedCascadeSession);
-      }
-    }
-
-    entries.sort((a, b) => (b.lastUsedAt ?? 0) - (a.lastUsedAt ?? 0));
+    entries.sort((a, b) => b.lastUsedAt - a.lastUsedAt);
     for (const entry of entries.slice(0, MAX_PERSISTED_SESSIONS)) {
       if (!this.#persistedSessions.has(entry.sessionId)) {
         this.#persistedSessions.set(entry.sessionId, entry);
@@ -3239,91 +4035,28 @@ export class LgsvrRuntime {
       } else {
         this.#persistedSessions.delete(entry.sessionId);
         this.#sessions.delete(entry.sessionId);
+        this.#verifiedPersistedCascades.delete(
+          verifiedCascadeKey(entry.sessionId, entry.cascadeId),
+        );
         if (entry.cascadeId.length > 0) {
           overflowCascades.push(entry.cascadeId);
         }
       }
     }
 
-    if (homeDir === undefined || this.#sessionsLoadCorruptedHomeDir === homeDir) {
+    if (
+      homeDir === undefined ||
+      (this.#sessionsLoadCorruptedHomeDir !== null &&
+        samePath(this.#sessionsLoadCorruptedHomeDir, homeDir))
+    ) {
       return overflowCascades;
     }
 
-    assertSafePersistencePath(homeDir, 'sessions home directory');
-    mkdirSync(homeDir, { recursive: true, mode: 0o700 });
-    const homeSt = lstatSync(homeDir, { throwIfNoEntry: false });
-    if (homeSt === undefined || homeSt.isSymbolicLink() || !homeSt.isDirectory()) {
-      throw new LgsvrError(
-        'failed_precondition',
-        `Invalid sessions home directory: ${homeDir}`,
-        { retryable: false },
-      );
-    }
-
-    const sessionsPath = join(homeDir, 'sessions.json');
-    assertSafePersistencePath(sessionsPath, 'sessions.json');
-    const existingSt = lstatSync(sessionsPath, { throwIfNoEntry: false });
-    if (existingSt !== undefined && (existingSt.isSymbolicLink() || !existingSt.isFile())) {
-      throw new LgsvrError(
-        'failed_precondition',
-        `Refusing to overwrite symlink or non-file sessions.json: ${sessionsPath}`,
-        { retryable: false },
-      );
-    }
-
-    this.#persistSeq += 1;
-    const tmpPath = join(homeDir, `sessions.json.${process.pid}.${this.#persistSeq}.tmp`);
     const payload: PersistedSessionsFile = {
       version: 1,
       sessions: surviving,
     };
-
-    try {
-      writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, {
-        encoding: 'utf8',
-        mode: 0o600,
-      });
-      if (process.platform !== 'win32') {
-        try {
-          chmodSync(tmpPath, 0o600);
-        } catch (err) {
-          reportError('runtime: chmod sessions.json temp file', err);
-        }
-      }
-
-      for (let retry = 0; ; retry++) {
-        const preRenameSt = lstatSync(sessionsPath, { throwIfNoEntry: false });
-        if (
-          preRenameSt !== undefined &&
-          (preRenameSt.isSymbolicLink() || !preRenameSt.isFile())
-        ) {
-          throw new LgsvrError(
-            'failed_precondition',
-            `Refusing to overwrite symlink or non-file sessions.json: ${sessionsPath}`,
-            { retryable: false },
-          );
-        }
-        try {
-          renameSync(tmpPath, sessionsPath);
-          break;
-        } catch (err) {
-          const code = (err as NodeJS.ErrnoException | undefined)?.code;
-          if ((code === 'EPERM' || code === 'EACCES') && retry < RENAME_MAX_RETRIES) {
-            sleepSyncBrief(10 * (retry + 1));
-            continue;
-          }
-          throw err;
-        }
-      }
-    } finally {
-      if (existsSync(tmpPath)) {
-        try {
-          unlinkSync(tmpPath);
-        } catch (err) {
-          reportError('runtime: remove sessions.json temp file', err);
-        }
-      }
-    }
+    this.#writeJsonFileAtomicSync(homeDir, 'sessions.json', payload, 'sessions.json');
 
     return overflowCascades;
   }
@@ -3346,6 +4079,11 @@ export class LgsvrRuntime {
 
   #evictResidentSessionToDiskMemoryOnly(victim: CascadeSession): void {
     if (victim.cascadeId.length > 0) {
+      if (victim.verified) {
+        this.#verifiedPersistedCascades.add(
+          verifiedCascadeKey(victim.sessionId, victim.cascadeId),
+        );
+      }
       this.#persistedSessions.set(victim.sessionId, serializeSessionForDisk(victim));
     }
     this.#sessions.delete(victim.sessionId);
@@ -3410,6 +4148,9 @@ export class LgsvrRuntime {
       return undefined;
     }
     const hydrated = hydrateSessionFromDisk(persisted);
+    if (this.#verifiedPersistedCascades.has(verifiedCascadeKey(sessionId, persisted.cascadeId))) {
+      hydrated.verified = true;
+    }
     this.#sessions.set(sessionId, hydrated);
     return hydrated;
   }
@@ -3530,6 +4271,7 @@ export class LgsvrRuntime {
       session.verified = true;
       if (epochCurrent) {
         this.#persistedSessions.delete(session.sessionId);
+        this.#deleteVerifiedPersistedBySessionId(session.sessionId);
         this.#persistSessionsSync();
       }
       if (res.staleCascadeIdToDelete !== null) {
@@ -3616,6 +4358,9 @@ export class LgsvrRuntime {
       }
       const isSelf = peerId === targetSessionKey;
       const snapshot = hydrateSessionFromDisk(persisted);
+      if (this.#verifiedPersistedCascades.has(verifiedCascadeKey(peerId, persisted.cascadeId))) {
+        snapshot.verified = true;
+      }
       const match = findLongestMatchingAnchorAnyTail(snapshot.turnAnchors, incomingPrefixKeys);
       if (match !== null) {
         candidates.push({
@@ -3682,17 +4427,21 @@ export class LgsvrRuntime {
                 res.verifiedSnapshot.advertisedToolSchemaDigests;
               this.#syncResidentToPersistedAndSave(currentResident);
             } else {
-              this.#persistedSessions.set(
-                candidate.peerId,
-                serializeSessionForDisk(res.verifiedSnapshot),
+              this.#verifiedPersistedCascades.add(
+                verifiedCascadeKey(candidate.peerId, candidate.expectedCascadeId),
               );
-              this.#persistSessionsSync();
+              const nextPersisted = serializeSessionForDisk(res.verifiedSnapshot);
+              if (stableCanonicalJson(nextPersisted) !== stableCanonicalJson(currentPersisted)) {
+                this.#persistedSessions.set(candidate.peerId, nextPersisted);
+                this.#persistSessionsSync();
+              }
             }
           } else {
             if (currentResident !== undefined) {
               this.#sessions.delete(candidate.peerId);
             }
             this.#persistedSessions.delete(candidate.peerId);
+            this.#deleteVerifiedPersistedBySessionId(candidate.peerId);
             this.#persistSessionsSync();
             if (res.staleCascadeIdToDelete !== null) {
               void host.client

@@ -8,7 +8,9 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { createServer as createHttpServer, request as httpRequest } from 'node:http';
@@ -213,11 +215,20 @@ function createTestRuntime(configOverrides = {}, fakeOptions = {}) {
           ...perFakeOpts,
         });
         fakes.push(fake);
-        return fake.toServerHandle(
-          fakeOptions.persistentHomeDir
-            ? { persistentHomeDir: fakeOptions.persistentHomeDir }
-            : {},
-        );
+        const effectiveRootHomeDir =
+          'rootHomeDir' in perFakeOpts ? perFakeOpts.rootHomeDir : fakeOptions.rootHomeDir;
+        const effectivePersistentHomeDir =
+          'persistentHomeDir' in perFakeOpts
+            ? perFakeOpts.persistentHomeDir
+            : fakeOptions.persistentHomeDir;
+        const handleOpts = {};
+        if (effectiveRootHomeDir !== undefined) {
+          handleOpts.rootHomeDir = effectiveRootHomeDir;
+        }
+        if (effectivePersistentHomeDir !== undefined) {
+          handleOpts.persistentHomeDir = effectivePersistentHomeDir;
+        }
+        return fake.toServerHandle(handleOpts);
       },
     },
   );
@@ -1988,7 +1999,11 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
       writeFileSync(primarySessionsPath, goldenJson, 'utf8');
 
       // Simulate primary process holding <primaryHome>/owner.lock with a live PID (process.pid)
-      writeFileSync(join(primaryHome, 'owner.lock'), `${process.pid}\n`, 'utf8');
+      writeFileSync(
+        join(primaryHome, 'owner.lock'),
+        `${JSON.stringify({ pid: process.pid, startedAt: Date.now() })}\n`,
+        'utf8',
+      );
       process.env.PI_AGY_LGSVR_HOME = primaryHome;
 
       // 10a. Production runtime (NO testHost) cold resetSession() & sweepIdleSessions() never touch primary sessions.json
@@ -3923,6 +3938,1449 @@ int main(void) {
         proxyServer.closeAllConnections?.();
         await new Promise((r) => proxyServer.close(() => r()));
       }
+    }
+  });
+
+  it('23. migrates direct cross-slot sessions (Step 3 & Step 4) with two-pass ranking, WAL+DB copy, orphan overwrite, tracked collision skip, and corruption lockout', async () => {
+    const rootHome = makeTempDir('pi-agy-xslot-direct-');
+    const slot1 = join(rootHome, 'slots', 'slot-1');
+    const slot2 = join(rootHome, 'slots', 'slot-2');
+    const convDirOf = (dir) => join(dir, 'antigravity', 'conversations');
+
+    try {
+      mkdirSync(convDirOf(rootHome), { recursive: true });
+      mkdirSync(convDirOf(slot1), { recursive: true });
+      mkdirSync(convDirOf(slot2), { recursive: true });
+
+      // Seed S1 in slot-1 (1 turn) and slot-2 (3 turns) using real runtime runs so anchors match exactly
+      const store = createTrajectoryStore();
+
+      const { runtime: rt1, fakes: fakes1 } = createTestRuntime(
+        {},
+        { trajectoryStore: store, rootHomeDir: rootHome, persistentHomeDir: slot1 },
+      );
+      let cidShort = '';
+      let cidStep4 = '';
+      try {
+        fakes1[0]?.enqueueScenario?.({ text: ['unused'] });
+        await rt1.listModels();
+        fakes1[0].enqueueScenario({ text: ['A1'] });
+        await collectTurn(
+          rt1.runTurn({
+            sessionId: 'S1',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-xslot',
+            tools: [],
+            messages: [userMsg('U1')],
+          }),
+        );
+        cidShort = rt1.getStatus().sessions.find((s) => s.sessionId === 'S1').cascadeId;
+
+        // Also seed S2 (2 turns) in slot-1 for Step 4 rollback test
+        fakes1[0].enqueueScenario({ text: ['S2-A1'] });
+        await collectTurn(
+          rt1.runTurn({
+            sessionId: 'S2',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-s2',
+            tools: [],
+            messages: [userMsg('S2-U1')],
+          }),
+        );
+        fakes1[0].enqueueScenario({ text: ['S2-A2'] });
+        await collectTurn(
+          rt1.runTurn({
+            sessionId: 'S2',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-s2',
+            tools: [],
+            messages: [userMsg('S2-U1'), assistantMsg('S2-A1'), userMsg('S2-U2')],
+          }),
+        );
+        cidStep4 = rt1.getStatus().sessions.find((s) => s.sessionId === 'S2').cascadeId;
+      } finally {
+        await rt1.dispose();
+      }
+
+      const { runtime: rt2, fakes: fakes2 } = createTestRuntime(
+        {},
+        { trajectoryStore: store, rootHomeDir: rootHome, persistentHomeDir: slot2 },
+      );
+      let cidLong = '';
+      try {
+        await rt2.listModels();
+        fakes2[0].enqueueScenario({ text: ['A1'] });
+        await collectTurn(
+          rt2.runTurn({
+            sessionId: 'S1',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-xslot',
+            tools: [],
+            messages: [userMsg('U1')],
+          }),
+        );
+        fakes2[0].enqueueScenario({ text: ['A2'] });
+        await collectTurn(
+          rt2.runTurn({
+            sessionId: 'S1',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-xslot',
+            tools: [],
+            messages: [userMsg('U1'), assistantMsg('A1'), userMsg('U2')],
+          }),
+        );
+        fakes2[0].enqueueScenario({ text: ['A3'] });
+        await collectTurn(
+          rt2.runTurn({
+            sessionId: 'S1',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-xslot',
+            tools: [],
+            messages: [
+              userMsg('U1'),
+              assistantMsg('A1'),
+              userMsg('U2'),
+              assistantMsg('A2'),
+              userMsg('U3'),
+            ],
+          }),
+        );
+        cidLong = rt2.getStatus().sessions.find((s) => s.sessionId === 'S1').cascadeId;
+      } finally {
+        await rt2.dispose();
+      }
+
+      // Place SQLite .db + .db-wal files in slot-1 & slot-2
+      writeFileSync(join(convDirOf(slot1), `${cidShort}.db`), 'slot1-short-db');
+      writeFileSync(join(convDirOf(slot1), `${cidStep4}.db`), 'slot1-step4-db');
+      writeFileSync(join(convDirOf(slot2), `${cidLong}.db`), 'slot2-long-db-bytes');
+      writeFileSync(join(convDirOf(slot2), `${cidLong}.db-wal`), 'slot2-long-wal-bytes');
+
+      // Pre-plant an untracked crash orphan .db + .db-shm in rootHome for cidLong
+      writeFileSync(join(convDirOf(rootHome), `${cidLong}.db`), 'stale-orphan-db');
+      writeFileSync(join(convDirOf(rootHome), `${cidLong}.db-shm`), 'stale-orphan-shm');
+
+      // 23a. Direct Step 3 resume in rootHome picks slot-2 (longest match), overwrites orphan, prunes slot-2
+      const { runtime: rtRoot, fakes: rootFakes } = createTestRuntime(
+        {},
+        { trajectoryStore: store, rootHomeDir: rootHome, persistentHomeDir: rootHome },
+      );
+      try {
+        await rtRoot.listModels();
+        const fake = rootFakes[0];
+        fake.enqueueScenario({ text: ['A4-from-root'] });
+
+        const res = await collectTurn(
+          rtRoot.runTurn({
+            sessionId: 'S1',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-xslot',
+            tools: [],
+            messages: [
+              userMsg('U1'),
+              assistantMsg('A1'),
+              userMsg('U2'),
+              assistantMsg('A2'),
+              userMsg('U3'),
+              assistantMsg('A3'),
+              userMsg('U4'),
+            ],
+          }),
+        );
+        assert.equal(res.text, 'A4-from-root');
+        assert.equal(
+          fake.rpcLog.filter((r) => r.method === 'StartCascade').length,
+          0,
+          'Step 3 cross-slot resume must not call StartCascade',
+        );
+        const sendCalls = fake.rpcLog.filter((r) => r.method === 'SendUserCascadeMessage');
+        assert.equal(sendCalls[sendCalls.length - 1].body.cascadeId, cidLong);
+
+        // Verify target has slot-2's .db & .db-wal, orphan .db-shm removed, and slot-2 pruned
+        assert.equal(readFileSync(join(convDirOf(rootHome), `${cidLong}.db`), 'utf8'), 'slot2-long-db-bytes');
+        assert.equal(readFileSync(join(convDirOf(rootHome), `${cidLong}.db-wal`), 'utf8'), 'slot2-long-wal-bytes');
+        assert.equal(existsSync(join(convDirOf(rootHome), `${cidLong}.db-shm`)), false);
+        assert.equal(existsSync(join(convDirOf(slot2), `${cidLong}.db`)), false);
+        assert.equal(existsSync(join(convDirOf(slot2), `${cidLong}.db-wal`)), false);
+        const slot2Sessions = JSON.parse(readFileSync(join(slot2, 'sessions.json'), 'utf8')).sessions;
+        assert.equal(slot2Sessions.some((s) => s.sessionId === 'S1'), false);
+        // slot-1 still intact
+        assert.equal(existsSync(join(convDirOf(slot1), `${cidShort}.db`)), true);
+
+        // 23b. Step 4 rollback after cross-slot migration hydrates executor (GetCascadeTrajectorySteps before RevertToCascadeStep)
+        const rpcStartIdx = fake.rpcLog.length;
+        fake.enqueueScenario({ text: ['S2-A2-edited'] });
+        const step4Res = await collectTurn(
+          rtRoot.runTurn({
+            sessionId: 'S2',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-s2',
+            tools: [],
+            messages: [userMsg('S2-U1'), assistantMsg('S2-A1'), userMsg('S2-U2-edited')],
+          }),
+        );
+        assert.equal(step4Res.text, 'S2-A2-edited');
+        const step4Rpcs = fake.rpcLog.slice(rpcStartIdx);
+        assert.equal(step4Rpcs.filter((r) => r.method === 'StartCascade').length, 0);
+        const getStepsIdx = step4Rpcs.findIndex(
+          (r) => r.method === 'GetCascadeTrajectorySteps' && r.body.cascadeId === cidStep4,
+        );
+        const revertIdx = step4Rpcs.findIndex(
+          (r) => r.method === 'RevertToCascadeStep' && r.body.cascadeId === cidStep4,
+        );
+        assert.ok(getStepsIdx >= 0, 'Must call GetCascadeTrajectorySteps to hydrate migrated trajectory');
+        assert.ok(revertIdx > getStepsIdx, 'GetCascadeTrajectorySteps must run BEFORE RevertToCascadeStep');
+
+        // 23c. Tracked target collision skip: seed S4 in slot-1 sharing cidLong (already tracked by S1 in rootHome)
+        const rootSessionsNow = JSON.parse(readFileSync(join(rootHome, 'sessions.json'), 'utf8')).sessions;
+        const s1Entry = rootSessionsNow.find((s) => s.sessionId === 'S1');
+        writeFileSync(
+          join(slot1, 'sessions.json'),
+          `${JSON.stringify({ version: 1, sessions: [{ ...s1Entry, sessionId: 'S4' }] }, null, 2)}\n`,
+        );
+        writeFileSync(join(convDirOf(slot1), `${cidLong}.db`), 'slot1-collision-db');
+
+        const collisionStartIdx = fake.rpcLog.length;
+        fake.enqueueScenario({ text: ['S4-fresh'] });
+        const s4Res = await collectTurn(
+          rtRoot.runTurn({
+            sessionId: 'S4',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-xslot',
+            tools: [],
+            messages: [userMsg('U1'), assistantMsg('A1'), userMsg('U2')],
+          }),
+        );
+        assert.equal(s4Res.text, 'S4-fresh');
+        const collisionRpcs = fake.rpcLog.slice(collisionStartIdx);
+        assert.equal(
+          collisionRpcs.filter((r) => r.method === 'ForkConversation').length,
+          1,
+          'Tracked cascadeId collision must skip direct migration (and fall through to local Step 5 fork)',
+        );
+        assert.equal(readFileSync(join(convDirOf(rootHome), `${cidLong}.db`), 'utf8'), 'slot2-long-db-bytes');
+        assert.equal(existsSync(join(convDirOf(slot1), `${cidLong}.db`)), true);
+      } finally {
+        await rtRoot.dispose();
+      }
+
+      // 23d. Corruption lockout gate: corrupt rootHome/sessions.json prevents cross-slot migration
+      writeFileSync(join(rootHome, 'sessions.json'), '{corrupt-json', 'utf8');
+      const { runtime: rtCorrupt, fakes: corruptFakes } = createTestRuntime(
+        {},
+        { trajectoryStore: store, rootHomeDir: rootHome, persistentHomeDir: rootHome },
+      );
+      try {
+        await rtCorrupt.listModels();
+        corruptFakes[0].enqueueScenario({ text: ['fresh-under-corrupt'] });
+        const res = await collectTurn(
+          rtCorrupt.runTurn({
+            sessionId: 'S4',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-xslot',
+            tools: [],
+            messages: [userMsg('U1'), assistantMsg('A1'), userMsg('U2')],
+          }),
+        );
+        assert.equal(res.text, 'fresh-under-corrupt');
+        assert.equal(corruptFakes[0].rpcLog.filter((r) => r.method === 'StartCascade').length, 1);
+        assert.equal(readFileSync(join(rootHome, 'sessions.json'), 'utf8'), '{corrupt-json');
+        assert.equal(existsSync(join(convDirOf(slot1), `${cidLong}.db`)), true);
+      } finally {
+        await rtCorrupt.dispose();
+      }
+    } finally {
+      rmSync(rootHome, { recursive: true, force: true });
+    }
+  });
+
+  it('24. skips live-locked sibling slots and isolates corrupt/broken siblings while migrating from healthy idle siblings', async () => {
+    const rootHome = makeTempDir('pi-agy-xslot-isolation-');
+    const slot1 = join(rootHome, 'slots', 'slot-1');
+    const slot2 = join(rootHome, 'slots', 'slot-2');
+    const slot3 = join(rootHome, 'slots', 'slot-3');
+    const convDirOf = (dir) => join(dir, 'antigravity', 'conversations');
+
+    try {
+      mkdirSync(convDirOf(rootHome), { recursive: true });
+      mkdirSync(convDirOf(slot1), { recursive: true });
+      mkdirSync(convDirOf(slot2), { recursive: true });
+      mkdirSync(convDirOf(slot3), { recursive: true });
+
+      const store = createTrajectoryStore();
+      // Seed S1 in slot-3 (healthy idle)
+      const { runtime: rtSeed, fakes: seedFakes } = createTestRuntime(
+        {},
+        { trajectoryStore: store, rootHomeDir: rootHome, persistentHomeDir: slot3 },
+      );
+      let cidSlot3 = '';
+      try {
+        await rtSeed.listModels();
+        seedFakes[0].enqueueScenario({ text: ['A1'] });
+        await collectTurn(
+          rtSeed.runTurn({
+            sessionId: 'S1',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-iso',
+            tools: [],
+            messages: [userMsg('U1')],
+          }),
+        );
+        cidSlot3 = rtSeed.getStatus().sessions.find((s) => s.sessionId === 'S1').cascadeId;
+      } finally {
+        await rtSeed.dispose();
+      }
+      writeFileSync(join(convDirOf(slot3), `${cidSlot3}.db`), 'slot3-healthy-db');
+
+      // slot-1: live-PID locked with the same sessionId (must be skipped untouched)
+      const slot3Json = readFileSync(join(slot3, 'sessions.json'), 'utf8');
+      writeFileSync(join(slot1, 'sessions.json'), slot3Json, 'utf8');
+      writeFileSync(join(convDirOf(slot1), `${cidSlot3}.db`), 'slot1-live-db');
+      writeFileSync(
+        join(slot1, 'owner.lock'),
+        `${JSON.stringify({ pid: process.pid, startedAt: Date.now() })}\n`,
+        'utf8',
+      );
+
+      // slot-2: corrupt sessions.json (must be isolated via reportError, not abort scan)
+      writeFileSync(join(slot2, 'sessions.json'), '{{{broken', 'utf8');
+
+      const { runtime: rtRoot, fakes: rootFakes } = createTestRuntime(
+        {},
+        { trajectoryStore: store, rootHomeDir: rootHome, persistentHomeDir: rootHome },
+      );
+      try {
+        await rtRoot.listModels();
+        rootFakes[0].enqueueScenario({ text: ['A2-from-slot3'] });
+        const res = await collectTurn(
+          rtRoot.runTurn({
+            sessionId: 'S1',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-iso',
+            tools: [],
+            messages: [userMsg('U1'), assistantMsg('A1'), userMsg('U2')],
+          }),
+        );
+        assert.equal(res.text, 'A2-from-slot3');
+        assert.equal(rootFakes[0].rpcLog.filter((r) => r.method === 'StartCascade').length, 0);
+        // Migrated from slot-3, while slot-1 (live) remained untouched
+        assert.equal(readFileSync(join(convDirOf(rootHome), `${cidSlot3}.db`), 'utf8'), 'slot3-healthy-db');
+        assert.equal(existsSync(join(convDirOf(slot3), `${cidSlot3}.db`)), false);
+        assert.equal(readFileSync(join(convDirOf(slot1), `${cidSlot3}.db`), 'utf8'), 'slot1-live-db');
+      } finally {
+        await rtRoot.dispose();
+      }
+    } finally {
+      rmSync(rootHome, { recursive: true, force: true });
+    }
+  });
+
+  it('25. migrates cross-slot Step 5 peer for ForkConversation, skips colliding sessionId, reuses concurrent migrations, and guards reset epoch', async () => {
+    const rootHome = makeTempDir('pi-agy-xslot-step5-');
+    const slot1 = join(rootHome, 'slots', 'slot-1');
+    const slot2 = join(rootHome, 'slots', 'slot-2');
+    const convDirOf = (dir) => join(dir, 'antigravity', 'conversations');
+
+    try {
+      mkdirSync(convDirOf(rootHome), { recursive: true });
+      mkdirSync(convDirOf(slot1), { recursive: true });
+      mkdirSync(convDirOf(slot2), { recursive: true });
+
+      const store = createTrajectoryStore();
+      // Seed parent P1 in slot-2
+      const { runtime: rtSeed, fakes: seedFakes } = createTestRuntime(
+        {},
+        { trajectoryStore: store, rootHomeDir: rootHome, persistentHomeDir: slot2 },
+      );
+      let p1Cid = '';
+      try {
+        await rtSeed.listModels();
+        seedFakes[0].enqueueScenario({ text: ['Parent reply'] });
+        await collectTurn(
+          rtSeed.runTurn({
+            sessionId: 'P1',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-fork-xslot',
+            tools: [],
+            messages: [userMsg('Shared U1')],
+          }),
+        );
+        p1Cid = rtSeed.getStatus().sessions.find((s) => s.sessionId === 'P1').cascadeId;
+      } finally {
+        await rtSeed.dispose();
+      }
+      writeFileSync(join(convDirOf(slot2), `${p1Cid}.db`), 'p1-db');
+      writeFileSync(join(convDirOf(slot2), `${p1Cid}.db-wal`), 'p1-wal');
+
+      // Seed parent P2 in slot-1 for concurrent reuse test
+      const { runtime: rtSeed2, fakes: seedFakes2 } = createTestRuntime(
+        {},
+        { trajectoryStore: store, rootHomeDir: rootHome, persistentHomeDir: slot1 },
+      );
+      let p2Cid = '';
+      try {
+        await rtSeed2.listModels();
+        seedFakes2[0].enqueueScenario({ text: ['P2 reply'] });
+        await collectTurn(
+          rtSeed2.runTurn({
+            sessionId: 'P2',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-p2',
+            tools: [],
+            messages: [userMsg('P2 U1')],
+          }),
+        );
+        p2Cid = rtSeed2.getStatus().sessions.find((s) => s.sessionId === 'P2').cascadeId;
+      } finally {
+        await rtSeed2.dispose();
+      }
+      writeFileSync(join(convDirOf(slot1), `${p2Cid}.db`), 'p2-db');
+
+      // 25a. B1 in rootHome forks from P1 in slot-2
+      const { runtime: rtRoot, fakes: rootFakes } = createTestRuntime(
+        {},
+        { trajectoryStore: store, rootHomeDir: rootHome, persistentHomeDir: rootHome },
+      );
+      try {
+        await rtRoot.listModels();
+        const fake = rootFakes[0];
+        fake.enqueueScenario({ text: ['Branched B1'] });
+
+        const b1Res = await collectTurn(
+          rtRoot.runTurn({
+            sessionId: 'B1',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-fork-xslot',
+            tools: [],
+            messages: [userMsg('Shared U1'), assistantMsg('Parent reply'), userMsg('Branch U2')],
+          }),
+        );
+        assert.equal(b1Res.text, 'Branched B1');
+        assert.equal(fake.rpcLog.filter((r) => r.method === 'StartCascade').length, 0);
+        const forkCalls = fake.rpcLog.filter((r) => r.method === 'ForkConversation');
+        assert.equal(forkCalls.length, 1);
+        assert.equal(forkCalls[0].body.sourceCascadeId, p1Cid);
+        // P1 migrated to rootHome & pruned from slot-2
+        assert.equal(readFileSync(join(convDirOf(rootHome), `${p1Cid}.db`), 'utf8'), 'p1-db');
+        assert.equal(readFileSync(join(convDirOf(rootHome), `${p1Cid}.db-wal`), 'utf8'), 'p1-wal');
+        assert.equal(existsSync(join(convDirOf(slot2), `${p1Cid}.db`)), false);
+        const rootSessions = JSON.parse(readFileSync(join(rootHome, 'sessions.json'), 'utf8')).sessions;
+        assert.ok(rootSessions.some((s) => s.sessionId === 'P1' && s.cascadeId === p1Cid));
+        assert.ok(rootSessions.some((s) => s.sessionId === 'B1'));
+
+        // 25b. Colliding sessionId P1 in slot-2 with different cascadeId is skipped before staging
+        const p1Saved = rootSessions.find((s) => s.sessionId === 'P1');
+        writeFileSync(
+          join(slot2, 'sessions.json'),
+          `${JSON.stringify({ version: 1, sessions: [{ ...p1Saved, cascadeId: 'colliding-other-cid' }] }, null, 2)}\n`,
+        );
+        writeFileSync(join(convDirOf(slot2), 'colliding-other-cid.db'), 'should-not-migrate');
+
+        // 25c. Concurrent B2 & B3 branching from P2 in slot-1 both succeed via ForkConversation
+        fake.enqueueScenario({ text: ['B2 reply'] });
+        fake.enqueueScenario({ text: ['B3 reply'] });
+        const [b2Res, b3Res] = await Promise.all([
+          collectTurn(
+            rtRoot.runTurn({
+              sessionId: 'B2',
+              ephemeral: false,
+              modelId: 'gemini-3-flash',
+              systemPrompt: 'sys-p2',
+              tools: [],
+              messages: [userMsg('P2 U1'), assistantMsg('P2 reply'), userMsg('B2 U2')],
+            }),
+          ),
+          collectTurn(
+            rtRoot.runTurn({
+              sessionId: 'B3',
+              ephemeral: false,
+              modelId: 'gemini-3-flash',
+              systemPrompt: 'sys-p2',
+              tools: [],
+              messages: [userMsg('P2 U1'), assistantMsg('P2 reply'), userMsg('B3 U2')],
+            }),
+          ),
+        ]);
+        assert.ok([b2Res.text, b3Res.text].includes('B2 reply'));
+        assert.ok([b2Res.text, b3Res.text].includes('B3 reply'));
+        assert.equal(fake.rpcLog.filter((r) => r.method === 'StartCascade').length, 0);
+        assert.equal(
+          fake.rpcLog.filter((r) => r.method === 'ForkConversation' && r.body.sourceCascadeId === p2Cid)
+            .length,
+          2,
+        );
+        // Colliding file in slot-2 was never staged
+        assert.equal(existsSync(join(convDirOf(rootHome), 'colliding-other-cid.db')), false);
+        assert.equal(existsSync(join(convDirOf(slot2), 'colliding-other-cid.db')), true);
+      } finally {
+        await rtRoot.dispose();
+      }
+
+      // 25d. resetSession() during cross-slot Step 5 verification aborts writeback and ForkConversation cleanly
+      const epochRoot = makeTempDir('pi-agy-xslot-epoch-');
+      const epochSlot1 = join(epochRoot, 'slots', 'slot-1');
+      let epochProxy = null;
+      let releaseSteps = null;
+      try {
+        mkdirSync(convDirOf(epochRoot), { recursive: true });
+        mkdirSync(convDirOf(epochSlot1), { recursive: true });
+
+        const epochStore = createTrajectoryStore();
+        const { runtime: rtSeedEpoch, fakes: seedEpochFakes } = createTestRuntime(
+          {},
+          { trajectoryStore: epochStore, rootHomeDir: epochRoot, persistentHomeDir: epochSlot1 },
+        );
+        let p3Cid = '';
+        try {
+          await rtSeedEpoch.listModels();
+          seedEpochFakes[0].enqueueScenario({ text: ['P3 reply'] });
+          await collectTurn(
+            rtSeedEpoch.runTurn({
+              sessionId: 'P3',
+              ephemeral: false,
+              modelId: 'gemini-3-flash',
+              systemPrompt: 'sys-epoch',
+              tools: [],
+              messages: [userMsg('P3 U1')],
+            }),
+          );
+          p3Cid = rtSeedEpoch.getStatus().sessions.find((s) => s.sessionId === 'P3').cascadeId;
+        } finally {
+          await rtSeedEpoch.dispose();
+        }
+        writeFileSync(join(convDirOf(epochSlot1), `${p3Cid}.db`), 'p3-db');
+
+        let onStepsArrived = null;
+        const stepsArrived = new Promise((r) => {
+          onStepsArrived = r;
+        });
+        let holdStepsOnce = true;
+        let epochFake = null;
+
+        const rtEpoch = new LgsvrRuntime(
+          { microSettleMs: 15, sseKeepaliveMs: 5_000 },
+          {
+            async startServer(mcpUrl, mcpToken) {
+              epochFake = await createFakeLgsvr({
+                mcpUrl,
+                mcpToken,
+                trajectoryStore: epochStore,
+              });
+              const targetUrl = new URL(epochFake.baseUrl);
+              const srv = createHttpServer((req, res) => {
+                const forward = () => {
+                  const up = httpRequest(
+                    {
+                      hostname: targetUrl.hostname,
+                      port: Number(targetUrl.port),
+                      path: req.url,
+                      method: req.method,
+                      headers: req.headers,
+                    },
+                    (upRes) => {
+                      res.writeHead(upRes.statusCode ?? 500, upRes.headers);
+                      upRes.pipe(res);
+                    },
+                  );
+                  req.pipe(up);
+                };
+                if (holdStepsOnce && (req.url ?? '').endsWith('/GetCascadeTrajectorySteps')) {
+                  holdStepsOnce = false;
+                  const gate = new Promise((r) => {
+                    releaseSteps = r;
+                  });
+                  onStepsArrived?.();
+                  void gate.then(forward);
+                  return;
+                }
+                forward();
+              });
+              await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+              epochProxy = srv;
+              const port = srv.address().port;
+              const handle = epochFake.toServerHandle({
+                rootHomeDir: epochRoot,
+                persistentHomeDir: epochRoot,
+              });
+              return {
+                ...handle,
+                baseUrl: `http://127.0.0.1:${port}`,
+              };
+            },
+          },
+        );
+
+        try {
+          await rtEpoch.listModels();
+          epochFake.enqueueScenario({ text: ['fallback-after-epoch-reset'] });
+          const turnPromise = collectTurn(
+            rtEpoch.runTurn({
+              sessionId: 'B-epoch',
+              ephemeral: false,
+              modelId: 'gemini-3-flash',
+              systemPrompt: 'sys-epoch',
+              tools: [],
+              messages: [userMsg('P3 U1'), assistantMsg('P3 reply'), userMsg('B-epoch U2')],
+            }),
+          );
+
+          await stepsArrived;
+          await rtEpoch.resetSession();
+          releaseSteps();
+          await turnPromise;
+
+          assert.equal(
+            epochFake.rpcLog.filter((r) => r.method === 'ForkConversation').length,
+            0,
+            'resetSession() during cross-slot Step 5 verification must abort ForkConversation',
+          );
+          assert.equal(rtEpoch.getStatus().liveSessionCount, 0);
+          const epochSaved = JSON.parse(readFileSync(join(epochRoot, 'sessions.json'), 'utf8')).sessions;
+          assert.deepEqual(epochSaved, [], 'Stale cross-slot peer must not be written back after resetSession()');
+        } finally {
+          releaseSteps?.();
+          await rtEpoch.dispose();
+          if (epochProxy) {
+            epochProxy.closeAllConnections?.();
+            await new Promise((r) => epochProxy.close(() => r()));
+          }
+        }
+      } finally {
+        rmSync(epochRoot, { recursive: true, force: true });
+      }
+
+      // 25e. Regression: failed cross-slot ForkConversation must NOT be retried in postMigrationLocal
+      const retryRoot = makeTempDir('pi-agy-xslot-noretry-');
+      const retrySlot1 = join(retryRoot, 'slots', 'slot-1');
+      let retryProxy = null;
+      try {
+        mkdirSync(convDirOf(retryRoot), { recursive: true });
+        mkdirSync(convDirOf(retrySlot1), { recursive: true });
+
+        const retryStore = createTrajectoryStore();
+        const { runtime: rtSeedRetry, fakes: seedRetryFakes } = createTestRuntime(
+          {},
+          { trajectoryStore: retryStore, rootHomeDir: retryRoot, persistentHomeDir: retrySlot1 },
+        );
+        let p4Cid = '';
+        try {
+          await rtSeedRetry.listModels();
+          seedRetryFakes[0].enqueueScenario({ text: ['P4 reply'] });
+          await collectTurn(
+            rtSeedRetry.runTurn({
+              sessionId: 'P4',
+              ephemeral: false,
+              modelId: 'gemini-3-flash',
+              systemPrompt: 'sys-noretry',
+              tools: [],
+              messages: [userMsg('P4 U1')],
+            }),
+          );
+          p4Cid = rtSeedRetry.getStatus().sessions.find((s) => s.sessionId === 'P4').cascadeId;
+        } finally {
+          await rtSeedRetry.dispose();
+        }
+        writeFileSync(join(convDirOf(retrySlot1), `${p4Cid}.db`), 'p4-db');
+
+        let retryFake = null;
+        let forkAttemptCount = 0;
+        const rtRetry = new LgsvrRuntime(
+          { microSettleMs: 15, sseKeepaliveMs: 5_000 },
+          {
+            async startServer(mcpUrl, mcpToken) {
+              retryFake = await createFakeLgsvr({
+                mcpUrl,
+                mcpToken,
+                trajectoryStore: retryStore,
+              });
+              const targetUrl = new URL(retryFake.baseUrl);
+              const srv = createHttpServer((req, res) => {
+                if ((req.url ?? '').endsWith('/ForkConversation')) {
+                  forkAttemptCount += 1;
+                  res.writeHead(412, { 'Content-Type': 'application/json' });
+                  res.end(JSON.stringify({ code: 'failed_precondition', message: 'simulated fork failure' }));
+                  return;
+                }
+                const up = httpRequest(
+                  {
+                    hostname: targetUrl.hostname,
+                    port: Number(targetUrl.port),
+                    path: req.url,
+                    method: req.method,
+                    headers: req.headers,
+                  },
+                  (upRes) => {
+                    res.writeHead(upRes.statusCode ?? 500, upRes.headers);
+                    upRes.pipe(res);
+                  },
+                );
+                req.pipe(up);
+              });
+              await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+              retryProxy = srv;
+              const port = srv.address().port;
+              const handle = retryFake.toServerHandle({
+                rootHomeDir: retryRoot,
+                persistentHomeDir: retryRoot,
+              });
+              return {
+                ...handle,
+                baseUrl: `http://127.0.0.1:${port}`,
+              };
+            },
+          },
+        );
+
+        try {
+          await rtRetry.listModels();
+          retryFake.enqueueScenario({ text: ['B4-step6-fallback'] });
+          const b4Res = await collectTurn(
+            rtRetry.runTurn({
+              sessionId: 'B4',
+              ephemeral: false,
+              modelId: 'gemini-3-flash',
+              systemPrompt: 'sys-noretry',
+              tools: [],
+              messages: [userMsg('P4 U1'), assistantMsg('P4 reply'), userMsg('B4 U2')],
+            }),
+          );
+          assert.equal(b4Res.text, 'B4-step6-fallback');
+          assert.equal(
+            forkAttemptCount,
+            1,
+            'Failed cross-slot ForkConversation must NOT be retried in postMigrationLocal',
+          );
+          assert.equal(retryFake.rpcLog.filter((r) => r.method === 'StartCascade').length, 1);
+        } finally {
+          await rtRetry.dispose();
+          if (retryProxy) {
+            retryProxy.closeAllConnections?.();
+            await new Promise((r) => retryProxy.close(() => r()));
+          }
+        }
+      } finally {
+        rmSync(retryRoot, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(rootHome, { recursive: true, force: true });
+    }
+  });
+
+  it('26. skips cross-slot migration completely when persistentHomeDir is undefined (ephemeral target rule)', async () => {
+    const rootHome = makeTempDir('pi-agy-xslot-ephemeral-');
+    const slot1 = join(rootHome, 'slots', 'slot-1');
+    const convDirOf = (dir) => join(dir, 'antigravity', 'conversations');
+    const prevEnvHome = process.env.PI_AGY_LGSVR_HOME;
+    delete process.env.PI_AGY_LGSVR_HOME;
+
+    try {
+      mkdirSync(convDirOf(slot1), { recursive: true });
+      const store = createTrajectoryStore();
+
+      const { runtime: rtSeed, fakes: seedFakes } = createTestRuntime(
+        {},
+        { trajectoryStore: store, rootHomeDir: rootHome, persistentHomeDir: slot1 },
+      );
+      let cid = '';
+      try {
+        await rtSeed.listModels();
+        seedFakes[0].enqueueScenario({ text: ['A1'] });
+        await collectTurn(
+          rtSeed.runTurn({
+            sessionId: 'S1',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-eph',
+            tools: [],
+            messages: [userMsg('U1')],
+          }),
+        );
+        cid = rtSeed.getStatus().sessions.find((s) => s.sessionId === 'S1').cascadeId;
+      } finally {
+        await rtSeed.dispose();
+      }
+      writeFileSync(join(convDirOf(slot1), `${cid}.db`), 'slot1-db');
+      const slot1SessionsBefore = readFileSync(join(slot1, 'sessions.json'), 'utf8');
+
+      // Ephemeral target: rootHomeDir set, persistentHomeDir undefined, isolatedHome omitted
+      const { runtime: rtEph, fakes: ephFakes } = createTestRuntime(
+        {},
+        { trajectoryStore: store, rootHomeDir: rootHome, persistentHomeDir: undefined },
+      );
+      try {
+        await rtEph.listModels();
+        ephFakes[0].enqueueScenario({ text: ['A2-eph'] });
+        const res = await collectTurn(
+          rtEph.runTurn({
+            sessionId: 'S1',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-eph',
+            tools: [],
+            messages: [userMsg('U1'), assistantMsg('A1'), userMsg('U2')],
+          }),
+        );
+        assert.equal(res.text, 'A2-eph');
+        assert.equal(ephFakes[0].rpcLog.filter((r) => r.method === 'StartCascade').length, 1);
+        assert.equal(readFileSync(join(slot1, 'sessions.json'), 'utf8'), slot1SessionsBefore);
+        assert.equal(readFileSync(join(convDirOf(slot1), `${cid}.db`), 'utf8'), 'slot1-db');
+      } finally {
+        await rtEph.dispose();
+      }
+    } finally {
+      if (prevEnvHome === undefined) {
+        delete process.env.PI_AGY_LGSVR_HOME;
+      } else {
+        process.env.PI_AGY_LGSVR_HOME = prevEnvHome;
+      }
+      rmSync(rootHome, { recursive: true, force: true });
+    }
+  });
+
+  it('27. Bug #1: resets in-memory session state across slot/ephemeral restart boundaries while preserving same-slot restarts', async () => {
+    const rootHome = makeTempDir('pi-agy-bug1-');
+    const slot1 = join(rootHome, 'slots', 'slot-1');
+    const slot2 = join(rootHome, 'slots', 'slot-2');
+    const prevEnvHome = process.env.PI_AGY_LGSVR_HOME;
+    delete process.env.PI_AGY_LGSVR_HOME;
+
+    try {
+      mkdirSync(slot1, { recursive: true });
+      mkdirSync(slot2, { recursive: true });
+
+      const store = createTrajectoryStore();
+      // Start sequence: 1=slot1, 2=slot1 (same), 3=slot2 (diff), 4=ephemeral, 5=ephemeral, 6=slot1
+      const slotSequence = [slot1, slot1, slot2, undefined, undefined, slot1];
+      const { runtime, fakes } = createTestRuntime(
+        {},
+        {
+          trajectoryStore: store,
+          getOptions(startIndex) {
+            return {
+              rootHomeDir: rootHome,
+              persistentHomeDir: slotSequence[startIndex - 1],
+            };
+          },
+        },
+      );
+
+      try {
+        // Start #1: slot-1
+        await runtime.listModels();
+        fakes[0].enqueueScenario({ text: ['slot1-r1'] });
+        await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-slot1',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys',
+            tools: [],
+            messages: [userMsg('hi')],
+          }),
+        );
+        assert.equal(runtime.getStatus().liveSessionCount, 1);
+
+        // Crash -> Start #2: same slot-1 -> preserves #sessions
+        await fakes[0].simulateExit(1, null);
+        await runtime.listModels();
+        assert.equal(
+          runtime.getStatus().liveSessionCount,
+          1,
+          'Same-slot restart must preserve in-memory #sessions',
+        );
+
+        // Crash -> Start #3: different slot-2 -> clears #sessions & #persistedSessions
+        await fakes[1].simulateExit(1, null);
+        await runtime.listModels();
+        assert.equal(
+          runtime.getStatus().liveSessionCount,
+          0,
+          'Different-slot restart must clear #sessions',
+        );
+        fakes[2].enqueueScenario({ text: ['slot2-r1'] });
+        await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-slot2',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys',
+            tools: [],
+            messages: [userMsg('hello slot2')],
+          }),
+        );
+        const slot2Saved = JSON.parse(readFileSync(join(slot2, 'sessions.json'), 'utf8')).sessions;
+        assert.equal(slot2Saved.some((s) => s.sessionId === 'sess-slot1'), false);
+        assert.equal(slot2Saved.some((s) => s.sessionId === 'sess-slot2'), true);
+
+        // Crash -> Start #4: persistent -> ephemeral -> clears #sessions
+        await fakes[2].simulateExit(1, null);
+        await runtime.listModels();
+        assert.equal(
+          runtime.getStatus().liveSessionCount,
+          0,
+          'Persistent-to-ephemeral restart must clear #sessions',
+        );
+        fakes[3].enqueueScenario({ text: ['eph-r1'] });
+        await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-eph',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys',
+            tools: [],
+            messages: [userMsg('hi eph')],
+          }),
+        );
+        assert.equal(runtime.getStatus().liveSessionCount, 1);
+
+        // Crash -> Start #5: ephemeral -> ephemeral -> clears #sessions
+        await fakes[3].simulateExit(1, null);
+        await runtime.listModels();
+        assert.equal(
+          runtime.getStatus().liveSessionCount,
+          0,
+          'Ephemeral-to-ephemeral restart must clear #sessions',
+        );
+
+        // Crash -> Start #6: ephemeral -> persistent slot-1 -> clears #sessions cleanly
+        fakes[4].enqueueScenario({ text: ['eph-r2'] });
+        await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-eph-2',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys',
+            tools: [],
+            messages: [userMsg('hi eph 2')],
+          }),
+        );
+        await fakes[4].simulateExit(1, null);
+        await runtime.listModels();
+        assert.equal(
+          runtime.getStatus().liveSessionCount,
+          0,
+          'Ephemeral-to-persistent restart must clear #sessions',
+        );
+      } finally {
+        await runtime.dispose();
+      }
+    } finally {
+      if (prevEnvHome === undefined) {
+        delete process.env.PI_AGY_LGSVR_HOME;
+      } else {
+        process.env.PI_AGY_LGSVR_HOME = prevEnvHome;
+      }
+      rmSync(rootHome, { recursive: true, force: true });
+    }
+  });
+
+  it('28. Bug #2: anchors quota-display.json to rootHomeDir with zero cold-start I/O and flushes pre-start updates on startup', async () => {
+    const rootHome = makeTempDir('pi-agy-bug2-');
+    const slot1 = join(rootHome, 'slots', 'slot-1');
+    const slot2 = join(rootHome, 'slots', 'slot-2');
+    const prevQuotaEnv = process.env.PI_AGY_LGSVR_QUOTA_DISPLAY;
+    delete process.env.PI_AGY_LGSVR_QUOTA_DISPLAY;
+
+    try {
+      mkdirSync(slot1, { recursive: true });
+      mkdirSync(slot2, { recursive: true });
+
+      const { runtime: rt1 } = createTestRuntime(
+        {},
+        { rootHomeDir: rootHome, persistentHomeDir: slot1 },
+      );
+      try {
+        // Cold-start getQuotaDisplayMode performs zero disk I/O
+        assert.equal(rt1.getQuotaDisplayMode(), 'remaining');
+        assert.equal(existsSync(join(rootHome, 'quota-display.json')), false);
+
+        // Pre-start setQuotaDisplayMode defers write until startup
+        rt1.setQuotaDisplayMode('used');
+        assert.equal(rt1.getQuotaDisplayMode(), 'used');
+        assert.equal(existsSync(join(rootHome, 'quota-display.json')), false);
+
+        // Startup flushes deferred mode to rootHomeDir (NOT slot-1)
+        await rt1.listModels();
+        assert.equal(existsSync(join(rootHome, 'quota-display.json')), true);
+        assert.equal(existsSync(join(slot1, 'quota-display.json')), false);
+        assert.equal(
+          JSON.parse(readFileSync(join(rootHome, 'quota-display.json'), 'utf8')).mode,
+          'used',
+        );
+      } finally {
+        await rt1.dispose();
+      }
+
+      // Second runtime in slot-2 sharing rootHomeDir reads 'used' after startup (and zero I/O before start)
+      const { runtime: rt2 } = createTestRuntime(
+        {},
+        { rootHomeDir: rootHome, persistentHomeDir: slot2 },
+      );
+      try {
+        assert.equal(rt2.getQuotaDisplayMode(), 'remaining', 'Cold runtime must not read disk');
+        await rt2.listModels();
+        assert.equal(rt2.getQuotaDisplayMode(), 'used', 'Started runtime in slot-2 must read rootHomeDir/quota-display.json');
+      } finally {
+        await rt2.dispose();
+      }
+    } finally {
+      if (prevQuotaEnv === undefined) {
+        delete process.env.PI_AGY_LGSVR_QUOTA_DISPLAY;
+      } else {
+        process.env.PI_AGY_LGSVR_QUOTA_DISPLAY = prevQuotaEnv;
+      }
+      rmSync(rootHome, { recursive: true, force: true });
+    }
+  });
+
+  it('29. Bug #5 & Bug #6: coerces invalid lastUsedAt, drops unsafe cascadeIds, and clears corruption lockout on full resetSession()', async () => {
+    const home = makeTempDir('pi-agy-bug56-');
+    try {
+      // 29a. Bug #5: corrupt lastUsedAt & unsafe cascadeId
+      writeFileSync(
+        join(home, 'sessions.json'),
+        `${JSON.stringify(
+          {
+            version: 1,
+            sessions: [
+              {
+                sessionId: 'unsafe-sess',
+                cascadeId: '../evil',
+                modelId: 'gemini-3-flash',
+                modelEnum: 'MODEL_PLACEHOLDER_M18',
+                dirty: false,
+                lastStepCount: 0,
+                lastMetaCount: 0,
+                turnAnchors: [],
+                advertisedToolDigests: {},
+                advertisedToolSchemaDigests: {},
+                knownTools: {},
+                routedViaCallTool: [],
+                lastUsedAt: 5000,
+              },
+              {
+                sessionId: 'bad-ts-str',
+                cascadeId: 'cid-str',
+                modelId: 'gemini-3-flash',
+                modelEnum: 'MODEL_PLACEHOLDER_M18',
+                dirty: false,
+                lastStepCount: 0,
+                lastMetaCount: 0,
+                turnAnchors: [],
+                advertisedToolDigests: {},
+                advertisedToolSchemaDigests: {},
+                knownTools: {},
+                routedViaCallTool: [],
+                lastUsedAt: 'not-a-number',
+              },
+              {
+                sessionId: 'bad-ts-neg',
+                cascadeId: 'cid-neg',
+                modelId: 'gemini-3-flash',
+                modelEnum: 'MODEL_PLACEHOLDER_M18',
+                dirty: false,
+                lastStepCount: 0,
+                lastMetaCount: 0,
+                turnAnchors: [],
+                advertisedToolDigests: {},
+                advertisedToolSchemaDigests: {},
+                knownTools: {},
+                routedViaCallTool: [],
+                lastUsedAt: -10,
+              },
+              {
+                sessionId: 'good-ts',
+                cascadeId: 'cid-good',
+                modelId: 'gemini-3-flash',
+                modelEnum: 'MODEL_PLACEHOLDER_M18',
+                dirty: false,
+                lastStepCount: 0,
+                lastMetaCount: 0,
+                turnAnchors: [],
+                advertisedToolDigests: {},
+                advertisedToolSchemaDigests: {},
+                knownTools: {},
+                routedViaCallTool: [],
+                lastUsedAt: 12345,
+              },
+            ],
+          },
+          null,
+          2,
+        )}\n`,
+        'utf8',
+      );
+
+      const { runtime: rt5, fakes: fakes5 } = createTestRuntime(
+        {},
+        { rootHomeDir: home, persistentHomeDir: home },
+      );
+      try {
+        await rt5.listModels();
+        fakes5[0].enqueueScenario({ text: ['ok'] });
+        await collectTurn(
+          rt5.runTurn({
+            sessionId: 'new-sess',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys',
+            tools: [],
+            messages: [userMsg('hi')],
+          }),
+        );
+        const saved = JSON.parse(readFileSync(join(home, 'sessions.json'), 'utf8')).sessions;
+        assert.equal(saved.some((s) => s.sessionId === 'unsafe-sess'), false);
+        const goodIdx = saved.findIndex((s) => s.sessionId === 'good-ts');
+        const strEntry = saved.find((s) => s.sessionId === 'bad-ts-str');
+        const negEntry = saved.find((s) => s.sessionId === 'bad-ts-neg');
+        assert.ok(goodIdx >= 0);
+        assert.equal(strEntry.lastUsedAt, 0);
+        assert.equal(negEntry.lastUsedAt, 0);
+        assert.ok(goodIdx < saved.findIndex((s) => s.sessionId === 'bad-ts-str'));
+      } finally {
+        await rt5.dispose();
+      }
+
+      // 29b. Bug #6: single-session resetSession(id) preserves corruption lockout; full resetSession() clears it
+      writeFileSync(join(home, 'sessions.json'), '{corrupted-file', 'utf8');
+      const { runtime: rt6, fakes: fakes6 } = createTestRuntime(
+        {},
+        { rootHomeDir: home, persistentHomeDir: home },
+      );
+      try {
+        await rt6.listModels();
+        fakes6[0].enqueueScenario({ text: ['r1'] });
+        await collectTurn(
+          rt6.runTurn({
+            sessionId: 's1',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys',
+            tools: [],
+            messages: [userMsg('hi')],
+          }),
+        );
+        await rt6.resetSession('s1');
+        assert.equal(
+          readFileSync(join(home, 'sessions.json'), 'utf8'),
+          '{corrupted-file',
+          'Single-session reset must preserve corruption lockout',
+        );
+
+        await rt6.resetSession();
+        const cleaned = JSON.parse(readFileSync(join(home, 'sessions.json'), 'utf8'));
+        assert.deepEqual(cleaned, { version: 1, sessions: [] });
+      } finally {
+        await rt6.dispose();
+      }
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('30. Bug #7: deduplicates Step 5 non-resident peer verification RPCs & unchanged disk writes, and resets cache on server exit / 256-LRU eviction', async () => {
+    const home = makeTempDir('pi-agy-bug7-');
+    try {
+      const store = createTrajectoryStore();
+      // Seed peer P1 on disk via first runtime
+      const { runtime: rtSeed, fakes: seedFakes } = createTestRuntime(
+        {},
+        { trajectoryStore: store, rootHomeDir: home, persistentHomeDir: home },
+      );
+      let p1Cid = '';
+      try {
+        await rtSeed.listModels();
+        seedFakes[0].enqueueScenario({ text: ['Parent answer'] });
+        await collectTurn(
+          rtSeed.runTurn({
+            sessionId: 'P1',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-bug7',
+            tools: [],
+            messages: [userMsg('Shared Q1')],
+          }),
+        );
+        p1Cid = rtSeed.getStatus().sessions.find((s) => s.sessionId === 'P1').cascadeId;
+      } finally {
+        await rtSeed.dispose();
+      }
+
+      // Second runtime loads P1 as a non-resident persisted peer; proxy checks sessions.json mtime
+      // between GetCascadeTrajectorySteps (start of peer verification) and ForkConversation (post-verification)
+      const sessionsPath = join(home, 'sessions.json');
+      let mtimeBeforeVerify = null;
+      let mtimeAtB1Fork = null;
+      let bug7Proxy = null;
+      let fake1 = null;
+      let fake2 = null;
+      let startIdx = 0;
+
+      const rt = new LgsvrRuntime(
+        { microSettleMs: 15, sseKeepaliveMs: 5_000 },
+        {
+          async startServer(mcpUrl, mcpToken) {
+            startIdx += 1;
+            const fake = await createFakeLgsvr({
+              mcpUrl,
+              mcpToken,
+              trajectoryStore: store,
+            });
+            if (startIdx === 1) fake1 = fake;
+            else fake2 = fake;
+
+            const targetUrl = new URL(fake.baseUrl);
+            const srv = createHttpServer((req, res) => {
+              if (
+                mtimeBeforeVerify === null &&
+                (req.url ?? '').endsWith('/GetCascadeTrajectorySteps')
+              ) {
+                const oldDate = new Date(Date.now() - 60_000);
+                utimesSync(sessionsPath, oldDate, oldDate);
+                mtimeBeforeVerify = statSync(sessionsPath).mtimeMs;
+              }
+              if (mtimeAtB1Fork === null && (req.url ?? '').endsWith('/ForkConversation')) {
+                mtimeAtB1Fork = statSync(sessionsPath).mtimeMs;
+              }
+              const up = httpRequest(
+                {
+                  hostname: targetUrl.hostname,
+                  port: Number(targetUrl.port),
+                  path: req.url,
+                  method: req.method,
+                  headers: req.headers,
+                },
+                (upRes) => {
+                  res.writeHead(upRes.statusCode ?? 500, upRes.headers);
+                  upRes.pipe(res);
+                },
+              );
+              req.pipe(up);
+            });
+            await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+            if (bug7Proxy) {
+              bug7Proxy.closeAllConnections?.();
+              await new Promise((r) => bug7Proxy.close(() => r()));
+            }
+            bug7Proxy = srv;
+            const port = srv.address().port;
+            const handle = fake.toServerHandle({
+              rootHomeDir: home,
+              persistentHomeDir: home,
+            });
+            return {
+              ...handle,
+              baseUrl: `http://127.0.0.1:${port}`,
+            };
+          },
+        },
+      );
+
+      try {
+        await rt.listModels();
+
+        // First Step 5 fork (B1): verifies P1 once, and skips rewriting unchanged sessions.json before ForkConversation
+        fake1.enqueueScenario({ text: ['B1 answer'] });
+        await collectTurn(
+          rt.runTurn({
+            sessionId: 'B1',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-bug7',
+            tools: [],
+            messages: [userMsg('Shared Q1'), assistantMsg('Parent answer'), userMsg('B1 Q2')],
+          }),
+        );
+        assert.equal(
+          mtimeAtB1Fork,
+          mtimeBeforeVerify,
+          'Unchanged peer verification must not rewrite sessions.json',
+        );
+        const stepsCallsAfterB1 = fake1.rpcLog.filter(
+          (r) => r.method === 'GetCascadeTrajectorySteps' && r.body.cascadeId === p1Cid,
+        ).length;
+        const metaCallsAfterB1 = fake1.rpcLog.filter(
+          (r) => r.method === 'GetCascadeTrajectoryGeneratorMetadata' && r.body.cascadeId === p1Cid,
+        ).length;
+        assert.equal(stepsCallsAfterB1, 1);
+        assert.equal(metaCallsAfterB1, 1);
+
+        // Second Step 5 fork (B2): must reuse #verifiedPersistedCascades with ZERO extra verify RPCs for P1
+        fake1.enqueueScenario({ text: ['B2 answer'] });
+        await collectTurn(
+          rt.runTurn({
+            sessionId: 'B2',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-bug7',
+            tools: [],
+            messages: [userMsg('Shared Q1'), assistantMsg('Parent answer'), userMsg('B2 Q2')],
+          }),
+        );
+        assert.equal(
+          fake1.rpcLog.filter(
+            (r) => r.method === 'GetCascadeTrajectorySteps' && r.body.cascadeId === p1Cid,
+          ).length,
+          1,
+          'Second Step 5 fork must not re-verify already-verified non-resident peer P1',
+        );
+        assert.equal(
+          fake1.rpcLog.filter(
+            (r) =>
+              r.method === 'GetCascadeTrajectoryGeneratorMetadata' && r.body.cascadeId === p1Cid,
+          ).length,
+          1,
+        );
+
+        // Server exit clears #verifiedPersistedCascades -> next fork (B3) re-verifies P1 once
+        await fake1.simulateExit(1, null);
+        await rt.listModels();
+        fake2.enqueueScenario({ text: ['B3 answer'] });
+        await collectTurn(
+          rt.runTurn({
+            sessionId: 'B3',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-bug7',
+            tools: [],
+            messages: [userMsg('Shared Q1'), assistantMsg('Parent answer'), userMsg('B3 Q2')],
+          }),
+        );
+        assert.equal(
+          fake2.rpcLog.filter(
+            (r) => r.method === 'GetCascadeTrajectorySteps' && r.body.cascadeId === p1Cid,
+          ).length,
+          1,
+          'After server exit, non-resident peer P1 must be re-verified once',
+        );
+      } finally {
+        await rt.dispose();
+        if (bug7Proxy) {
+          bug7Proxy.closeAllConnections?.();
+          await new Promise((r) => bug7Proxy.close(() => r()));
+        }
+      }
+
+      // 30b. 256-LRU overflow eviction prunes the evicted cascade from #verifiedPersistedCascades
+      const lruRoot = makeTempDir('pi-agy-bug7-lru-');
+      const lruSlot1 = join(lruRoot, 'slots', 'slot-1');
+      try {
+        mkdirSync(join(lruRoot, 'antigravity', 'conversations'), { recursive: true });
+        mkdirSync(join(lruSlot1, 'antigravity', 'conversations'), { recursive: true });
+
+        const savedP1 = JSON.parse(readFileSync(sessionsPath, 'utf8')).sessions.find(
+          (s) => s.sessionId === 'P1',
+        );
+        const oldestP1 = { ...savedP1, lastUsedAt: 100 };
+        const dummySessions = [];
+        for (let i = 1; i <= 255; i++) {
+          dummySessions.push({
+            sessionId: `dummy-lru-${i}`,
+            cascadeId: `dummy-cid-${i}`,
+            modelId: 'gemini-3-flash',
+            modelEnum: 'MODEL_PLACEHOLDER_M18',
+            dirty: false,
+            lastStepCount: 0,
+            lastMetaCount: 0,
+            turnAnchors: [],
+            advertisedToolDigests: {},
+            advertisedToolSchemaDigests: {},
+            knownTools: {},
+            routedViaCallTool: [],
+            lastUsedAt: 1_000 + i,
+          });
+        }
+        writeFileSync(
+          join(lruRoot, 'sessions.json'),
+          `${JSON.stringify({ version: 1, sessions: [oldestP1, ...dummySessions] }, null, 2)}\n`,
+          'utf8',
+        );
+
+        const { runtime: rtLru, fakes: lruFakes } = createTestRuntime(
+          {},
+          { trajectoryStore: store, rootHomeDir: lruRoot, persistentHomeDir: lruRoot },
+        );
+        try {
+          await rtLru.listModels();
+          const lruFake = lruFakes[0];
+
+          // Fork B-lru-1 from P1: verifies P1, adds P1 to #verifiedPersistedCascades, then persisting B-lru-1 (257th entry) evicts oldestP1 & prunes #verifiedPersistedCascades
+          const savedP1Trajectory = structuredClone(store.cascades.get(p1Cid));
+          lruFake.enqueueScenario({ text: ['B-lru-1 answer'] });
+          await collectTurn(
+            rtLru.runTurn({
+              sessionId: 'B-lru-1',
+              ephemeral: false,
+              modelId: 'gemini-3-flash',
+              systemPrompt: 'sys-bug7',
+              tools: [],
+              messages: [userMsg('Shared Q1'), assistantMsg('Parent answer'), userMsg('B-lru-1 Q2')],
+            }),
+          );
+          const afterEvictSessions = JSON.parse(
+            readFileSync(join(lruRoot, 'sessions.json'), 'utf8'),
+          ).sessions;
+          assert.equal(afterEvictSessions.length, 256);
+          assert.equal(afterEvictSessions.some((s) => s.sessionId === 'P1'), false);
+          assert.equal(
+            lruFake.rpcLog.filter(
+              (r) => r.method === 'GetCascadeTrajectorySteps' && r.body.cascadeId === p1Cid,
+            ).length,
+            1,
+          );
+
+          // Restore P1 trajectory on server & re-seed P1 in idle slot-1 with same (P1, p1Cid), then run direct resume for P1 ->
+          // because 256-LRU evicted & pruned P1 from #verifiedPersistedCascades, direct migration MUST re-verify P1!
+          await new Promise((r) => setTimeout(r, 20));
+          store.cascades.set(p1Cid, savedP1Trajectory);
+          writeFileSync(
+            join(lruSlot1, 'sessions.json'),
+            `${JSON.stringify({ version: 1, sessions: [oldestP1] }, null, 2)}\n`,
+            'utf8',
+          );
+          writeFileSync(join(lruSlot1, 'antigravity', 'conversations', `${p1Cid}.db`), 'p1-lru-db');
+
+          lruFake.enqueueScenario({ text: ['P1-resumed-after-evict'] });
+          await collectTurn(
+            rtLru.runTurn({
+              sessionId: 'P1',
+              ephemeral: false,
+              modelId: 'gemini-3-flash',
+              systemPrompt: 'sys-bug7',
+              tools: [],
+              messages: [userMsg('Shared Q1'), assistantMsg('Parent answer'), userMsg('P1 Q2')],
+            }),
+          );
+          assert.equal(
+            lruFake.rpcLog.filter(
+              (r) => r.method === 'GetCascadeTrajectorySteps' && r.body.cascadeId === p1Cid,
+            ).length,
+            2,
+            '256-LRU eviction must prune evicted cascade from #verifiedPersistedCascades so re-adopted peer is re-verified',
+          );
+        } finally {
+          await rtLru.dispose();
+        }
+      } finally {
+        rmSync(lruRoot, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(home, { recursive: true, force: true });
     }
   });
 });
