@@ -447,26 +447,28 @@ function detachStaleRunnersSync(state: LgsvrSingletonState): DetachedRunnerClean
   return { namespacedToReset, releasedRawSids };
 }
 
-async function cleanupDetachedRunnerSessions(
+function startDetachedRunnerCleanup(
   runtime: LgsvrRuntime,
   batch: DetachedRunnerCleanupBatch,
   options?: { teardownRawSids?: boolean },
 ): Promise<void> {
-  if (batch.namespacedToReset.length > 0) {
-    await Promise.all(
-      batch.namespacedToReset.map((sid) => runtime.resetSession(sid).catch(() => undefined)),
-    );
-  }
+  const tasks: Promise<unknown>[] = [];
   if (options?.teardownRawSids !== false && batch.releasedRawSids.length > 0) {
-    await Promise.all(
-      batch.releasedRawSids.map((sid) => runtime.teardownSessionTurn(sid).catch(() => undefined)),
-    );
+    for (const sid of batch.releasedRawSids) {
+      tasks.push(runtime.teardownSessionTurn(sid).catch(() => undefined));
+    }
   }
+  if (batch.namespacedToReset.length > 0) {
+    for (const sid of batch.namespacedToReset) {
+      tasks.push(runtime.resetSession(sid).catch(() => undefined));
+    }
+  }
+  return tasks.length > 0 ? Promise.all(tasks).then(() => undefined) : Promise.resolve();
 }
 
-async function pruneStaleRunners(state: LgsvrSingletonState): Promise<void> {
+function pruneStaleRunners(state: LgsvrSingletonState): Promise<void> {
   const batch = detachStaleRunnersSync(state);
-  await cleanupDetachedRunnerSessions(state.runtime, batch);
+  return startDetachedRunnerCleanup(state.runtime, batch);
 }
 
 function clearAllSingletonTracking(state: LgsvrSingletonState): void {
@@ -594,7 +596,7 @@ export default function agyLgsvrExtension(
     const state = getState();
     const baseStreamSimple = createStreamSimple(state.runtime);
     const staleBatch = detachStaleRunnersSync(state);
-    void cleanupDetachedRunnerSessions(state.runtime, staleBatch);
+    void startDetachedRunnerCleanup(state.runtime, staleBatch);
 
     // When `options.onPayload` is present (Pi AgentSession across both shared ModelRuntime
     // and shared ResourceLoader modes, including virtual models), record payload identity in
@@ -693,7 +695,7 @@ export default function agyLgsvrExtension(
     }
 
     const staleBatch = detachStaleRunnersSync(state);
-    void cleanupDetachedRunnerSessions(state.runtime, staleBatch);
+    void startDetachedRunnerCleanup(state.runtime, staleBatch);
 
     const rawPayloadSid = payload['sessionId'];
     if (typeof rawPayloadSid !== 'string' || rawPayloadSid.trim().length === 0) {
@@ -742,7 +744,7 @@ export default function agyLgsvrExtension(
   pi.on('session_start', (_event, ctx) => {
     const state = getState();
     const staleBatch = detachStaleRunnersSync(state);
-    void cleanupDetachedRunnerSessions(state.runtime, staleBatch);
+    void startDetachedRunnerCleanup(state.runtime, staleBatch);
 
     mountShutDown = false;
     state.mountedInstances.add(mountId);
@@ -794,35 +796,17 @@ export default function agyLgsvrExtension(
       mountShutDown = true;
     }
 
-    if (detachedBatch.namespacedToReset.length > 0) {
-      await Promise.all(
-        detachedBatch.namespacedToReset.map((sid) =>
-          state.runtime.resetSession(sid).catch(() => undefined),
-        ),
-      );
-    }
-
     if (isReplacementOrReload) {
-      if (reason !== 'reload' && detachedBatch.releasedRawSids.length > 0) {
-        await Promise.all(
-          detachedBatch.releasedRawSids.map((sid) =>
-            state.runtime.teardownSessionTurn(sid).catch(() => undefined),
-          ),
-        );
-      }
+      await startDetachedRunnerCleanup(state.runtime, detachedBatch, {
+        teardownRawSids: reason !== 'reload',
+      });
       return;
     }
 
     const hasUI = readCtxHasUI(ctx);
 
     if (hasUI === false) {
-      if (detachedBatch.releasedRawSids.length > 0) {
-        await Promise.all(
-          detachedBatch.releasedRawSids.map((sid) =>
-            state.runtime.teardownSessionTurn(sid).catch(() => undefined),
-          ),
-        );
-      }
+      await startDetachedRunnerCleanup(state.runtime, detachedBatch, { teardownRawSids: true });
       const hasRemainingSiblings =
         state.uiSessions.size > 0 ||
         state.activeSessions.size > 0 ||
@@ -844,18 +828,13 @@ export default function agyLgsvrExtension(
       state.uiSessions.size === 0 &&
       state.activeSessions.size === 0
     ) {
+      await startDetachedRunnerCleanup(state.runtime, detachedBatch, { teardownRawSids: false });
       clearAllSingletonTracking(state);
       await state.runtime.dispose();
       return;
     }
 
-    if (detachedBatch.releasedRawSids.length > 0) {
-      await Promise.all(
-        detachedBatch.releasedRawSids.map((sid) =>
-          state.runtime.teardownSessionTurn(sid).catch(() => undefined),
-        ),
-      );
-    }
+    await startDetachedRunnerCleanup(state.runtime, detachedBatch, { teardownRawSids: true });
   });
 
   pi.on('cache_warming_decision', (_event, ctx) => {

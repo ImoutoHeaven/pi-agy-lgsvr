@@ -1660,4 +1660,235 @@ describe('L5 Pi Coding Agent Extension Lifecycle & /agy-lgsvr Suite (100% offlin
       }
     }
   });
+
+  it('initiates teardownSessionTurn on tick 0 ahead of async resetSession RPCs when pruning multiple invalidated SDK subagents so an immediately resuming session is not canceled', async () => {
+    await cleanupGlobalSingleton();
+    let fake = null;
+
+    function createInvalidatableSubagentCtx(sessionId) {
+      let invalidated = false;
+      const mr = {};
+      const sm = {
+        getSessionId() {
+          return sessionId;
+        },
+      };
+      return {
+        invalidate() {
+          invalidated = true;
+        },
+        ctx: {
+          get hasUI() {
+            if (invalidated) {
+              throw new Error('ExtensionRunner has been invalidated');
+            }
+            return false;
+          },
+          get model() {
+            if (invalidated) {
+              throw new Error('ExtensionRunner has been invalidated');
+            }
+            return { id: 'gemini-3-flash', provider: PROVIDER_ID, api: PROVIDER_API };
+          },
+          get modelRegistry() {
+            if (invalidated) {
+              throw new Error('ExtensionRunner has been invalidated');
+            }
+            return mr;
+          },
+          get sessionManager() {
+            if (invalidated) {
+              throw new Error('ExtensionRunner has been invalidated');
+            }
+            return sm;
+          },
+        },
+      };
+    }
+
+    function makeRunnerOnPayload(runnerPi, runnerCtx) {
+      return async (payload) => {
+        let current = payload;
+        const results = await runnerPi.emit(
+          'before_provider_request',
+          { type: 'before_provider_request', payload: current },
+          runnerCtx,
+        );
+        for (const res of results) {
+          if (res !== undefined) {
+            current = res;
+          }
+        }
+        return current;
+      };
+    }
+
+    const model = {
+      id: 'gemini-3-flash',
+      name: 'Gemini 3 Flash',
+      api: PROVIDER_API,
+      provider: PROVIDER_ID,
+      baseUrl: 'lgsvr://local',
+      input: ['text', 'image'],
+      reasoning: true,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 1_048_576,
+      maxTokens: 65_536,
+    };
+    const toolDef = {
+      name: 'read_file',
+      description: 'Read file',
+      parameters: { type: 'object', properties: { path: { type: 'string' } } },
+    };
+
+    try {
+      const seedPi = createMockPi();
+      agyLgsvrExtension(seedPi.api);
+      await seedPi.emit('session_shutdown', { type: 'session_shutdown', reason: 'quit' });
+
+      const { LgsvrRuntime } = await import('../src/runtime.ts');
+      const sharedState = globalThis[SINGLETON_KEY];
+      sharedState.runtime = new LgsvrRuntime(
+        { microSettleMs: 15, sseKeepaliveMs: 5_000 },
+        {
+          async startServer(mcpUrl, mcpToken) {
+            fake = await createFakeLgsvr({ mcpUrl, mcpToken });
+            return fake.toServerHandle();
+          },
+        },
+      );
+
+      // UI session owns 'ui-sid'
+      const uiPi = createMockPi();
+      agyLgsvrExtension(uiPi.api);
+      const uiCtx = { ...createSessionCtx('ui-sid', true), modelRegistry: {} };
+      await uiPi.emit('session_start', { type: 'session_start', reason: 'startup' }, uiCtx);
+
+      await sharedState.runtime.listModels();
+
+      // Unbound SDK Subagent A borrows 'ui-sid' -> populates subagentNamespacedSessionIds ('runner:<A>:ui-sid')
+      const subAPi = createMockPi();
+      agyLgsvrExtension(subAPi.api);
+      const subA = createInvalidatableSubagentCtx('ui-sid');
+      fake.enqueueScenario({ text: ['Subagent A finished'] });
+      const subARes = await subAPi.providers
+        .get(PROVIDER_ID)
+        .streamSimple(
+          model,
+          normalizeContext({
+            tools: [toolDef],
+            messages: [{ role: 'user', content: 'Subagent A work', timestamp: 700 }],
+          }),
+          { sessionId: 'ui-sid', onPayload: makeRunnerOnPayload(subAPi, subA.ctx) },
+        )
+        .result();
+      assert.equal(subARes.stopReason, 'stop');
+
+      // Unbound SDK Subagent B runs on its own 'task-sid' and parks on tool_use -> populates ownedRawSessionIds ('task-sid')
+      const subBPi = createMockPi();
+      agyLgsvrExtension(subBPi.api);
+      const subB = createInvalidatableSubagentCtx('task-sid');
+      fake.enqueueScenario({
+        toolBatches: [[{ id: 'tc-stale-b', name: 'read_file', args: { path: 'stale.txt' } }]],
+      });
+      const subBRes = await subBPi.providers
+        .get(PROVIDER_ID)
+        .streamSimple(
+          model,
+          normalizeContext({
+            tools: [toolDef],
+            messages: [{ role: 'user', content: 'Subagent B park task-sid', timestamp: 701 }],
+          }),
+          { sessionId: 'task-sid', onPayload: makeRunnerOnPayload(subBPi, subB.ctx) },
+        )
+        .result();
+      assert.equal(subBRes.stopReason, 'toolUse');
+      assert.equal(sharedState.runtime.getStatus().parkedSessionCount, 1);
+
+      // Both SDK Subagents A and B are disposed via AgentSession.dispose() without session_shutdown!
+      subA.invalidate();
+      subB.invalidate();
+
+      // Session C immediately resumes 'task-sid' and parks a brand-new tool_use turn!
+      const sessionCPi = createMockPi();
+      agyLgsvrExtension(sessionCPi.api);
+      const sessionCCtx = { ...createSessionCtx('task-sid', false), modelRegistry: {} };
+      await sessionCPi.emit(
+        'session_start',
+        { type: 'session_start', reason: 'resume' },
+        sessionCCtx,
+      );
+
+      const cPrompt = { role: 'user', content: 'Session C fresh turn on task-sid', timestamp: 702 };
+      fake.enqueueScenario({
+        toolBatches: [[{ id: 'tc-fresh-c', name: 'read_file', args: { path: 'fresh.txt' } }]],
+        postToolText: ['Session C Step 1 completed cleanly!'],
+      });
+      const cTurn1 = await sessionCPi.providers
+        .get(PROVIDER_ID)
+        .streamSimple(
+          model,
+          normalizeContext({ tools: [toolDef], messages: [cPrompt] }),
+          { sessionId: 'task-sid', onPayload: makeRunnerOnPayload(sessionCPi, sessionCCtx) },
+        )
+        .result();
+      assert.equal(cTurn1.stopReason, 'toolUse');
+
+      // Allow any in-flight async DeleteCascadeTrajectory / CancelCascadeInvocation promises to settle
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      assert.equal(
+        sharedState.runtime.getStatus().parkedSessionCount,
+        1,
+        'Session C fresh parked turn must NOT be canceled by late teardownSessionTurn queued behind async resetSession',
+      );
+
+      // Session C resumes Step 1 with toolResult for tc-fresh-c and succeeds without starting a new cascade!
+      const startCascadesBeforeStep1 = fake.rpcLog.filter(
+        (r) => r.method === 'StartCascade',
+      ).length;
+      const cTurn2 = await sessionCPi.providers
+        .get(PROVIDER_ID)
+        .streamSimple(
+          model,
+          normalizeContext({
+            tools: [toolDef],
+            messages: [
+              cPrompt,
+              cTurn1,
+              {
+                role: 'toolResult',
+                toolCallId: 'tc-fresh-c',
+                toolName: 'read_file',
+                content: [{ type: 'text', text: 'fresh.txt contents' }],
+                isError: false,
+                timestamp: 703,
+              },
+            ],
+          }),
+          { sessionId: 'task-sid', onPayload: makeRunnerOnPayload(sessionCPi, sessionCCtx) },
+        )
+        .result();
+      assert.equal(cTurn2.stopReason, 'stop');
+      assert.equal(
+        fake.rpcLog.filter((r) => r.method === 'StartCascade').length,
+        startCascadesBeforeStep1,
+        'Session C Step 1 must resume its parked cascade directly',
+      );
+      assert.equal(sharedState.runtime.getStatus().parkedSessionCount, 0);
+
+      await sessionCPi.emit(
+        'session_shutdown',
+        { type: 'session_shutdown', reason: 'quit' },
+        sessionCCtx,
+      );
+      await uiPi.emit('session_shutdown', { type: 'session_shutdown', reason: 'quit' }, uiCtx);
+      assert.equal(sharedState.runtime.getStatus().disposed, true);
+    } finally {
+      await cleanupGlobalSingleton();
+      if (fake) {
+        await fake.close();
+      }
+    }
+  });
 });
