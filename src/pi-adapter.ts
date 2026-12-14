@@ -57,6 +57,7 @@ export const PROVIDER_ID = 'antigravity-lgsvr';
 export const PROVIDER_API = 'antigravity-lgsvr';
 export const PROVIDER_BASE_URL = 'lgsvr://local';
 export const PROVIDER_API_KEY = 'local-lgsvr';
+export const LGSVR_TURN_PAYLOAD_BRAND = Symbol.for('pi-agy-lgsvr.turn-payload');
 
 const DEFAULT_CONTEXT_WINDOW = 1_000_000;
 const DEFAULT_MAX_OUTPUT_TOKENS = 65_536;
@@ -1127,6 +1128,11 @@ export function createStreamSimple(
             messages: turnRequest.messages,
           };
           const clonedPayload = JSON.parse(JSON.stringify(serializable)) as Record<string, unknown>;
+          Object.defineProperty(clonedPayload, LGSVR_TURN_PAYLOAD_BRAND, {
+            value: true,
+            enumerable: false,
+            configurable: true,
+          });
           if (options.signal !== undefined) {
             clonedPayload['signal'] = options.signal;
           }

@@ -8,12 +8,14 @@
  *
  * Guarantees zero I/O at cold startup (`models: toProviderModelConfigs(runtime.peekCachedModels())`),
  * shares a single `LgsvrRuntime` across `/reload` and in-process subagents via
- * `globalThis[Symbol.for('pi-agy-lgsvr.singleton')]` in production, scopes session
- * lifecycle and shared-`sessionId` subagent turns per `AgentSession` runner across
- * both shared `ModelRuntime` and shared `ResourceLoader` SDK modes, suppresses
- * redundant cache-warming turns, and provides `/agy-lgsvr` management commands.
+ * `globalThis[Symbol.for('pi-agy-lgsvr.singleton')]` in production, lazily activates
+ * mounts and prunes invalidated SDK `AgentSession.dispose()` runners, matches
+ * `before_provider_request` via `LGSVR_TURN_PAYLOAD_BRAND` (supporting virtual models
+ * while ignoring cross-provider payloads and skipping ephemeral compaction ownership),
+ * suppresses redundant cache-warming turns, and provides `/agy-lgsvr` commands.
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type {
   ExtensionAPI,
   ExtensionCommandContext,
@@ -23,6 +25,7 @@ import type {
 import {
   createRefreshModels,
   createStreamSimple,
+  LGSVR_TURN_PAYLOAD_BRAND,
   PROVIDER_API,
   PROVIDER_API_KEY,
   PROVIDER_BASE_URL,
@@ -37,6 +40,7 @@ import type { CatalogModel, TestHostOverrides } from './src/types.ts';
 export { PROVIDER_API, PROVIDER_ID };
 
 const SINGLETON_KEY = Symbol.for('pi-agy-lgsvr.singleton');
+const lgsvrOnPayloadAls = new AsyncLocalStorage<LgsvrSingletonState>();
 const COMMAND_NAME = 'agy-lgsvr';
 const SUBCOMMANDS = ['status', 'quota', 'refresh', 'models', 'reset', 'help'] as const;
 
@@ -55,9 +59,15 @@ interface RunnerState {
   readonly mountId: symbol;
   readonly prefix: string;
   hasUI: boolean | undefined;
+  ctxProbe: Partial<ExtensionContext> | undefined;
   readonly ownedKeys: Set<string>;
   readonly ownedRawSessionIds: Set<string>;
   readonly subagentNamespacedSessionIds: Set<string>;
+}
+
+interface DetachedRunnerCleanupBatch {
+  namespacedToReset: string[];
+  releasedRawSids: string[];
 }
 
 interface LgsvrSingletonState {
@@ -65,7 +75,6 @@ interface LgsvrSingletonState {
   activeSessions: Set<string>;
   uiSessions: Set<string>;
   mountedInstances: Set<symbol>;
-  unstartedMounts: Set<symbol>;
   runners: Map<symbol, RunnerState>;
   uiOwnerByRawSessionId: Map<string, symbol>;
   rawSessionOwners: Map<string, Set<symbol>>;
@@ -73,6 +82,7 @@ interface LgsvrSingletonState {
   runnerBySessionManager: WeakMap<object, Map<string, symbol>>;
   runnerByMountHasUI: Map<string, symbol>;
   contextTokens: WeakMap<object, string>;
+  lgsvrPayloads: WeakSet<object>;
   nextSeq: number;
 }
 
@@ -90,7 +100,6 @@ function createSingletonState(testHost?: TestHostOverrides): LgsvrSingletonState
     activeSessions: new Set<string>(),
     uiSessions: new Set<string>(),
     mountedInstances: new Set<symbol>(),
-    unstartedMounts: new Set<symbol>(),
     runners: new Map<symbol, RunnerState>(),
     uiOwnerByRawSessionId: new Map<string, symbol>(),
     rawSessionOwners: new Map<string, Set<symbol>>(),
@@ -98,16 +107,107 @@ function createSingletonState(testHost?: TestHostOverrides): LgsvrSingletonState
     runnerBySessionManager: new WeakMap<object, Map<string, symbol>>(),
     runnerByMountHasUI: new Map<string, symbol>(),
     contextTokens: new WeakMap<object, string>(),
+    lgsvrPayloads: new WeakSet<object>(),
     nextSeq: 1,
   };
 }
 
+function brandLgsvrPayload<T extends Record<string, unknown>>(
+  state: LgsvrSingletonState,
+  payload: T,
+): T {
+  Object.defineProperty(payload, LGSVR_TURN_PAYLOAD_BRAND, {
+    value: true,
+    enumerable: false,
+    configurable: true,
+  });
+  state.lgsvrPayloads.add(payload);
+  return payload;
+}
+
+function isLgsvrTurnPayloadShape(payload: Record<string, unknown>): boolean {
+  return (
+    typeof payload['ephemeral'] === 'boolean' &&
+    typeof payload['modelId'] === 'string' &&
+    typeof payload['systemPrompt'] === 'string' &&
+    Array.isArray(payload['tools']) &&
+    Array.isArray(payload['messages'])
+  );
+}
+
+function isBrandedLgsvrPayload(
+  state: LgsvrSingletonState,
+  payload: unknown,
+): payload is Record<string, unknown> {
+  if (!isPlainRecord(payload)) {
+    return false;
+  }
+  return (
+    (payload as unknown as Record<symbol, unknown>)[LGSVR_TURN_PAYLOAD_BRAND] === true ||
+    state.lgsvrPayloads.has(payload) ||
+    (lgsvrOnPayloadAls.getStore() === state && isLgsvrTurnPayloadShape(payload))
+  );
+}
+
+function isRunnerContextInvalidated(probe: Partial<ExtensionContext> | undefined): boolean {
+  if (!probe || typeof probe !== 'object') {
+    return false;
+  }
+  try {
+    void probe.hasUI;
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+function readCtxHasUI(ctx: Partial<ExtensionContext> | undefined): boolean | undefined {
+  if (!ctx || typeof ctx !== 'object') {
+    return undefined;
+  }
+  try {
+    return typeof ctx.hasUI === 'boolean' ? ctx.hasUI : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function readCtxModelRegistry(ctx: Partial<ExtensionContext> | undefined): object | undefined {
+  if (!ctx || typeof ctx !== 'object') {
+    return undefined;
+  }
+  try {
+    const mr = ctx.modelRegistry as unknown;
+    return mr !== null && typeof mr === 'object' ? mr : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function readCtxSessionManager(
+  ctx: Partial<ExtensionContext> | undefined,
+): ExtensionContext['sessionManager'] | undefined {
+  if (!ctx || typeof ctx !== 'object') {
+    return undefined;
+  }
+  try {
+    const sm = ctx.sessionManager;
+    return sm && typeof sm === 'object' ? sm : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function extractRawSessionId(ctx: Partial<ExtensionContext> | undefined): string | undefined {
-  const sessionManager = ctx?.sessionManager;
+  const sessionManager = readCtxSessionManager(ctx);
   if (sessionManager && typeof sessionManager.getSessionId === 'function') {
-    const rawId = sessionManager.getSessionId();
-    if (typeof rawId === 'string' && rawId.trim().length > 0) {
-      return rawId.trim();
+    try {
+      const rawId = sessionManager.getSessionId();
+      if (typeof rawId === 'string' && rawId.trim().length > 0) {
+        return rawId.trim();
+      }
+    } catch {
+      return undefined;
     }
   }
   return undefined;
@@ -151,8 +251,8 @@ function resolveRunnerIdForCreate(
   mountId: symbol,
   ctx: Partial<ExtensionContext> | undefined,
 ): symbol {
-  const modelRegistry = ctx?.modelRegistry as unknown;
-  if (modelRegistry !== null && typeof modelRegistry === 'object') {
+  const modelRegistry = readCtxModelRegistry(ctx);
+  if (modelRegistry !== undefined) {
     let id = state.runnerByModelRegistry.get(modelRegistry);
     if (id === undefined) {
       id = Symbol('pi-agy-lgsvr-runner');
@@ -161,14 +261,15 @@ function resolveRunnerIdForCreate(
     return id;
   }
 
-  const sessionManager = ctx?.sessionManager as unknown;
-  if (sessionManager !== null && typeof sessionManager === 'object') {
+  const hasUI = Boolean(readCtxHasUI(ctx));
+  const sessionManager = readCtxSessionManager(ctx) as unknown as object | undefined;
+  if (sessionManager !== undefined) {
     let perManager = state.runnerBySessionManager.get(sessionManager);
     if (perManager === undefined) {
       perManager = new Map<string, symbol>();
       state.runnerBySessionManager.set(sessionManager, perManager);
     }
-    const subKey = `${String(mountId)}:${Boolean(ctx?.hasUI)}`;
+    const subKey = `${String(mountId)}:${hasUI}`;
     let id = perManager.get(subKey);
     if (id === undefined) {
       id = Symbol('pi-agy-lgsvr-runner');
@@ -177,7 +278,7 @@ function resolveRunnerIdForCreate(
     return id;
   }
 
-  const mountHasUiKey = `${String(mountId)}:${Boolean(ctx?.hasUI)}`;
+  const mountHasUiKey = `${String(mountId)}:${hasUI}`;
   let id = state.runnerByMountHasUI.get(mountHasUiKey);
   if (id === undefined) {
     id = Symbol('pi-agy-lgsvr-runner');
@@ -192,6 +293,7 @@ function getOrCreateRunner(
   ctx: Partial<ExtensionContext> | undefined,
 ): RunnerState {
   const runnerId = resolveRunnerIdForCreate(state, mountId, ctx);
+  const hasUI = readCtxHasUI(ctx);
   let runner = state.runners.get(runnerId);
   if (runner === undefined) {
     const seq = state.nextSeq;
@@ -200,14 +302,20 @@ function getOrCreateRunner(
       runnerId,
       mountId,
       prefix: `runner:${seq}`,
-      hasUI: typeof ctx?.hasUI === 'boolean' ? ctx.hasUI : undefined,
+      hasUI,
+      ctxProbe: ctx && typeof ctx === 'object' ? ctx : undefined,
       ownedKeys: new Set<string>(),
       ownedRawSessionIds: new Set<string>(),
       subagentNamespacedSessionIds: new Set<string>(),
     };
     state.runners.set(runnerId, runner);
-  } else if (typeof ctx?.hasUI === 'boolean') {
-    runner.hasUI = ctx.hasUI;
+  } else {
+    if (hasUI !== undefined) {
+      runner.hasUI = hasUI;
+    }
+    if (ctx && typeof ctx === 'object') {
+      runner.ctxProbe = ctx;
+    }
   }
   return runner;
 }
@@ -217,21 +325,22 @@ function findRunnerForShutdown(
   mountId: symbol,
   ctx: Partial<ExtensionContext> | undefined,
 ): RunnerState | undefined {
-  const modelRegistry = ctx?.modelRegistry as unknown;
-  if (modelRegistry !== null && typeof modelRegistry === 'object') {
+  const modelRegistry = readCtxModelRegistry(ctx);
+  if (modelRegistry !== undefined) {
     const id = state.runnerByModelRegistry.get(modelRegistry);
     return id !== undefined ? state.runners.get(id) : undefined;
   }
 
-  const sessionManager = ctx?.sessionManager as unknown;
-  if (sessionManager !== null && typeof sessionManager === 'object') {
+  const hasUI = readCtxHasUI(ctx);
+  const sessionManager = readCtxSessionManager(ctx) as unknown as object | undefined;
+  if (sessionManager !== undefined) {
     const perManager = state.runnerBySessionManager.get(sessionManager);
-    const id = perManager?.get(`${String(mountId)}:${Boolean(ctx?.hasUI)}`);
+    const id = perManager?.get(`${String(mountId)}:${Boolean(hasUI)}`);
     return id !== undefined ? state.runners.get(id) : undefined;
   }
 
-  if (typeof ctx?.hasUI === 'boolean') {
-    const id = state.runnerByMountHasUI.get(`${String(mountId)}:${ctx.hasUI}`);
+  if (hasUI !== undefined) {
+    const id = state.runnerByMountHasUI.get(`${String(mountId)}:${hasUI}`);
     if (id !== undefined) {
       const found = state.runners.get(id);
       if (found !== undefined) {
@@ -240,7 +349,7 @@ function findRunnerForShutdown(
     }
     const matching: RunnerState[] = [];
     for (const r of state.runners.values()) {
-      if (r.mountId === mountId && r.hasUI === ctx.hasUI) {
+      if (r.mountId === mountId && r.hasUI === hasUI) {
         matching.push(r);
       }
     }
@@ -261,6 +370,113 @@ function findRunnerForShutdown(
     }
   }
   return onMount.length === 1 ? onMount[0] : undefined;
+}
+
+function syncMountLiveness(state: LgsvrSingletonState, targetMountId: symbol): void {
+  for (const r of state.runners.values()) {
+    if (r.mountId === targetMountId) {
+      return;
+    }
+  }
+  state.mountedInstances.delete(targetMountId);
+}
+
+function detachRunnerFromState(
+  state: LgsvrSingletonState,
+  runner: RunnerState,
+  ctx?: Partial<ExtensionContext>,
+): DetachedRunnerCleanupBatch {
+  state.runners.delete(runner.runnerId);
+  for (const [k, id] of state.runnerByMountHasUI) {
+    if (id === runner.runnerId) {
+      state.runnerByMountHasUI.delete(k);
+    }
+  }
+
+  if (ctx !== undefined) {
+    const key = resolveRunnerSessionKey(state, runner.prefix, ctx);
+    state.activeSessions.delete(key);
+    state.uiSessions.delete(key);
+  }
+  for (const ownedKey of runner.ownedKeys) {
+    state.activeSessions.delete(ownedKey);
+    state.uiSessions.delete(ownedKey);
+  }
+  runner.ownedKeys.clear();
+
+  const ctxRawSid = extractRawSessionId(ctx);
+  if (ctxRawSid !== undefined) {
+    const uiOwner = state.uiOwnerByRawSessionId.get(ctxRawSid);
+    if (uiOwner === undefined || uiOwner === runner.runnerId) {
+      runner.ownedRawSessionIds.add(ctxRawSid);
+    }
+  }
+
+  const releasedRawSids: string[] = [];
+  for (const rawSid of runner.ownedRawSessionIds) {
+    if (unregisterRawSessionOwner(state, rawSid, runner.runnerId)) {
+      releasedRawSids.push(rawSid);
+    }
+  }
+  runner.ownedRawSessionIds.clear();
+
+  const namespacedToReset = Array.from(runner.subagentNamespacedSessionIds);
+  runner.subagentNamespacedSessionIds.clear();
+
+  syncMountLiveness(state, runner.mountId);
+
+  return { namespacedToReset, releasedRawSids };
+}
+
+function detachStaleRunnersSync(state: LgsvrSingletonState): DetachedRunnerCleanupBatch {
+  const staleRunners: RunnerState[] = [];
+  for (const runner of state.runners.values()) {
+    if (isRunnerContextInvalidated(runner.ctxProbe)) {
+      staleRunners.push(runner);
+    }
+  }
+
+  const namespacedToReset: string[] = [];
+  const releasedRawSids: string[] = [];
+  for (const runner of staleRunners) {
+    const detached = detachRunnerFromState(state, runner);
+    namespacedToReset.push(...detached.namespacedToReset);
+    releasedRawSids.push(...detached.releasedRawSids);
+  }
+
+  return { namespacedToReset, releasedRawSids };
+}
+
+async function cleanupDetachedRunnerSessions(
+  runtime: LgsvrRuntime,
+  batch: DetachedRunnerCleanupBatch,
+  options?: { teardownRawSids?: boolean },
+): Promise<void> {
+  if (batch.namespacedToReset.length > 0) {
+    await Promise.all(
+      batch.namespacedToReset.map((sid) => runtime.resetSession(sid).catch(() => undefined)),
+    );
+  }
+  if (options?.teardownRawSids !== false && batch.releasedRawSids.length > 0) {
+    await Promise.all(
+      batch.releasedRawSids.map((sid) => runtime.teardownSessionTurn(sid).catch(() => undefined)),
+    );
+  }
+}
+
+async function pruneStaleRunners(state: LgsvrSingletonState): Promise<void> {
+  const batch = detachStaleRunnersSync(state);
+  await cleanupDetachedRunnerSessions(state.runtime, batch);
+}
+
+function clearAllSingletonTracking(state: LgsvrSingletonState): void {
+  state.activeSessions.clear();
+  state.uiSessions.clear();
+  state.mountedInstances.clear();
+  state.runners.clear();
+  state.runnerByMountHasUI.clear();
+  state.uiOwnerByRawSessionId.clear();
+  state.rawSessionOwners.clear();
 }
 
 function acquireExtensionState(testHost?: TestHostOverrides): LgsvrSingletonState {
@@ -364,21 +580,36 @@ export default function agyLgsvrExtension(
   pi: ExtensionAPI,
   testHost?: TestHostOverrides,
 ): void {
-  const state = acquireExtensionState(testHost);
-  const runtime = state.runtime;
-  const mountSeq = state.nextSeq;
-  state.nextSeq += 1;
-  const mountId = Symbol(`pi-agy-lgsvr-mount-${mountSeq}`);
-  state.mountedInstances.add(mountId);
-  state.unstartedMounts.add(mountId);
+  const isolatedState = testHost !== undefined ? createSingletonState(testHost) : undefined;
+  const getState = (): LgsvrSingletonState =>
+    isolatedState !== undefined ? isolatedState : acquireExtensionState();
 
-  const baseStreamSimple = createStreamSimple(runtime);
-  const streamSimple: typeof baseStreamSimple = (model, context, options) => {
+  const initialState = getState();
+  const mountSeq = initialState.nextSeq;
+  initialState.nextSeq += 1;
+  const mountId = Symbol(`pi-agy-lgsvr-mount-${mountSeq}`);
+  let mountShutDown = false;
+
+  const streamSimple: NonNullable<ProviderConfig['streamSimple']> = (model, context, options) => {
+    const state = getState();
+    const baseStreamSimple = createStreamSimple(state.runtime);
+    const staleBatch = detachStaleRunnersSync(state);
+    void cleanupDetachedRunnerSessions(state.runtime, staleBatch);
+
     // When `options.onPayload` is present (Pi AgentSession across both shared ModelRuntime
-    // and shared ResourceLoader modes), `before_provider_request` resolves the exact calling
-    // AgentSession runner via its own `ExtensionContext`.
+    // and shared ResourceLoader modes, including virtual models), record payload identity in
+    // `state.lgsvrPayloads` and let `before_provider_request` resolve the calling runner.
     if (options?.onPayload !== undefined) {
-      return baseStreamSimple(model, context, options);
+      const origOnPayload = options.onPayload;
+      return baseStreamSimple(model, context, {
+        ...options,
+        onPayload: (payload, payloadModel) => {
+          if (isPlainRecord(payload)) {
+            brandLgsvrPayload(state, payload);
+          }
+          return lgsvrOnPayloadAls.run(state, () => origOnPayload(payload, payloadModel));
+        },
+      });
     }
 
     let effectiveOptions = options;
@@ -386,8 +617,10 @@ export default function agyLgsvrExtension(
       typeof options?.sessionId === 'string' && options.sessionId.trim().length > 0
         ? options.sessionId.trim()
         : undefined;
+    const isEphemeralOption =
+      options?.cacheRetention === 'none' || options?.disableContinuation === true;
 
-    if (incomingSid !== undefined && state.mountedInstances.has(mountId)) {
+    if (!mountShutDown) {
       let mountNonUiRunner: RunnerState | undefined;
       let mountHasAnyUiRunner = false;
       const mountRunners: RunnerState[] = [];
@@ -402,25 +635,33 @@ export default function agyLgsvrExtension(
         }
       }
 
-      if (
-        mountNonUiRunner !== undefined &&
-        !mountHasAnyUiRunner &&
-        state.uiOwnerByRawSessionId.has(incomingSid)
-      ) {
-        const namespacedSid = `${mountNonUiRunner.prefix}:${incomingSid}`;
-        mountNonUiRunner.subagentNamespacedSessionIds.add(namespacedSid);
-        effectiveOptions = {
-          ...options,
-          sessionId: namespacedSid,
-        };
-      } else if (mountRunners.length === 1) {
-        const soleRunner = mountRunners[0]!;
-        const uiOwner = state.uiOwnerByRawSessionId.get(incomingSid);
-        if (uiOwner === undefined || uiOwner === soleRunner.runnerId) {
-          soleRunner.ownedRawSessionIds.add(incomingSid);
-          registerRawSessionOwner(state, incomingSid, soleRunner.runnerId);
-          if (soleRunner.hasUI === true && uiOwner === undefined) {
-            state.uiOwnerByRawSessionId.set(incomingSid, soleRunner.runnerId);
+      if (mountRunners.length > 0) {
+        state.mountedInstances.add(mountId);
+      }
+
+      if (incomingSid !== undefined) {
+        if (
+          mountNonUiRunner !== undefined &&
+          !mountHasAnyUiRunner &&
+          state.uiOwnerByRawSessionId.has(incomingSid)
+        ) {
+          const namespacedSid = `${mountNonUiRunner.prefix}:${incomingSid}`;
+          if (!isEphemeralOption) {
+            mountNonUiRunner.subagentNamespacedSessionIds.add(namespacedSid);
+          }
+          effectiveOptions = {
+            ...options,
+            sessionId: namespacedSid,
+          };
+        } else if (!isEphemeralOption && mountRunners.length === 1) {
+          const soleRunner = mountRunners[0]!;
+          const uiOwner = state.uiOwnerByRawSessionId.get(incomingSid);
+          if (uiOwner === undefined || uiOwner === soleRunner.runnerId) {
+            soleRunner.ownedRawSessionIds.add(incomingSid);
+            registerRawSessionOwner(state, incomingSid, soleRunner.runnerId);
+            if (soleRunner.hasUI === true && uiOwner === undefined) {
+              state.uiOwnerByRawSessionId.set(incomingSid, soleRunner.runnerId);
+            }
           }
         }
       }
@@ -428,14 +669,16 @@ export default function agyLgsvrExtension(
 
     return baseStreamSimple(model, context, effectiveOptions);
   };
-  const refreshModels = createRefreshModels(runtime);
+
+  const refreshModels: NonNullable<ProviderConfig['refreshModels']> = (context) =>
+    createRefreshModels(getState().runtime)(context);
 
   const baseProviderConfig: ProviderConfig = {
     name: 'Antigravity Language Server',
     api: PROVIDER_API,
     baseUrl: PROVIDER_BASE_URL,
     apiKey: PROVIDER_API_KEY,
-    models: toProviderModelConfigs(runtime.peekCachedModels()),
+    models: toProviderModelConfigs(initialState.runtime.peekCachedModels()),
     streamSimple,
     refreshModels,
   };
@@ -443,59 +686,72 @@ export default function agyLgsvrExtension(
   pi.registerProvider(PROVIDER_ID, baseProviderConfig);
 
   pi.on('before_provider_request', (event, ctx) => {
-    if (ctx?.model?.provider !== PROVIDER_ID) {
-      return undefined;
-    }
+    const state = getState();
     const payload = event?.payload;
-    if (!isPlainRecord(payload)) {
+    if (!isBrandedLgsvrPayload(state, payload)) {
       return undefined;
     }
+
+    const staleBatch = detachStaleRunnersSync(state);
+    void cleanupDetachedRunnerSessions(state.runtime, staleBatch);
+
     const rawPayloadSid = payload['sessionId'];
     if (typeof rawPayloadSid !== 'string' || rawPayloadSid.trim().length === 0) {
       return undefined;
     }
 
-    state.unstartedMounts.delete(mountId);
+    mountShutDown = false;
     state.mountedInstances.add(mountId);
     const runner = getOrCreateRunner(state, mountId, ctx);
+    const hasUI = readCtxHasUI(ctx);
+    const isEphemeral = payload['ephemeral'] === true;
 
     const rawSid = rawPayloadSid.trim().replace(/^runner:\d+:/, '');
     let uiOwner = state.uiOwnerByRawSessionId.get(rawSid);
-    if (ctx.hasUI === true && uiOwner === undefined) {
+    if (!isEphemeral && hasUI === true && uiOwner === undefined) {
       state.uiOwnerByRawSessionId.set(rawSid, runner.runnerId);
       uiOwner = runner.runnerId;
     }
 
     let resolvedSid = rawSid;
     if (uiOwner !== undefined) {
-      if (ctx.hasUI === true && uiOwner === runner.runnerId) {
+      if (hasUI === true && uiOwner === runner.runnerId) {
         resolvedSid = rawSid;
-        runner.ownedRawSessionIds.add(rawSid);
-        registerRawSessionOwner(state, rawSid, runner.runnerId);
+        if (!isEphemeral) {
+          runner.ownedRawSessionIds.add(rawSid);
+          registerRawSessionOwner(state, rawSid, runner.runnerId);
+        }
       } else {
         resolvedSid = `${runner.prefix}:${rawSid}`;
-        runner.subagentNamespacedSessionIds.add(resolvedSid);
+        if (!isEphemeral) {
+          runner.subagentNamespacedSessionIds.add(resolvedSid);
+        }
       }
-    } else {
+    } else if (!isEphemeral) {
       runner.ownedRawSessionIds.add(rawSid);
       registerRawSessionOwner(state, rawSid, runner.runnerId);
     }
 
     payload['sessionId'] = resolvedSid;
-    return {
+    return brandLgsvrPayload(state, {
       ...payload,
       sessionId: resolvedSid,
-    };
+    });
   });
 
   pi.on('session_start', (_event, ctx) => {
-    state.unstartedMounts.delete(mountId);
+    const state = getState();
+    const staleBatch = detachStaleRunnersSync(state);
+    void cleanupDetachedRunnerSessions(state.runtime, staleBatch);
+
+    mountShutDown = false;
     state.mountedInstances.add(mountId);
     const runner = getOrCreateRunner(state, mountId, ctx);
+    const hasUI = readCtxHasUI(ctx);
 
     const rawSid = extractRawSessionId(ctx);
     if (rawSid !== undefined) {
-      if (ctx?.hasUI === true) {
+      if (hasUI === true) {
         for (const prevSid of runner.ownedRawSessionIds) {
           if (prevSid !== rawSid && state.uiOwnerByRawSessionId.get(prevSid) === runner.runnerId) {
             state.uiOwnerByRawSessionId.delete(prevSid);
@@ -513,118 +769,91 @@ export default function agyLgsvrExtension(
     const key = resolveRunnerSessionKey(state, runner.prefix, ctx);
     runner.ownedKeys.add(key);
     state.activeSessions.add(key);
-    if (ctx?.hasUI !== false) {
+    if (hasUI !== false) {
       state.uiSessions.add(key);
     }
   });
 
   pi.on('session_shutdown', async (event, ctx) => {
-    state.unstartedMounts.delete(mountId);
+    const state = getState();
+    await pruneStaleRunners(state);
+
     const runner = findRunnerForShutdown(state, mountId, ctx);
+    const detachedBatch: DetachedRunnerCleanupBatch =
+      runner !== undefined
+        ? detachRunnerFromState(state, runner, ctx)
+        : { namespacedToReset: [], releasedRawSids: [] };
 
-    const releasedRawSids: string[] = [];
-    let namespacedToReset: string[] = [];
-
-    if (runner !== undefined) {
-      state.runners.delete(runner.runnerId);
-      for (const [k, id] of state.runnerByMountHasUI) {
-        if (id === runner.runnerId) {
-          state.runnerByMountHasUI.delete(k);
-        }
-      }
-
-      const key = resolveRunnerSessionKey(state, runner.prefix, ctx);
-      state.activeSessions.delete(key);
-      state.uiSessions.delete(key);
-      for (const ownedKey of runner.ownedKeys) {
-        state.activeSessions.delete(ownedKey);
-        state.uiSessions.delete(ownedKey);
-      }
-      runner.ownedKeys.clear();
-
-      const ctxRawSid = extractRawSessionId(ctx);
-      if (ctxRawSid !== undefined) {
-        const uiOwner = state.uiOwnerByRawSessionId.get(ctxRawSid);
-        if (uiOwner === undefined || uiOwner === runner.runnerId) {
-          runner.ownedRawSessionIds.add(ctxRawSid);
-        }
-      }
-
-      for (const rawSid of runner.ownedRawSessionIds) {
-        if (unregisterRawSessionOwner(state, rawSid, runner.runnerId)) {
-          releasedRawSids.push(rawSid);
-        }
-      }
-      runner.ownedRawSessionIds.clear();
-
-      namespacedToReset = Array.from(runner.subagentNamespacedSessionIds);
-      runner.subagentNamespacedSessionIds.clear();
-    }
-
-    let mountHasRemainingRunners = false;
-    for (const r of state.runners.values()) {
-      if (r.mountId === mountId) {
-        mountHasRemainingRunners = true;
-        break;
-      }
-    }
-    if (!mountHasRemainingRunners && !state.unstartedMounts.has(mountId)) {
-      state.mountedInstances.delete(mountId);
-    }
-
-    if (namespacedToReset.length > 0) {
-      await Promise.all(
-        namespacedToReset.map((sid) => runtime.resetSession(sid).catch(() => undefined)),
-      );
-    }
+    syncMountLiveness(state, mountId);
 
     const reason = event?.reason;
     const isReplacementOrReload =
       reason === 'new' || reason === 'resume' || reason === 'fork' || reason === 'reload';
 
+    if (!isReplacementOrReload && !state.mountedInstances.has(mountId)) {
+      mountShutDown = true;
+    }
+
+    if (detachedBatch.namespacedToReset.length > 0) {
+      await Promise.all(
+        detachedBatch.namespacedToReset.map((sid) =>
+          state.runtime.resetSession(sid).catch(() => undefined),
+        ),
+      );
+    }
+
     if (isReplacementOrReload) {
-      if (reason !== 'reload' && releasedRawSids.length > 0) {
+      if (reason !== 'reload' && detachedBatch.releasedRawSids.length > 0) {
         await Promise.all(
-          releasedRawSids.map((sid) => runtime.teardownSessionTurn(sid).catch(() => undefined)),
+          detachedBatch.releasedRawSids.map((sid) =>
+            state.runtime.teardownSessionTurn(sid).catch(() => undefined),
+          ),
         );
       }
       return;
     }
 
-    const hasRemainingSiblings =
-      state.uiSessions.size > 0 ||
-      state.activeSessions.size > 0 ||
-      state.runners.size > 0 ||
-      state.mountedInstances.size > 0;
+    const hasUI = readCtxHasUI(ctx);
 
-    // Non-UI subagent shutdown must never dispose the shared runtime while any UI session,
-    // sibling active session/runner/mount, active turn, or parked session exists (Spec §3.8.B).
-    if (ctx?.hasUI === false) {
-      if (releasedRawSids.length > 0) {
+    if (hasUI === false) {
+      if (detachedBatch.releasedRawSids.length > 0) {
         await Promise.all(
-          releasedRawSids.map((sid) => runtime.teardownSessionTurn(sid).catch(() => undefined)),
+          detachedBatch.releasedRawSids.map((sid) =>
+            state.runtime.teardownSessionTurn(sid).catch(() => undefined),
+          ),
         );
       }
-      const status = runtime.getStatus();
+      const hasRemainingSiblings =
+        state.uiSessions.size > 0 ||
+        state.activeSessions.size > 0 ||
+        state.runners.size > 0 ||
+        state.mountedInstances.size > 0;
+      const status = state.runtime.getStatus();
       if (hasRemainingSiblings || status.activeTurnCount > 0 || status.parkedSessionCount > 0) {
         return;
       }
-    }
-
-    if ((reason === 'quit' || reason === undefined) && !hasRemainingSiblings) {
-      state.mountedInstances.clear();
-      state.unstartedMounts.clear();
-      state.runners.clear();
-      state.runnerByMountHasUI.clear();
-      state.uiOwnerByRawSessionId.clear();
-      state.rawSessionOwners.clear();
-      await runtime.dispose();
+      if (reason === 'quit' || reason === undefined) {
+        clearAllSingletonTracking(state);
+        await state.runtime.dispose();
+      }
       return;
     }
 
-    if (releasedRawSids.length > 0) {
+    if (
+      (reason === 'quit' || reason === undefined) &&
+      state.uiSessions.size === 0 &&
+      state.activeSessions.size === 0
+    ) {
+      clearAllSingletonTracking(state);
+      await state.runtime.dispose();
+      return;
+    }
+
+    if (detachedBatch.releasedRawSids.length > 0) {
       await Promise.all(
-        releasedRawSids.map((sid) => runtime.teardownSessionTurn(sid).catch(() => undefined)),
+        detachedBatch.releasedRawSids.map((sid) =>
+          state.runtime.teardownSessionTurn(sid).catch(() => undefined),
+        ),
       );
     }
   });
@@ -660,6 +889,7 @@ export default function agyLgsvrExtension(
       return null;
     },
     async handler(args: string, ctx: ExtensionCommandContext): Promise<void> {
+      const runtime = getState().runtime;
       const tokens = args.trim().length > 0 ? args.trim().split(/\s+/) : [];
       const subcommand = (tokens[0] ?? 'status').toLowerCase();
 

@@ -1126,4 +1126,538 @@ describe('L5 Pi Coding Agent Extension Lifecycle & /agy-lgsvr Suite (100% offlin
       }
     }
   });
+
+  it('prunes unbound SDK subagents disposed via AgentSession.dispose() (without session_shutdown) and cold unused mounts on UI and headless quit', async () => {
+    await cleanupGlobalSingleton();
+    let fake = null;
+
+    function createInvalidatableSubagentCtx(sessionId) {
+      let invalidated = false;
+      const mr = {};
+      const sm = {
+        getSessionId() {
+          return sessionId;
+        },
+      };
+      return {
+        invalidate() {
+          invalidated = true;
+        },
+        ctx: {
+          get hasUI() {
+            if (invalidated) {
+              throw new Error('ExtensionRunner has been invalidated');
+            }
+            return false;
+          },
+          get model() {
+            if (invalidated) {
+              throw new Error('ExtensionRunner has been invalidated');
+            }
+            return { id: 'gemini-3-flash', provider: PROVIDER_ID, api: PROVIDER_API };
+          },
+          get modelRegistry() {
+            if (invalidated) {
+              throw new Error('ExtensionRunner has been invalidated');
+            }
+            return mr;
+          },
+          get sessionManager() {
+            if (invalidated) {
+              throw new Error('ExtensionRunner has been invalidated');
+            }
+            return sm;
+          },
+        },
+      };
+    }
+
+    function makeRunnerOnPayload(runnerPi, runnerCtx) {
+      return async (payload) => {
+        let current = payload;
+        const results = await runnerPi.emit(
+          'before_provider_request',
+          { type: 'before_provider_request', payload: current },
+          runnerCtx,
+        );
+        for (const res of results) {
+          if (res !== undefined) {
+            current = res;
+          }
+        }
+        return current;
+      };
+    }
+
+    const model = {
+      id: 'gemini-3-flash',
+      name: 'Gemini 3 Flash',
+      api: PROVIDER_API,
+      provider: PROVIDER_ID,
+      baseUrl: 'lgsvr://local',
+      input: ['text', 'image'],
+      reasoning: true,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 1_048_576,
+      maxTokens: 65_536,
+    };
+
+    try {
+      // --- Part 1: Interactive UI top-level session + unbound SDK subagent + cold unused mount ---
+      const seedPi = createMockPi();
+      agyLgsvrExtension(seedPi.api);
+      let sharedState = globalThis[SINGLETON_KEY];
+      await seedPi.emit('session_shutdown', { type: 'session_shutdown', reason: 'quit' });
+
+      const { LgsvrRuntime } = await import('../src/runtime.ts');
+      sharedState = globalThis[SINGLETON_KEY];
+      sharedState.runtime = new LgsvrRuntime(
+        { microSettleMs: 15, sseKeepaliveMs: 5_000 },
+        {
+          async startServer(mcpUrl, mcpToken) {
+            fake = await createFakeLgsvr({ mcpUrl, mcpToken });
+            return fake.toServerHandle();
+          },
+        },
+      );
+
+      // Cold unused mount that never starts or runs a request (zero footprint)
+      const unusedPi = createMockPi();
+      agyLgsvrExtension(unusedPi.api);
+      assert.equal(sharedState.mountedInstances.size, 0);
+
+      const uiPi = createMockPi();
+      agyLgsvrExtension(uiPi.api);
+      const uiCtx = { ...createSessionCtx('ui-sdk-sid', true), modelRegistry: {} };
+      await uiPi.emit('session_start', { type: 'session_start', reason: 'startup' }, uiCtx);
+
+      // Unbound SDK subagent: never emits session_start, runs a turn via before_provider_request borrowing 'ui-sdk-sid',
+      // and then calls AgentSession.dispose() (invalidating ExtensionRunner without emitting session_shutdown!)
+      const sdkSubPi = createMockPi();
+      agyLgsvrExtension(sdkSubPi.api);
+      const sdkSub1 = createInvalidatableSubagentCtx('ui-sdk-sid');
+
+      await sharedState.runtime.listModels();
+      fake.enqueueScenario({ text: ['SDK subagent reply'] });
+      const sdkSubTurn = await sdkSubPi.providers
+        .get(PROVIDER_ID)
+        .streamSimple(
+          model,
+          normalizeContext({
+            messages: [{ role: 'user', content: 'SDK subagent task', timestamp: 400 }],
+          }),
+          { sessionId: 'ui-sdk-sid', onPayload: makeRunnerOnPayload(sdkSubPi, sdkSub1.ctx) },
+        )
+        .result();
+      assert.equal(sdkSubTurn.stopReason, 'stop');
+      assert.equal(sharedState.runtime.getStatus().liveSessionCount, 1);
+      assert.match(sharedState.runtime.getStatus().sessions[0].sessionId, /^runner:\d+:ui-sdk-sid$/);
+
+      // Simulate AgentSession.dispose() -> invalidates runner context without emitting session_shutdown
+      sdkSub1.invalidate();
+
+      // UI session quits -> prunes invalidated subagent runner (resetting its namespaced session) and disposes runtime!
+      await uiPi.emit('session_shutdown', { type: 'session_shutdown', reason: 'quit' }, uiCtx);
+      assert.equal(sharedState.runtime.getStatus().disposed, true);
+      assert.ok(
+        fake.rpcLog.some((r) => r.method === 'DeleteCascadeTrajectory'),
+        'pruneStaleRunners must reset invalidated SDK subagent namespaced trajectory',
+      );
+      await fake.close();
+      fake = null;
+
+      // --- Part 2: Headless top-level session + unbound SDK subagent + cold unused mount activating after prior dispose ---
+      // Activate cold unusedPi dynamically after runtime1 disposed -> binds cleanly to fresh singleton!
+      const headlessCtx = { ...createSessionCtx('headless-top-sid', false), modelRegistry: {} };
+      await unusedPi.emit(
+        'session_start',
+        { type: 'session_start', reason: 'startup' },
+        headlessCtx,
+      );
+      const freshState = globalThis[SINGLETON_KEY];
+      assert.notEqual(freshState, sharedState);
+      assert.equal(freshState.runtime.getStatus().disposed, false);
+
+      await freshState.runtime.dispose();
+      freshState.runtime = new LgsvrRuntime(
+        { microSettleMs: 15, sseKeepaliveMs: 5_000 },
+        {
+          async startServer(mcpUrl, mcpToken) {
+            fake = await createFakeLgsvr({ mcpUrl, mcpToken });
+            return fake.toServerHandle();
+          },
+        },
+      );
+
+      const coldUnused2 = createMockPi();
+      agyLgsvrExtension(coldUnused2.api);
+
+      const sdkSubPi2 = createMockPi();
+      agyLgsvrExtension(sdkSubPi2.api);
+      const sdkSub2 = createInvalidatableSubagentCtx('sdk-own-sid');
+
+      await freshState.runtime.listModels();
+      fake.enqueueScenario({ text: ['Headless SDK subagent'] });
+      const sdkSubTurn2 = await sdkSubPi2.providers
+        .get(PROVIDER_ID)
+        .streamSimple(
+          model,
+          normalizeContext({
+            messages: [{ role: 'user', content: 'Headless subagent task', timestamp: 410 }],
+          }),
+          { sessionId: 'sdk-own-sid', onPayload: makeRunnerOnPayload(sdkSubPi2, sdkSub2.ctx) },
+        )
+        .result();
+      assert.equal(sdkSubTurn2.stopReason, 'stop');
+
+      // Dispose unbound SDK subagent without session_shutdown, then quit top-level headless session
+      sdkSub2.invalidate();
+      await unusedPi.emit(
+        'session_shutdown',
+        { type: 'session_shutdown', reason: 'quit' },
+        headlessCtx,
+      );
+      assert.equal(
+        freshState.runtime.getStatus().disposed,
+        true,
+        'headless top-level quit must dispose runtime after pruning invalidated SDK subagent and ignoring cold unused mounts',
+      );
+    } finally {
+      await cleanupGlobalSingleton();
+      if (fake) {
+        await fake.close();
+      }
+    }
+  });
+
+  it('matches before_provider_request by LGSVR_TURN_PAYLOAD_BRAND (supporting virtual models while ignoring cross-provider payloads) and skips ephemeral compaction ownership', async () => {
+    await cleanupGlobalSingleton();
+    let fake = null;
+
+    function makeRunnerOnPayload(runnerPi, runnerCtx) {
+      return async (payload) => {
+        // Verify LGSVR_TURN_PAYLOAD_BRAND is non-enumerable (invisible to Object.keys / JSON.stringify)
+        assert.equal(Object.keys(payload).includes('LGSVR_TURN_PAYLOAD_BRAND'), false);
+        let current = payload;
+        const results = await runnerPi.emit(
+          'before_provider_request',
+          { type: 'before_provider_request', payload: current },
+          runnerCtx,
+        );
+        for (const res of results) {
+          if (res !== undefined) {
+            current = res;
+          }
+        }
+        return current;
+      };
+    }
+
+    const model = {
+      id: 'gemini-3-flash',
+      name: 'Gemini 3 Flash',
+      api: PROVIDER_API,
+      provider: PROVIDER_ID,
+      baseUrl: 'lgsvr://local',
+      input: ['text', 'image'],
+      reasoning: true,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 1_048_576,
+      maxTokens: 65_536,
+    };
+
+    try {
+      const seedPi = createMockPi();
+      agyLgsvrExtension(seedPi.api);
+      await seedPi.emit('session_shutdown', { type: 'session_shutdown', reason: 'quit' });
+
+      const { LgsvrRuntime } = await import('../src/runtime.ts');
+      const sharedState = globalThis[SINGLETON_KEY];
+      sharedState.runtime = new LgsvrRuntime(
+        { microSettleMs: 15, sseKeepaliveMs: 5_000 },
+        {
+          async startServer(mcpUrl, mcpToken) {
+            fake = await createFakeLgsvr({ mcpUrl, mcpToken });
+            return fake.toServerHandle();
+          },
+        },
+      );
+
+      // UI runner whose active ctx.model is a virtual model (`provider: 'router'`)!
+      const uiPi = createMockPi();
+      agyLgsvrExtension(uiPi.api);
+      const uiVirtualCtx = {
+        ...createSessionCtx('virt-ui-sid', true, 'router'),
+        modelRegistry: {},
+      };
+      await uiPi.emit('session_start', { type: 'session_start', reason: 'startup' }, uiVirtualCtx);
+
+      // Subagent runner ALSO using virtual model (`provider: 'router'`) while borrowing 'virt-ui-sid'!
+      const subPi = createMockPi();
+      agyLgsvrExtension(subPi.api);
+      const subVirtualCtx = {
+        ...createSessionCtx('virt-ui-sid', false, 'router'),
+        modelRegistry: {},
+      };
+      await subPi.emit(
+        'session_start',
+        { type: 'session_start', reason: 'startup' },
+        subVirtualCtx,
+      );
+
+      await sharedState.runtime.listModels();
+
+      // 1. Virtual-model subagent turn borrowing 'virt-ui-sid' MUST still be namespaced via LGSVR_TURN_PAYLOAD_BRAND!
+      fake.enqueueScenario({ text: ['Virtual model subagent reply'] });
+      const subRes = await subPi.providers
+        .get(PROVIDER_ID)
+        .streamSimple(
+          model,
+          normalizeContext({
+            messages: [{ role: 'user', content: 'Virtual subagent turn', timestamp: 500 }],
+          }),
+          { sessionId: 'virt-ui-sid', onPayload: makeRunnerOnPayload(subPi, subVirtualCtx) },
+        )
+        .result();
+      assert.equal(subRes.stopReason, 'stop');
+      assert.equal(sharedState.runtime.getStatus().sessions.length, 1);
+      assert.match(
+        sharedState.runtime.getStatus().sessions[0].sessionId,
+        /^runner:\d+:virt-ui-sid$/,
+      );
+
+      // 2. Non-branded cross-provider payload (e.g. auxiliary Anthropic/OpenAI request while ctx.model.provider === 'antigravity-lgsvr')
+      // MUST be completely ignored by before_provider_request!
+      const agyModelCtx = {
+        ...createSessionCtx('virt-ui-sid', false, PROVIDER_ID),
+        modelRegistry: {},
+      };
+      const foreignPayload = {
+        model: 'claude-sonnet-4-20250514',
+        max_tokens: 1024,
+        sessionId: 'virt-ui-sid',
+      };
+      const [foreignResult] = await subPi.emit(
+        'before_provider_request',
+        { type: 'before_provider_request', payload: foreignPayload },
+        agyModelCtx,
+      );
+      assert.equal(foreignResult, undefined);
+      assert.equal(
+        foreignPayload.sessionId,
+        'virt-ui-sid',
+        'cross-provider unbranded payload must not be mutated',
+      );
+
+      // 3. Ephemeral compaction request (`cacheRetention: 'none'`, random compaction sessionId)
+      // MUST NOT pollute uiOwnerByRawSessionId, rawSessionOwners, ownedRawSessionIds, or subagentNamespacedSessionIds!
+      fake.enqueueScenario({ text: ['Compaction summary'] });
+      const compactRes = await uiPi.providers
+        .get(PROVIDER_ID)
+        .streamSimple(
+          model,
+          normalizeContext({
+            messages: [{ role: 'user', content: 'Summarize conversation', timestamp: 501 }],
+          }),
+          {
+            sessionId: 'compaction-ephemeral-uuid-999',
+            cacheRetention: 'none',
+            onPayload: makeRunnerOnPayload(uiPi, uiVirtualCtx),
+          },
+        )
+        .result();
+      assert.equal(compactRes.stopReason, 'stop');
+      assert.equal(
+        sharedState.uiOwnerByRawSessionId.has('compaction-ephemeral-uuid-999'),
+        false,
+        'ephemeral compaction turn must not register rawSid in uiOwnerByRawSessionId',
+      );
+      assert.equal(
+        sharedState.rawSessionOwners.has('compaction-ephemeral-uuid-999'),
+        false,
+        'ephemeral compaction turn must not register rawSid in rawSessionOwners',
+      );
+
+      // 4. Upstream before_provider_request handler registered BEFORE agyLgsvrExtension returning a spread clone
+      // (`{ ...event.payload, systemPrompt: 'rewritten' }`, dropping non-enumerable symbols & object identity)
+      // MUST STILL be recognized via AsyncLocalStorage + structural shape on a shared-sessionId subagent!
+      const upstreamSubPi = createMockPi();
+      upstreamSubPi.api.on('before_provider_request', (ev) => {
+        if (ev?.payload && typeof ev.payload === 'object') {
+          return {
+            ...ev.payload,
+            systemPrompt: 'rewritten by upstream extension',
+          };
+        }
+        return undefined;
+      });
+      agyLgsvrExtension(upstreamSubPi.api);
+      const upstreamSubCtx = {
+        ...createSessionCtx('virt-ui-sid', false, 'router'),
+        modelRegistry: {},
+      };
+      await upstreamSubPi.emit(
+        'session_start',
+        { type: 'session_start', reason: 'startup' },
+        upstreamSubCtx,
+      );
+
+      let observedRewrittenPayload = null;
+      fake.enqueueScenario({ text: ['Upstream spread subagent reply'] });
+      const upstreamRes = await upstreamSubPi.providers
+        .get(PROVIDER_ID)
+        .streamSimple(
+          model,
+          normalizeContext({
+            systemPrompt: 'original system prompt',
+            messages: [{ role: 'user', content: 'Upstream clone subagent turn', timestamp: 502 }],
+          }),
+          {
+            sessionId: 'virt-ui-sid',
+            onPayload: async (payload) => {
+              let current = payload;
+              const handlers = upstreamSubPi.eventHandlers.get('before_provider_request') ?? [];
+              for (const h of handlers) {
+                const res = await h({ type: 'before_provider_request', payload: current }, upstreamSubCtx);
+                if (res !== undefined) {
+                  current = res;
+                }
+              }
+              observedRewrittenPayload = current;
+              return current;
+            },
+          },
+        )
+        .result();
+      assert.equal(upstreamRes.stopReason, 'stop');
+      assert.ok(observedRewrittenPayload);
+      assert.equal(observedRewrittenPayload.systemPrompt, 'rewritten by upstream extension');
+      assert.match(
+        observedRewrittenPayload.sessionId,
+        /^runner:\d+:virt-ui-sid$/,
+        'spread-cloned payload from upstream before_provider_request must still be namespaced',
+      );
+
+      await upstreamSubPi.emit(
+        'session_shutdown',
+        { type: 'session_shutdown', reason: 'quit' },
+        upstreamSubCtx,
+      );
+
+      await subPi.emit(
+        'session_shutdown',
+        { type: 'session_shutdown', reason: 'quit' },
+        subVirtualCtx,
+      );
+      await uiPi.emit(
+        'session_shutdown',
+        { type: 'session_shutdown', reason: 'quit' },
+        uiVirtualCtx,
+      );
+      assert.equal(sharedState.runtime.getStatus().disposed, true);
+    } finally {
+      await cleanupGlobalSingleton();
+      if (fake) {
+        await fake.close();
+      }
+    }
+  });
+
+  it('does not leak mountedInstances when a cold unused mount overwrites shared streamSimple and executes raw streamSimple without onPayload before headless quit', async () => {
+    await cleanupGlobalSingleton();
+    let fake = null;
+
+    const sharedModelRuntime = new Map();
+    function createSharedRuntimePi() {
+      const base = createMockPi();
+      const origRegister = base.api.registerProvider.bind(base.api);
+      base.api.registerProvider = (name, config) => {
+        origRegister(name, config);
+        sharedModelRuntime.set(name, config);
+      };
+      return base;
+    }
+
+    try {
+      const seedPi = createMockPi();
+      agyLgsvrExtension(seedPi.api);
+      await seedPi.emit('session_shutdown', { type: 'session_shutdown', reason: 'quit' });
+
+      const { LgsvrRuntime } = await import('../src/runtime.ts');
+      const sharedState = globalThis[SINGLETON_KEY];
+      sharedState.runtime = new LgsvrRuntime(
+        { microSettleMs: 15, sseKeepaliveMs: 5_000 },
+        {
+          async startServer(mcpUrl, mcpToken) {
+            fake = await createFakeLgsvr({ mcpUrl, mcpToken });
+            return fake.toServerHandle();
+          },
+        },
+      );
+
+      // Active headless top-level runner
+      const headlessPi = createSharedRuntimePi();
+      agyLgsvrExtension(headlessPi.api);
+      const headlessCtx = { ...createSessionCtx('headless-raw-sid', false), modelRegistry: {} };
+      await headlessPi.emit(
+        'session_start',
+        { type: 'session_start', reason: 'startup' },
+        headlessCtx,
+      );
+      assert.equal(sharedState.mountedInstances.size, 1);
+
+      // Cold unused mount overwrites sharedModelRuntime's registered provider, never emits session_start or session_shutdown
+      const coldUnusedPi = createSharedRuntimePi();
+      agyLgsvrExtension(coldUnusedPi.api);
+      assert.equal(sharedState.mountedInstances.size, 1);
+
+      const model = {
+        id: 'gemini-3-flash',
+        name: 'Gemini 3 Flash',
+        api: PROVIDER_API,
+        provider: PROVIDER_ID,
+        baseUrl: 'lgsvr://local',
+        input: ['text', 'image'],
+        reasoning: true,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: 1_048_576,
+        maxTokens: 65_536,
+      };
+
+      await sharedState.runtime.listModels();
+      fake.enqueueScenario({ text: ['Raw streamSimple through cold mount closure'] });
+
+      // Raw streamSimple call without onPayload invokes coldUnusedPi's overwritten streamSimple closure!
+      const rawRes = await sharedModelRuntime
+        .get(PROVIDER_ID)
+        .streamSimple(
+          model,
+          normalizeContext({
+            messages: [{ role: 'user', content: 'Raw call without onPayload', timestamp: 600 }],
+          }),
+          { sessionId: 'headless-raw-sid' },
+        )
+        .result();
+      assert.equal(rawRes.stopReason, 'stop');
+      assert.equal(
+        sharedState.mountedInstances.size,
+        1,
+        'cold mount without active RunnerState must not be added to mountedInstances on raw streamSimple',
+      );
+
+      // Headless top-level session quits -> mountedInstances hits 0 and runtime disposes cleanly!
+      await headlessPi.emit(
+        'session_shutdown',
+        { type: 'session_shutdown', reason: 'quit' },
+        headlessCtx,
+      );
+      assert.equal(sharedState.mountedInstances.size, 0);
+      assert.equal(sharedState.runtime.getStatus().disposed, true);
+    } finally {
+      await cleanupGlobalSingleton();
+      if (fake) {
+        await fake.close();
+      }
+    }
+  });
 });
