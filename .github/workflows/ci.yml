@@ -1,0 +1,131 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - 'feat/**'
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux (Node ${{ matrix.node-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version:
+          - '22.19.0'
+          - '24'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: TypeScript 7 check
+        run: npm run check
+
+      - name: Offline unit and integration tests
+        run: npm test
+
+      - name: Verify npm pack tarball whitelist
+        shell: bash
+        run: |
+          npm pack --dry-run
+          npm pack --dry-run --json | node --input-type=module -e "
+            import { readFileSync } from 'node:fs';
+            const [pack] = JSON.parse(readFileSync(0, 'utf8'));
+            const paths = new Set(pack.files.map((f) => f.path));
+            for (const req of ['package.json', 'LICENSE', 'README.md', 'index.ts', 'scripts/pin-lgsvr.mjs', 'lgsvr-mods/context-1m.json']) {
+              if (!paths.has(req)) throw new Error('Missing required tarball file: ' + req);
+            }
+            const modCount = [...paths].filter((p) => p.startsWith('lgsvr-mods/') && p.endsWith('.json')).length;
+            if (modCount !== 17) throw new Error('Expected 17 lgsvr-mods/*.json in tarball, got ' + modCount);
+            for (const p of paths) {
+              if (/^(vendor|tests|docs|\\.github|doorstop\\/(build|tests))\\//.test(p)) {
+                throw new Error('Forbidden path leaked into tarball: ' + p);
+              }
+            }
+          "
+
+      - name: Pi 1.9.1 peer compatibility check
+        shell: bash
+        run: |
+          npm install --no-save --no-audit --no-fund "@earendil-works/pi-ai@1.9.1" "@earendil-works/pi-coding-agent@1.9.1"
+          npm run check
+          node --input-type=module -e "
+            const mod = await import('./index.ts');
+            if (typeof mod.default !== 'function') {
+              throw new Error('Expected default Pi extension factory export from index.ts');
+            }
+          "
+
+  windows:
+    name: Windows (Node 22.19.0 + MinGW-w64)
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22.19.0
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.19.0'
+
+      - name: Configure MSYS2 MinGW-w64 PATH
+        shell: pwsh
+        run: |
+          "C:\msys64\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & "C:\msys64\mingw64\bin\x86_64-w64-mingw32-gcc.exe" --version
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Build doorstop dbghelp.dll
+        run: npm run build:doorstop
+
+      - name: Run C11 doorstop unit tests
+        run: npm run test:doorstop
+
+      - name: TypeScript 7 check
+        run: npm run check
+
+      - name: Offline unit and integration tests
+        run: npm test
+
+      - name: Verify npm pack tarball whitelist (including doorstop/build exclusion)
+        shell: bash
+        run: |
+          npm pack --dry-run
+          npm pack --dry-run --json | node --input-type=module -e "
+            import { readFileSync } from 'node:fs';
+            const [pack] = JSON.parse(readFileSync(0, 'utf8'));
+            const paths = new Set(pack.files.map((f) => f.path));
+            for (const req of ['package.json', 'LICENSE', 'README.md', 'index.ts', 'scripts/pin-lgsvr.mjs', 'lgsvr-mods/context-1m.json']) {
+              if (!paths.has(req)) throw new Error('Missing required tarball file: ' + req);
+            }
+            const modCount = [...paths].filter((p) => p.startsWith('lgsvr-mods/') && p.endsWith('.json')).length;
+            if (modCount !== 17) throw new Error('Expected 17 lgsvr-mods/*.json in tarball, got ' + modCount);
+            for (const p of paths) {
+              if (/^(vendor|tests|docs|\\.github|doorstop\\/(build|tests))\\//.test(p)) {
+                throw new Error('Forbidden path leaked into tarball: ' + p);
+              }
+            }
+          "

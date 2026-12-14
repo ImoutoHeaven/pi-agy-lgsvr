@@ -16,30 +16,19 @@ import {
   rmSync,
   statSync,
 } from 'node:fs'
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import {
+  assertDoorstopModsDir,
+  assertDoorstopPreflight,
+  assertNoSymlinkAncestors,
+} from '../src/doorstop.ts'
+import { REQUIRED_MOD_NAMES } from '../src/types.ts'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const repoRoot = resolve(__dirname, '..')
 
-const REQUIRED_MOD_FILES = [
-  'no-builtin-tools.json',
-  'no-checkpoint.json',
-  'no-customization-truncation.json',
-  'no-dynamic-reminders.json',
-  'no-lazy-mcp.json',
-  'no-mcp-desc-prefix.json',
-  'no-mcp-prefix.json',
-  'no-mcp-timeout.json',
-  'no-restart-notice.json',
-  'no-retry-notices.json',
-  'no-settings-change.json',
-  'no-step-truncation.json',
-  'no-tool-output-truncation.json',
-  'no-tool-summary.json',
-  'no-tool-timestamp.json',
-  'pre-stream-api-retry.json',
-]
+const REQUIRED_MOD_FILES = REQUIRED_MOD_NAMES.map((name) => `${name}.json`)
 
 const USAGE = [
   'Usage: node scripts/pin-lgsvr.mjs --source <language_server.exe> [--dest <dir>] [--dll <dbghelp.dll>]',
@@ -96,6 +85,7 @@ function assertRealDirOrMissing(targetPath, label) {
 }
 
 function assertRealDir(targetPath, label) {
+  assertNoSymlinkAncestors(targetPath, label)
   const st = lstatSync(targetPath, { throwIfNoEntry: false })
   if (st === undefined || st.isSymbolicLink() || !st.isDirectory()) {
     throw new Error(`Refusing to use missing, symlink, or non-directory ${label}: ${targetPath}`)
@@ -103,6 +93,7 @@ function assertRealDir(targetPath, label) {
 }
 
 function assertRealFile(targetPath, label) {
+  assertNoSymlinkAncestors(targetPath, label)
   const st = lstatSync(targetPath, { throwIfNoEntry: false })
   if (st === undefined || st.isSymbolicLink() || !st.isFile()) {
     throw new Error(`Refusing to use missing, symlink, or non-regular ${label}: ${targetPath}`)
@@ -110,22 +101,9 @@ function assertRealFile(targetPath, label) {
   return st
 }
 
-function isPathInside(parent, child) {
-  const rel = relative(parent, child)
-  return rel !== '' && !isAbsolute(rel) && rel.split(/[\\/]/)[0] !== '..'
-}
-
 function assertOwnedDestDirs(destDir, modsDestDir) {
-  if (isPathInside(repoRoot, destDir)) {
-    const rel = relative(repoRoot, dirname(destDir))
-    if (rel && rel !== '.') {
-      let cur = repoRoot
-      for (const part of rel.split(/[\\/]/)) {
-        cur = join(cur, part)
-        assertRealDirOrMissing(cur, 'destination parent directory')
-      }
-    }
-  }
+  assertNoSymlinkAncestors(destDir, 'destination directory')
+  assertNoSymlinkAncestors(modsDestDir, 'destination mods directory')
   assertRealDirOrMissing(destDir, 'destination directory')
   assertRealDirOrMissing(modsDestDir, 'destination mods directory')
 }
@@ -175,30 +153,6 @@ function assertValidPe64(filePath, label) {
   return { size: data.length, sha256 }
 }
 
-function validateModsDir(dirPath, label) {
-  assertRealDir(dirPath, label)
-  const modNames = []
-  for (const fileName of REQUIRED_MOD_FILES) {
-    const fullPath = join(dirPath, fileName)
-    assertRealFile(fullPath, `${label} mod file`)
-    const parsed = JSON.parse(readFileSync(fullPath, 'utf8'))
-    const expectedName = fileName.replace(/\.json$/, '')
-    if (parsed.name !== expectedName) {
-      throw new Error(`Mod name mismatch in ${fullPath}: expected "${expectedName}", got "${parsed.name}"`)
-    }
-    if (parsed.enabled !== true) {
-      throw new Error(`Mod must have enabled: true in ${fullPath}`)
-    }
-    const hasPatchesArray = Array.isArray(parsed.patches) && parsed.patches.length > 0
-    const hasInlinePatch = typeof parsed.symbol === 'string' && typeof parsed.patch === 'string'
-    if (!hasPatchesArray && !hasInlinePatch) {
-      throw new Error(`Mod must define non-empty patches in ${fullPath}`)
-    }
-    modNames.push(parsed.name)
-  }
-  return modNames
-}
-
 function isDoorstopStale(dllPath) {
   if (!existsSync(dllPath)) return true
   const st = lstatSync(dllPath)
@@ -217,21 +171,25 @@ function checkPinnedDir(destDir) {
   const exeDest = join(destDir, 'language_server.exe')
   const dllDest = join(destDir, 'dbghelp.dll')
 
+  assertOwnedDestDirs(destDir, modsDestDir)
   assertRealDir(destDir, 'pinned destination directory')
   assertRealFile(exeDest, 'pinned language_server.exe')
   assertRealFile(dllDest, 'pinned dbghelp.dll')
+  assertDoorstopPreflight(destDir)
+  assertDoorstopModsDir(modsDestDir, { exactSet: true })
   const exeInfo = assertValidPe64(exeDest, 'pinned language_server.exe')
   const dllInfo = assertValidPe64(dllDest, 'pinned dbghelp.dll')
-  const modNames = validateModsDir(modsDestDir, 'pinned lgsvr-mods directory')
 
   console.log(`[pin-lgsvr] Verified pinned layout: ${destDir}`)
   console.log(`[pin-lgsvr]   language_server.exe : ${exeInfo.size} bytes  sha256=${exeInfo.sha256}`)
   console.log(`[pin-lgsvr]   dbghelp.dll         : ${dllInfo.size} bytes  sha256=${dllInfo.sha256}`)
-  console.log(`[pin-lgsvr]   lgsvr-mods (${modNames.length}/16) : ${modNames.join(', ')}`)
+  console.log(
+    `[pin-lgsvr]   lgsvr-mods (${REQUIRED_MOD_NAMES.length}/${REQUIRED_MOD_NAMES.length}) : ${REQUIRED_MOD_NAMES.join(', ')}`,
+  )
 }
 
-function main() {
-  const opts = parseArgs(process.argv.slice(2))
+export function runPinLgsvr(argv = process.argv.slice(2)) {
+  const opts = parseArgs(argv)
   if (opts.help) {
     console.log(USAGE)
     return
@@ -259,7 +217,8 @@ function main() {
   assertNotSameFile(sourceExe, exeDest, 'language_server.exe')
   const exeInfo = assertValidPe64(sourceExe, 'source language_server.exe')
 
-  let dllSrc = opts.dll ? resolve(opts.dll) : join(repoRoot, 'doorstop', 'build', 'dbghelp.dll')
+  const dllSrc = opts.dll ? resolve(opts.dll) : join(repoRoot, 'doorstop', 'build', 'dbghelp.dll')
+  assertNoSymlinkAncestors(dllSrc, 'source dbghelp.dll')
   if (!opts.dll && isDoorstopStale(dllSrc)) {
     execFileSync(process.execPath, [join(repoRoot, 'doorstop', 'scripts', 'build.mjs')], {
       stdio: 'inherit',
@@ -269,7 +228,7 @@ function main() {
   assertNotSameFile(dllSrc, dllDest, 'dbghelp.dll')
   const dllInfo = assertValidPe64(dllSrc, 'source dbghelp.dll')
 
-  const requiredModNames = validateModsDir(modsSrcDir, 'source lgsvr-mods directory')
+  assertDoorstopModsDir(modsSrcDir, { exactSet: true })
   const requiredModSet = new Set(REQUIRED_MOD_FILES)
 
   assertOwnedDestDirs(destDir, modsDestDir)
@@ -289,6 +248,9 @@ function main() {
     for (const fileName of REQUIRED_MOD_FILES) {
       copyFileSync(join(modsSrcDir, fileName), join(stageModsDir, fileName))
     }
+
+    assertDoorstopPreflight(stageDir)
+    assertDoorstopModsDir(stageModsDir, { exactSet: true })
 
     assertOwnedDestDirs(destDir, modsDestDir)
     const createdDestDir = lstatSync(destDir, { throwIfNoEntry: false }) === undefined
@@ -349,6 +311,8 @@ function main() {
           backupTarget(stalePath, join(backupDir, 'lgsvr-mods', entry))
         }
       }
+      assertDoorstopPreflight(destDir)
+      assertDoorstopModsDir(modsDestDir, { exactSet: true })
     } catch (installErr) {
       const rollbackErrors = []
       const failedTargets = new Set()
@@ -412,8 +376,10 @@ function main() {
   console.log(`[pin-lgsvr]   language_server.exe : ${exeInfo.size} bytes  sha256=${exeInfo.sha256}`)
   console.log(`[pin-lgsvr]   dbghelp.dll         : ${dllInfo.size} bytes  sha256=${dllInfo.sha256}`)
   console.log(
-    `[pin-lgsvr]   lgsvr-mods (${requiredModNames.length}/16) : ${requiredModNames.join(', ')}`,
+    `[pin-lgsvr]   lgsvr-mods (${REQUIRED_MOD_NAMES.length}/${REQUIRED_MOD_NAMES.length}) : ${REQUIRED_MOD_NAMES.join(', ')}`,
   )
 }
 
-main()
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  runPinLgsvr()
+}

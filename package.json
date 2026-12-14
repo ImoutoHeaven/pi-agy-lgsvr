@@ -4,6 +4,16 @@
   "type": "module",
   "license": "MIT",
   "description": "Google Antigravity LanguageServerService Cascade RPC provider extension for Pi Coding Agent",
+  "files": [
+    "index.ts",
+    "src",
+    "doorstop/src",
+    "doorstop/scripts",
+    "lgsvr-mods",
+    "scripts",
+    "README.md",
+    "LICENSE"
+  ],
   "pi": {
     "extensions": [
       "./index.ts"

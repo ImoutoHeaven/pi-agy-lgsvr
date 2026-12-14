@@ -540,6 +540,8 @@ static void test_parse_curated_mods_dir(const char *dir_utf8) {
     assert(buf && spec);
 
     int count = 0;
+    bool saw_context_1m = false;
+    bool saw_no_tool_output_truncation = false;
     do {
         if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
             continue;
@@ -563,6 +565,13 @@ static void test_parse_curated_mods_dir(const char *dir_utf8) {
         }
         assert(spec->enabled);
         assert(spec->patch_count > 0 && spec->patch_count <= MOD_MAX_PATCHES);
+        if (strcmp(spec->name, "context-1m") == 0) {
+            assert(spec->patch_count == 3);
+            saw_context_1m = true;
+        } else if (strcmp(spec->name, "no-tool-output-truncation") == 0) {
+            assert(spec->patch_count == 4);
+            saw_no_tool_output_truncation = true;
+        }
         count++;
     } while (FindNextFileW(hfind, &fd));
 
@@ -570,7 +579,9 @@ static void test_parse_curated_mods_dir(const char *dir_utf8) {
     HeapFree(GetProcessHeap(), 0, spec);
     HeapFree(GetProcessHeap(), 0, buf);
 
-    assert(count == 16);
+    assert(saw_context_1m);
+    assert(saw_no_tool_output_truncation);
+    assert(count == 17);
     printf("[PASS] test_parse_curated_mods_dir (%d mods parsed by C11 mod_parse_json)\n", count);
 }
 

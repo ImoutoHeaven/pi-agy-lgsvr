@@ -12,6 +12,7 @@ function postRaw(url, { headers = {}, body = '' } = {}) {
         port: parsed.port,
         path: parsed.pathname + parsed.search,
         method: 'POST',
+        agent: false,
         headers,
       },
       (res) => {
@@ -22,6 +23,7 @@ function postRaw(url, { headers = {}, body = '' } = {}) {
             status: res.statusCode,
             headers: res.headers,
             text: Buffer.concat(chunks).toString('utf8'),
+            socket: res.socket,
           });
         });
       },
@@ -75,22 +77,26 @@ function parseSseFrames(rawText) {
   return frames;
 }
 
-test('binds strictly to 127.0.0.1 ephemeral port with 64-hex bearer token and enforces 401 auth', async () => {
+test('exposes pure McpBridge contract (no dispose or setActiveToolCallHandler), binds to 127.0.0.1, and enforces 401 auth', async () => {
   const bridge = await createMcpBridge();
   try {
+    assert.equal(typeof bridge.close, 'function');
+    assert.equal(typeof bridge.registerCascadeHandler, 'function');
+    assert.equal(typeof bridge.unregisterCascadeHandler, 'function');
+    assert.equal('dispose' in bridge, false);
+    assert.equal('setActiveToolCallHandler' in bridge, false);
+
     assert.match(bridge.url, /^http:\/\/127\.0\.0\.1:\d+\/mcp$/);
     assert.match(bridge.token, /^[0-9a-f]{64}$/);
 
     const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' });
 
-    // Missing Authorization header
     const noAuth = await postRaw(bridge.url, {
       headers: { 'Content-Type': 'application/json' },
       body,
     });
     assert.equal(noAuth.status, 401);
 
-    // Wrong scheme
     const wrongScheme = await postRaw(bridge.url, {
       headers: {
         Authorization: `Basic ${bridge.token}`,
@@ -100,7 +106,6 @@ test('binds strictly to 127.0.0.1 ephemeral port with 64-hex bearer token and en
     });
     assert.equal(wrongScheme.status, 401);
 
-    // Wrong token (different length)
     const shortToken = await postRaw(bridge.url, {
       headers: {
         Authorization: 'Bearer invalid',
@@ -110,7 +115,6 @@ test('binds strictly to 127.0.0.1 ephemeral port with 64-hex bearer token and en
     });
     assert.equal(shortToken.status, 401);
 
-    // Wrong token (same length, timingSafeEqual mismatch)
     const flipped = (bridge.token[0] === 'a' ? 'b' : 'a') + bridge.token.slice(1);
     const wrongSameLen = await postRaw(bridge.url, {
       headers: {
@@ -121,13 +125,14 @@ test('binds strictly to 127.0.0.1 ephemeral port with 64-hex bearer token and en
     });
     assert.equal(wrongSameLen.status, 401);
   } finally {
-    await bridge.dispose();
+    await bridge.close();
   }
 });
 
-test('enforces maxBodyBytes (413) and rejects malformed JSON-RPC (400)', async () => {
+test('enforces maxBodyBytes with 413 + Connection: close + socket destroy (both Content-Length and chunked stream) and rejects malformed JSON-RPC (400)', async () => {
   const bridge = await createMcpBridge({ maxBodyBytes: 128 });
   try {
+    // 1. Declared Content-Length exceeding maxBodyBytes
     const oversized = JSON.stringify({
       jsonrpc: '2.0',
       id: 1,
@@ -143,6 +148,57 @@ test('enforces maxBodyBytes (413) and rejects malformed JSON-RPC (400)', async (
       body: oversized,
     });
     assert.equal(res413.status, 413);
+    assert.equal(res413.headers['connection'], 'close');
+
+    // 2. Chunked stream exceeding maxBodyBytes without declaring Content-Length, holding client request open
+    const parsed = new URL(bridge.url);
+    const streamedResult = await new Promise((resolve, reject) => {
+      let clientSocketClosed = false;
+      const req = http.request(
+        {
+          hostname: parsed.hostname,
+          port: parsed.port,
+          path: parsed.pathname,
+          method: 'POST',
+          agent: false,
+          headers: {
+            Authorization: `Bearer ${bridge.token}`,
+            'Content-Type': 'application/json',
+            'Transfer-Encoding': 'chunked',
+          },
+        },
+        (res) => {
+          const chunks = [];
+          res.on('data', (c) => chunks.push(c));
+          res.on('end', () => {
+            // Wait briefly for server-initiated socket destroy without client calling req.end()
+            setTimeout(() => {
+              resolve({
+                status: res.statusCode,
+                connection: res.headers['connection'],
+                body: Buffer.concat(chunks).toString('utf8'),
+                destroyed: clientSocketClosed || req.socket?.destroyed === true,
+              });
+            }, 60);
+          });
+        },
+      );
+      req.on('socket', (sock) => {
+        sock.on('close', () => {
+          clientSocketClosed = true;
+        });
+      });
+      req.on('error', (err) => {
+        if (err.code !== 'ECONNRESET' && err.code !== 'EPIPE') {
+          reject(err);
+        }
+      });
+      // Write > 128 bytes without calling req.end()
+      req.write('{"jsonrpc":"2.0","id":9,"method":"ping","params":{"pad":"' + 'y'.repeat(200));
+    });
+    assert.equal(streamedResult.status, 413);
+    assert.equal(streamedResult.connection, 'close');
+    assert.equal(streamedResult.destroyed, true);
 
     const badJson = await postRaw(bridge.url, {
       headers: {
@@ -158,19 +214,150 @@ test('enforces maxBodyBytes (413) and rejects malformed JSON-RPC (400)', async (
     assert.equal(invalidRpc.status, 400);
     assert.equal(JSON.parse(invalidRpc.text).error.code, -32600);
   } finally {
-    await bridge.dispose();
+    await bridge.close();
   }
 });
 
-test('handles initialize, notifications/initialized, ping, server/discover, and dynamic setTools/tools/list', async () => {
+test('delivers HTTP 413 + Connection: close reliably without Windows Winsock ECONNRESET on multi-MiB (2 MiB vs 64 KiB cap) Content-Length and chunked bodies', async () => {
+  const bridge = await createMcpBridge({ maxBodyBytes: 64 * 1024 });
+  try {
+    const parsed = new URL(bridge.url);
+    const twoMiBPayload = Buffer.from(
+      '{"jsonrpc":"2.0","id":1,"method":"ping","params":{"blob":"' +
+        'A'.repeat(2 * 1024 * 1024) +
+        '"}}',
+      'utf8',
+    );
+
+    // 1. Repeated 2 MiB Content-Length POSTs
+    for (let iter = 0; iter < 4; iter++) {
+      const result = await new Promise((resolve, reject) => {
+        let gotResponse = false;
+        let socketClosedPromise;
+        const req = http.request(
+          {
+            hostname: parsed.hostname,
+            port: parsed.port,
+            path: parsed.pathname,
+            method: 'POST',
+            agent: false,
+            headers: {
+              Authorization: `Bearer ${bridge.token}`,
+              'Content-Type': 'application/json',
+              'Content-Length': String(twoMiBPayload.byteLength),
+            },
+          },
+          (res) => {
+            gotResponse = true;
+            const chunks = [];
+            res.on('data', (chunk) => chunks.push(chunk));
+            res.on('error', reject);
+            res.on('end', async () => {
+              await socketClosedPromise;
+              resolve({
+                status: res.statusCode,
+                connection: res.headers['connection'],
+                text: Buffer.concat(chunks).toString('utf8'),
+              });
+            });
+          },
+        );
+        req.on('socket', (sock) => {
+          socketClosedPromise = new Promise((resClose) => {
+            if (sock.destroyed) {
+              resClose();
+              return;
+            }
+            sock.once('close', () => resClose());
+          });
+        });
+        req.on('error', (err) => {
+          // Write-side EPIPE/ECONNABORTED/ECONNRESET is only acceptable AFTER the 413 response arrives;
+          // failing before receiving the 413 response means Winsock sent a premature TCP RST!
+          if (!gotResponse) {
+            reject(err);
+          }
+        });
+        req.end(twoMiBPayload);
+      });
+
+      assert.equal(result.status, 413);
+      assert.equal(result.connection, 'close');
+      assert.deepEqual(JSON.parse(result.text), { error: 'Payload Too Large' });
+    }
+
+    // 2. Repeated 2 MiB chunked transfer-encoding POSTs
+    const chunkBuf = Buffer.alloc(256 * 1024, 0x61); // 256 KiB x 8 = 2 MiB
+    for (let iter = 0; iter < 4; iter++) {
+      const result = await new Promise((resolve, reject) => {
+        let gotResponse = false;
+        let socketClosedPromise;
+        const req = http.request(
+          {
+            hostname: parsed.hostname,
+            port: parsed.port,
+            path: parsed.pathname,
+            method: 'POST',
+            agent: false,
+            headers: {
+              Authorization: `Bearer ${bridge.token}`,
+              'Content-Type': 'application/json',
+              'Transfer-Encoding': 'chunked',
+            },
+          },
+          (res) => {
+            gotResponse = true;
+            const chunks = [];
+            res.on('data', (chunk) => chunks.push(chunk));
+            res.on('error', reject);
+            res.on('end', async () => {
+              await socketClosedPromise;
+              resolve({
+                status: res.statusCode,
+                connection: res.headers['connection'],
+                text: Buffer.concat(chunks).toString('utf8'),
+              });
+            });
+          },
+        );
+        req.on('socket', (sock) => {
+          socketClosedPromise = new Promise((resClose) => {
+            if (sock.destroyed) {
+              resClose();
+              return;
+            }
+            sock.once('close', () => resClose());
+          });
+        });
+        req.on('error', (err) => {
+          if (!gotResponse) {
+            reject(err);
+          }
+        });
+
+        req.write('{"jsonrpc":"2.0","id":2,"method":"ping","params":{"blob":"');
+        for (let c = 0; c < 8; c++) {
+          req.write(chunkBuf);
+        }
+        req.end('"}}');
+      });
+
+      assert.equal(result.status, 413);
+      assert.equal(result.connection, 'close');
+      assert.deepEqual(JSON.parse(result.text), { error: 'Payload Too Large' });
+    }
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('handles initialize, notifications/initialized, ping, server/discover, and pure setTools/tools/list with zero synthetic tool injection', async () => {
   const bridge = await createMcpBridge();
   try {
-    // server/discover
     const discoverRes = await postRpc(bridge, { jsonrpc: '2.0', id: 1, method: 'server/discover' });
     assert.equal(discoverRes.status, 200);
     assert.deepEqual(JSON.parse(discoverRes.text), { jsonrpc: '2.0', id: 1, result: {} });
 
-    // initialize with explicit protocolVersion
     const initExplicit = await postRpc(bridge, {
       jsonrpc: '2.0',
       id: 2,
@@ -181,10 +368,7 @@ test('handles initialize, notifications/initialized, ping, server/discover, and 
     const initExplicitBody = JSON.parse(initExplicit.text);
     assert.equal(initExplicitBody.result.protocolVersion, '2025-06-18');
     assert.deepEqual(initExplicitBody.result.capabilities, { tools: {} });
-    assert.equal(typeof initExplicitBody.result.serverInfo.name, 'string');
-    assert.equal(typeof initExplicitBody.result.serverInfo.version, 'string');
 
-    // initialize without protocolVersion falls back to 2025-03-26
     const initDefault = await postRpc(bridge, {
       jsonrpc: '2.0',
       id: 3,
@@ -194,7 +378,6 @@ test('handles initialize, notifications/initialized, ping, server/discover, and 
     assert.equal(initDefault.status, 200);
     assert.equal(JSON.parse(initDefault.text).result.protocolVersion, '2025-03-26');
 
-    // notifications/initialized -> 202 Accepted with empty body
     const initializedRes = await postRpc(bridge, {
       jsonrpc: '2.0',
       method: 'notifications/initialized',
@@ -202,31 +385,13 @@ test('handles initialize, notifications/initialized, ping, server/discover, and 
     assert.equal(initializedRes.status, 202);
     assert.equal(initializedRes.text, '');
 
-    // ping -> {}
     const pingRes = await postRpc(bridge, { jsonrpc: '2.0', id: 4, method: 'ping' });
     assert.equal(pingRes.status, 200);
     assert.deepEqual(JSON.parse(pingRes.text), { jsonrpc: '2.0', id: 4, result: {} });
 
-    // tools/list starts empty and updates dynamically via setTools (independent of active handler)
     const list0 = await postRpc(bridge, { jsonrpc: '2.0', id: 5, method: 'tools/list' });
     assert.equal(list0.status, 200);
     assert.deepEqual(JSON.parse(list0.text).result.tools, []);
-
-    bridge.setTools([
-      {
-        name: 'read_file',
-        description: 'Read a file',
-        inputSchema: { type: 'object', properties: { path: { type: 'string' } } },
-      },
-    ]);
-    const list1 = await postRpc(bridge, { jsonrpc: '2.0', id: 6, method: 'tools/list' });
-    assert.deepEqual(JSON.parse(list1.text).result.tools, [
-      {
-        name: 'read_file',
-        description: 'Read a file',
-        inputSchema: { type: 'object', properties: { path: { type: 'string' } } },
-      },
-    ]);
 
     bridge.setTools([
       {
@@ -239,8 +404,9 @@ test('handles initialize, notifications/initialized, ping, server/discover, and 
         inputSchema: { type: 'object' },
       },
     ]);
-    const list2 = await postRpc(bridge, { jsonrpc: '2.0', id: 7, method: 'tools/list' });
-    assert.deepEqual(JSON.parse(list2.text).result.tools, [
+    const list1 = await postRpc(bridge, { jsonrpc: '2.0', id: 6, method: 'tools/list' });
+    const listedTools = JSON.parse(list1.text).result.tools;
+    assert.deepEqual(listedTools, [
       {
         name: 'bash',
         description: 'Run shell command',
@@ -252,121 +418,163 @@ test('handles initialize, notifications/initialized, ping, server/discover, and 
         inputSchema: { type: 'object' },
       },
     ]);
+    assert.equal(
+      listedTools.some((t) => t.name === '__pi_agy_call_tool'),
+      false,
+    );
   } finally {
-    await bridge.dispose();
+    await bridge.close();
   }
 });
 
-test('tools/call immediately returns -32000 when activeToolCallHandler is null', async () => {
+test('tools/call rejects missing, null, empty, non-string, or unregistered _meta["antigravity.google/conversation_id"] immediately with -32000', async () => {
   const bridge = await createMcpBridge();
   try {
-    // Initially null
-    const res1 = await postRpc(bridge, {
-      jsonrpc: '2.0',
-      id: 10,
-      method: 'tools/call',
-      params: { name: 'echo', arguments: { text: 'hi' } },
+    let called = 0;
+    bridge.registerCascadeHandler('cas-valid', async () => {
+      called += 1;
+      return { content: [{ type: 'text', text: 'ok' }] };
     });
-    assert.equal(res1.status, 200);
-    const body1 = JSON.parse(res1.text);
-    assert.equal(body1.id, 10);
-    assert.equal(body1.error.code, -32000);
 
-    // Set then clear handler
-    bridge.setActiveToolCallHandler(async () => ({
-      content: [{ type: 'text', text: 'ok' }],
-    }));
-    bridge.setActiveToolCallHandler(null);
+    const invalidMetas = [
+      undefined,
+      {},
+      { 'antigravity.google/conversation_id': null },
+      { 'antigravity.google/conversation_id': '' },
+      { 'antigravity.google/conversation_id': 42 },
+      { 'antigravity.google/conversation_id': { id: 'cas-valid' } },
+      { 'antigravity.google/conversation_id': 'cas-unregistered' },
+    ];
 
-    const res2 = await postRpc(bridge, {
-      jsonrpc: '2.0',
-      id: 11,
-      method: 'tools/call',
-      params: { name: 'echo', arguments: { text: 'hi' } },
-    });
-    assert.equal(res2.status, 200);
-    assert.equal(JSON.parse(res2.text).error.code, -32000);
+    for (let i = 0; i < invalidMetas.length; i++) {
+      const meta = invalidMetas[i];
+      const res = await postRpc(bridge, {
+        jsonrpc: '2.0',
+        id: 100 + i,
+        method: 'tools/call',
+        params: {
+          name: 'echo',
+          arguments: { i },
+          ...(meta !== undefined ? { _meta: meta } : {}),
+        },
+      });
+      assert.equal(res.status, 200);
+      assert.match(String(res.headers['content-type']), /^application\/json/);
+      const body = JSON.parse(res.text);
+      assert.equal(body.id, 100 + i);
+      assert.equal(body.error.code, -32000);
+    }
+
+    assert.equal(called, 0);
   } finally {
-    await bridge.dispose();
+    await bridge.close();
   }
 });
 
-test('tools/call enforces expectedConversationId on _meta["antigravity.google/conversation_id"]', async () => {
-  const bridge = await createMcpBridge();
+test('dispatches concurrent tools/call requests across multiple cascades and unregisterCascadeHandler does not abort already-accepted in-flight SSE requests', async () => {
+  const bridge = await createMcpBridge({ sseKeepaliveMs: 1000 });
   try {
-    const calls = [];
-    bridge.setActiveToolCallHandler(async (name, args) => {
-      calls.push({ name, args });
-      return { content: [{ type: 'text', text: `ran:${name}` }] };
-    }, 'conv-expected-42');
+    let releaseA;
+    let releaseB;
+    let enteredA;
+    let enteredB;
+    let signalAAborted = false;
 
-    // Mismatched conversation_id -> immediately rejected with -32000 without calling handler
-    const mismatchRes = await postRpc(bridge, {
+    const aEnteredPromise = new Promise((resolve) => {
+      enteredA = resolve;
+    });
+    const bEnteredPromise = new Promise((resolve) => {
+      enteredB = resolve;
+    });
+
+    bridge.registerCascadeHandler('cas-A', async (name, args, signal) => {
+      signal.addEventListener('abort', () => {
+        signalAAborted = true;
+      });
+      enteredA();
+      await new Promise((resolve) => {
+        releaseA = resolve;
+      });
+      return { content: [{ type: 'text', text: `A:${name}:${String(args.v)}` }] };
+    });
+
+    bridge.registerCascadeHandler('cas-B', async (name, args) => {
+      enteredB();
+      await new Promise((resolve) => {
+        releaseB = resolve;
+      });
+      return { content: [{ type: 'text', text: `B:${name}:${String(args.v)}` }] };
+    });
+
+    const callAPromise = postRpc(bridge, {
       jsonrpc: '2.0',
-      id: 20,
+      id: 'req-A1',
       method: 'tools/call',
       params: {
-        name: 'echo',
-        arguments: { x: 1 },
-        _meta: { 'antigravity.google/conversation_id': 'conv-other-99' },
+        name: 'read',
+        arguments: { v: 'first' },
+        _meta: { 'antigravity.google/conversation_id': 'cas-A' },
       },
     });
-    assert.equal(mismatchRes.status, 200);
-    assert.equal(JSON.parse(mismatchRes.text).error.code, -32000);
-    assert.equal(calls.length, 0);
 
-    // Matching conversation_id -> succeeds over SSE
-    const matchRes = await postRpc(bridge, {
+    const callBPromise = postRpc(bridge, {
       jsonrpc: '2.0',
-      id: 21,
+      id: 'req-B1',
       method: 'tools/call',
       params: {
-        name: 'echo',
-        arguments: { x: 2 },
-        _meta: { 'antigravity.google/conversation_id': 'conv-expected-42' },
+        name: 'write',
+        arguments: { v: 'second' },
+        _meta: { 'antigravity.google/conversation_id': 'cas-B' },
       },
     });
-    assert.equal(matchRes.status, 200);
-    assert.match(String(matchRes.headers['content-type']), /^text\/event-stream/);
-    const matchFrames = parseSseFrames(matchRes.text);
-    const matchResultFrame = matchFrames.find((f) => f.type === 'event' && f.data.id === 21);
-    assert.ok(matchResultFrame);
-    assert.deepEqual(matchResultFrame.data.result, {
-      content: [{ type: 'text', text: 'ran:echo' }],
-    });
-    assert.equal(calls.length, 1);
 
-    // Missing conversation_id -> allowed through
-    const omittedRes = await postRpc(bridge, {
+    await Promise.all([aEnteredPromise, bEnteredPromise]);
+
+    // Unregister cas-A while req-A1 is already accepted and in-flight over SSE!
+    bridge.unregisterCascadeHandler('cas-A');
+    assert.equal(signalAAborted, false);
+
+    // New incoming tools/call for cas-A must immediately fail with -32000
+    const newCallARes = await postRpc(bridge, {
       jsonrpc: '2.0',
-      id: 22,
+      id: 'req-A2',
       method: 'tools/call',
       params: {
-        name: 'echo',
-        arguments: { x: 3 },
+        name: 'read',
+        arguments: { v: 'rejected' },
+        _meta: { 'antigravity.google/conversation_id': 'cas-A' },
       },
     });
-    assert.equal(omittedRes.status, 200);
-    const omittedFrames = parseSseFrames(omittedRes.text);
-    const omittedResultFrame = omittedFrames.find((f) => f.type === 'event' && f.data.id === 22);
-    assert.ok(omittedResultFrame);
-    assert.deepEqual(omittedResultFrame.data.result, {
-      content: [{ type: 'text', text: 'ran:echo' }],
-    });
-    assert.equal(calls.length, 2);
+    assert.equal(newCallARes.status, 200);
+    assert.equal(JSON.parse(newCallARes.text).error.code, -32000);
+
+    // Resolve B first, then A — both in-flight SSE responses complete cleanly!
+    releaseB();
+    const resB = await callBPromise;
+    assert.equal(resB.status, 200);
+    const frameB = parseSseFrames(resB.text).find((f) => f.type === 'event' && f.data.id === 'req-B1');
+    assert.deepEqual(frameB.data.result, { content: [{ type: 'text', text: 'B:write:second' }] });
+
+    assert.equal(signalAAborted, false);
+    releaseA();
+    const resA = await callAPromise;
+    assert.equal(resA.status, 200);
+    const frameA = parseSseFrames(resA.text).find((f) => f.type === 'event' && f.data.id === 'req-A1');
+    assert.deepEqual(frameA.data.result, { content: [{ type: 'text', text: 'A:read:first' }] });
+    assert.equal(signalAAborted, false);
   } finally {
-    await bridge.dispose();
+    await bridge.close();
   }
 });
 
-test('tools/call immediately flushes SSE 200 OK, emits keepalive and notifications/progress, and resolves McpToolResult', async () => {
+test('tools/call immediately flushes SSE 200 OK, emits unref keepalive and notifications/progress, and resolves McpToolResult', async () => {
   const bridge = await createMcpBridge({ sseKeepaliveMs: 30 });
   try {
     let releaseHandler;
     let headersReceivedBeforeResolve = false;
     let handlerResolved = false;
 
-    bridge.setActiveToolCallHandler(async (name, args) => {
+    bridge.registerCascadeHandler('cas-sse', async (name, args) => {
       await new Promise((resolve) => {
         releaseHandler = resolve;
       });
@@ -388,7 +596,10 @@ test('tools/call immediately flushes SSE 200 OK, emits keepalive and notificatio
       params: {
         name: 'slow_tool',
         arguments: { msg: 'hello' },
-        _meta: { progressToken: 'tok-99' },
+        _meta: {
+          'antigravity.google/conversation_id': 'cas-sse',
+          progressToken: 'tok-99',
+        },
       },
     });
 
@@ -416,7 +627,6 @@ test('tools/call immediately flushes SSE 200 OK, emits keepalive and notificatio
           res.on('data', (chunk) => chunks.push(chunk));
           res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
 
-          // Wait long enough for at least 2 keepalive/progress ticks before resolving handler.
           setTimeout(() => {
             releaseHandler();
           }, 110);
@@ -453,22 +663,28 @@ test('tools/call immediately flushes SSE 200 OK, emits keepalive and notificatio
       isError: false,
     });
   } finally {
-    await bridge.dispose();
+    await bridge.close();
   }
 });
 
-test('tools/call sends JSON-RPC -32000 SSE error and redacts secrets when handler rejects', async () => {
+test('tools/call sends JSON-RPC -32000 SSE error and redacts secrets via L0 redactSecrets when handler rejects', async () => {
   const bridge = await createMcpBridge({ sseKeepaliveMs: 1000 });
   try {
-    bridge.setActiveToolCallHandler(async () => {
-      throw new Error(`tool failed with ${bridge.token} and ya29.secret_oauth_token`);
+    bridge.registerCascadeHandler('cas-err', async () => {
+      throw new Error(
+        `tool failed with ${bridge.token}, --csrf_token=cli_tok_77, and ya29.secret_oauth_token+/==`,
+      );
     });
 
     const res = await postRpc(bridge, {
       jsonrpc: '2.0',
       id: 30,
       method: 'tools/call',
-      params: { name: 'boom', arguments: {} },
+      params: {
+        name: 'boom',
+        arguments: {},
+        _meta: { 'antigravity.google/conversation_id': 'cas-err' },
+      },
     });
     assert.equal(res.status, 200);
     const frames = parseSseFrames(res.text);
@@ -476,10 +692,12 @@ test('tools/call sends JSON-RPC -32000 SSE error and redacts secrets when handle
     assert.ok(errFrame);
     assert.equal(errFrame.data.error.code, -32000);
     assert.doesNotMatch(errFrame.data.error.message, new RegExp(bridge.token));
+    assert.doesNotMatch(errFrame.data.error.message, /cli_tok_77/);
     assert.doesNotMatch(errFrame.data.error.message, /ya29\.secret_oauth_token/);
+    assert.doesNotMatch(errFrame.data.error.message, /\+\/==/);
     assert.match(errFrame.data.error.message, /\[REDACTED\]/);
   } finally {
-    await bridge.dispose();
+    await bridge.close();
   }
 });
 
@@ -491,7 +709,7 @@ test('aborts handler AbortSignal when client disconnects prematurely', async () 
       resolveAborted = resolve;
     });
 
-    bridge.setActiveToolCallHandler(async (_name, _args, signal) => {
+    bridge.registerCascadeHandler('cas-disc', async (_name, _args, signal) => {
       return await new Promise((_resolve, reject) => {
         signal.addEventListener(
           'abort',
@@ -509,7 +727,11 @@ test('aborts handler AbortSignal when client disconnects prematurely', async () 
       jsonrpc: '2.0',
       id: 40,
       method: 'tools/call',
-      params: { name: 'hang', arguments: {} },
+      params: {
+        name: 'hang',
+        arguments: {},
+        _meta: { 'antigravity.google/conversation_id': 'cas-disc' },
+      },
     });
 
     await new Promise((resolve, reject) => {
@@ -527,7 +749,6 @@ test('aborts handler AbortSignal when client disconnects prematurely', async () 
         },
         (res) => {
           assert.equal(res.statusCode, 200);
-          // Client drops connection immediately after headers arrive.
           req.destroy();
           res.destroy();
           resolve();
@@ -546,92 +767,29 @@ test('aborts handler AbortSignal when client disconnects prematurely', async () 
     ]);
     assert.equal(wasAborted, true);
   } finally {
-    await bridge.dispose();
+    await bridge.close();
   }
 });
 
-test('dispose() aborts pending calls, clears timers, closes server cleanly, and is idempotent', async () => {
-  const bridge = await createMcpBridge({ sseKeepaliveMs: 25 });
-  let signalAborted = false;
-  let resolveHandlerEntered;
-  const handlerEntered = new Promise((resolve) => {
-    resolveHandlerEntered = resolve;
-  });
-
-  bridge.setActiveToolCallHandler(async (_name, _args, signal) => {
-    resolveHandlerEntered();
-    return await new Promise((_resolve, reject) => {
-      signal.addEventListener(
-        'abort',
-        () => {
-          signalAborted = true;
-          reject(new Error('disposed'));
-        },
-        { once: true },
-      );
-    });
-  });
-
-  const parsed = new URL(bridge.url);
-  const payload = JSON.stringify({
-    jsonrpc: '2.0',
-    id: 50,
-    method: 'tools/call',
-    params: { name: 'wait_forever', arguments: {} },
-  });
-
-  const req = http.request({
-    hostname: parsed.hostname,
-    port: parsed.port,
-    path: parsed.pathname,
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${bridge.token}`,
-      'Content-Type': 'application/json',
-      'Content-Length': String(Buffer.byteLength(payload, 'utf8')),
-    },
-  });
-  req.on('error', () => {
-    // Expected when server closes connections during dispose.
-  });
-  req.write(payload);
-  req.end();
-
-  await handlerEntered;
-  await bridge.dispose();
-  // Calling dispose() / close() again must be idempotent.
-  await bridge.dispose();
-  await bridge.close();
-
-  assert.equal(signalAborted, true);
-
-  // Server must no longer accept connections.
-  await assert.rejects(
-    postRpc(bridge, { jsonrpc: '2.0', id: 51, method: 'ping' }),
-    (err) => err && (err.code === 'ECONNREFUSED' || err.code === 'ECONNRESET'),
-  );
-});
-
-test('dispose() handles synchronous reentrant dispose() inside an in-flight abort listener without error', async () => {
+test('close() aborts pending calls, clears timers, closes server cleanly, is idempotent, and handles reentrant close()', async () => {
   const bridge = await createMcpBridge({ sseKeepaliveMs: 25 });
   let resolveHandlerEntered;
   const handlerEntered = new Promise((resolve) => {
     resolveHandlerEntered = resolve;
   });
 
-  let reentrantDisposePromise = null;
+  let reentrantClosePromise = null;
   let abortCount = 0;
 
-  bridge.setActiveToolCallHandler(async (_name, _args, signal) => {
+  bridge.registerCascadeHandler('cas-close', async (_name, _args, signal) => {
     resolveHandlerEntered();
     return await new Promise((_resolve, reject) => {
       signal.addEventListener(
         'abort',
         () => {
           abortCount += 1;
-          // Synchronously re-enter dispose() during shutdown's abort loop.
-          reentrantDisposePromise = bridge.dispose();
-          reject(new Error('reentrant-disposed'));
+          reentrantClosePromise = bridge.close();
+          reject(new Error('reentrant-closed'));
         },
         { once: true },
       );
@@ -643,7 +801,11 @@ test('dispose() handles synchronous reentrant dispose() inside an in-flight abor
     jsonrpc: '2.0',
     id: 60,
     method: 'tools/call',
-    params: { name: 'reentrant_wait', arguments: {} },
+    params: {
+      name: 'reentrant_wait',
+      arguments: {},
+      _meta: { 'antigravity.google/conversation_id': 'cas-close' },
+    },
   });
 
   const req = http.request({
@@ -658,17 +820,22 @@ test('dispose() handles synchronous reentrant dispose() inside an in-flight abor
     },
   });
   req.on('error', () => {
-    // Expected when server closes connections during dispose.
+    // Expected when server closes connections during close.
   });
   req.write(payload);
   req.end();
 
   await handlerEntered;
 
-  const outerDisposePromise = bridge.dispose();
+  const outerClosePromise = bridge.close();
   assert.equal(abortCount, 1);
-  assert.strictEqual(reentrantDisposePromise, outerDisposePromise);
+  assert.strictEqual(reentrantClosePromise, outerClosePromise);
 
-  await Promise.all([outerDisposePromise, reentrantDisposePromise]);
+  await Promise.all([outerClosePromise, reentrantClosePromise]);
+  await bridge.close();
+
+  await assert.rejects(
+    postRpc(bridge, { jsonrpc: '2.0', id: 61, method: 'ping' }),
+    (err) => err && (err.code === 'ECONNREFUSED' || err.code === 'ECONNRESET'),
+  );
 });
-

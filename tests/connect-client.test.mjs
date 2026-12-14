@@ -1,8 +1,15 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import * as http from 'node:http';
-import { ConnectClient, createConnectClient, redactSecrets } from '../src/connect-client.ts';
-import { LgsvrError } from '../src/types.ts';
+import * as connectClientModule from '../src/connect-client.ts';
+import {
+  ConnectClient,
+  MAX_TRAJECTORY_STEPS,
+  TRAJECTORY_STEPS_PAGE_SIZE,
+  fetchAllTrajectorySteps,
+  fetchTrajectoryStepsFrom,
+} from '../src/connect-client.ts';
+import { LgsvrError, redactSecrets } from '../src/types.ts';
 
 const SERVICE_PREFIX = '/exa.language_server_pb.LanguageServerService/';
 
@@ -47,7 +54,13 @@ function makeFrame(flags, payload) {
   return Buffer.concat([header, body]);
 }
 
-describe('ConnectClient', () => {
+describe('ConnectClient & L0 redactSecrets', () => {
+  it('omits legacy createConnectClient wrapper and exports pagination constants', () => {
+    assert.equal('createConnectClient' in connectClientModule, false);
+    assert.equal(TRAJECTORY_STEPS_PAGE_SIZE, 256);
+    assert.equal(MAX_TRAJECTORY_STEPS, 65_536);
+  });
+
   it('enforces loopback 127.0.0.1 http:// baseUrl', () => {
     assert.throws(
       () => new ConnectClient({ baseUrl: 'https://127.0.0.1:8080', csrfToken: 'tok' }),
@@ -63,7 +76,7 @@ describe('ConnectClient', () => {
     );
   });
 
-  it('covers all 12 LanguageServerService RPC paths, headers, and JSON framing', async () => {
+  it('covers all 12 LanguageServerService RPC paths, updated wire DTOs, headers, and JSON framing', async () => {
     const csrfToken = 'csrf-secret-token-12345';
     const seen = [];
 
@@ -104,6 +117,13 @@ describe('ConnectClient', () => {
         }
 
         const reqJson = JSON.parse(body.toString('utf8'));
+        if (methodName === 'RefreshMcpServers') {
+          assert.deepEqual(reqJson, { shallow: true, serverName: 'host' });
+        }
+        if (methodName === 'GetCascadeTrajectorySteps') {
+          assert.deepEqual(reqJson, { cascadeId: 'cas-1', stepOffset: 12 });
+        }
+
         const responses = {
           GetAuthStatus: { authResult: { hasValidAuth: true } },
           GetAvailableModels: {
@@ -129,7 +149,10 @@ describe('ConnectClient', () => {
           },
           CancelCascadeInvocation: {},
           RevertToCascadeStep: {},
-          ForkConversation: { cascadeId: `fork-of-${reqJson.sourceCascadeId}` },
+          ForkConversation: {
+            newCascadeId: `fork-of-${reqJson.sourceCascadeId}`,
+            forkedAtStepIndex: reqJson.forkAtStepIndex,
+          },
           DeleteCascadeTrajectory: {},
         };
 
@@ -137,7 +160,7 @@ describe('ConnectClient', () => {
         res.end(JSON.stringify(responses[methodName] ?? {}));
       },
       async ({ baseUrl }) => {
-        const client = createConnectClient({ baseUrl, csrfToken });
+        const client = new ConnectClient({ baseUrl, csrfToken });
 
         const auth = await client.getAuthStatus();
         assert.equal(auth.authResult?.hasValidAuth, true);
@@ -145,7 +168,7 @@ describe('ConnectClient', () => {
         const models = await client.getAvailableModels();
         assert.equal(models.response?.models?.['gemini-3-flash']?.maxTokens, 1_048_576);
 
-        await client.refreshMcpServers();
+        await client.refreshMcpServers({ shallow: true, serverName: 'host' });
 
         const started = await client.startCascade({
           source: 1,
@@ -170,7 +193,7 @@ describe('ConnectClient', () => {
         assert.equal(updates.length, 1);
         assert.equal(updates[0].update?.status, 'CASCADE_RUN_STATUS_RUNNING');
 
-        const steps = await client.getCascadeTrajectorySteps({ cascadeId: 'cas-1' });
+        const steps = await client.getCascadeTrajectorySteps({ cascadeId: 'cas-1', stepOffset: 12 });
         assert.equal(steps.steps?.length, 1);
 
         const genMeta = await client.getCascadeTrajectoryGeneratorMetadata({ cascadeId: 'cas-1' });
@@ -188,7 +211,8 @@ describe('ConnectClient', () => {
           sourceCascadeId: 'cas-1',
           forkAtStepIndex: 2,
         });
-        assert.equal(forked.cascadeId, 'fork-of-cas-1');
+        assert.equal(forked.newCascadeId, 'fork-of-cas-1');
+        assert.equal(forked.forkedAtStepIndex, 2);
 
         await client.deleteCascadeTrajectory({ cascadeId: 'cas-1' });
       },
@@ -229,6 +253,181 @@ describe('ConnectClient', () => {
     }
   });
 
+  it('invokes onOpen synchronously when HTTP 2xx headers arrive before first stream frame and never on non-2xx or pre-response failure', async () => {
+    const timeline = [];
+    let releaseFrames;
+
+    await withStubServer(
+      async (req, res) => {
+        await readBody(req);
+        res.writeHead(200, { 'Content-Type': 'application/connect+json' });
+        res.flushHeaders();
+        await new Promise((resolve) => {
+          releaseFrames = resolve;
+        });
+        res.write(makeFrame(0x00, { update: { status: 'CASCADE_RUN_STATUS_RUNNING' } }));
+        res.end(makeFrame(0x02, {}));
+      },
+      async ({ baseUrl }) => {
+        const client = new ConnectClient({ baseUrl, csrfToken: 'tok' });
+        const stream = client.streamAgentStateUpdates(
+          { conversationId: 'c1', subscriberId: 's1' },
+          {
+            onOpen: () => {
+              timeline.push('onOpen');
+              // Trigger server body emission only AFTER onOpen fires!
+              setTimeout(() => releaseFrames(), 10);
+            },
+          },
+        );
+
+        for await (const frame of stream) {
+          timeline.push(`frame:${frame.update?.status}`);
+        }
+      },
+    );
+
+    assert.deepEqual(timeline, ['onOpen', 'frame:CASCADE_RUN_STATUS_RUNNING']);
+
+    // Non-2xx response must NOT invoke onOpen
+    let onOpenCalled = false;
+    await withStubServer(
+      async (req, res) => {
+        await readBody(req);
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 'unavailable', message: 'down' }));
+      },
+      async ({ baseUrl }) => {
+        const client = new ConnectClient({ baseUrl, csrfToken: 'tok' });
+        await assert.rejects(
+          async () => {
+            for await (const _frame of client.streamAgentStateUpdates(
+              { conversationId: 'c1', subscriberId: 's1' },
+              {
+                onOpen: () => {
+                  onOpenCalled = true;
+                },
+              },
+            )) {
+              // noop
+            }
+          },
+          (err) => err instanceof LgsvrError && err.code === 'unavailable',
+        );
+      },
+    );
+    assert.equal(onOpenCalled, false);
+
+    // Pre-response socket reset must NOT invoke onOpen
+    await withStubServer(
+      async (req, res) => {
+        await readBody(req);
+        res.socket?.destroy();
+      },
+      async ({ baseUrl }) => {
+        const client = new ConnectClient({ baseUrl, csrfToken: 'tok' });
+        await assert.rejects(
+          async () => {
+            for await (const _frame of client.streamAgentStateUpdates(
+              { conversationId: 'c1', subscriberId: 's1' },
+              {
+                onOpen: () => {
+                  onOpenCalled = true;
+                },
+              },
+            )) {
+              // noop
+            }
+          },
+          (err) => err instanceof LgsvrError && err.code === 'unavailable',
+        );
+      },
+    );
+    assert.equal(onOpenCalled, false);
+  });
+
+  it('paginates trajectory steps across 256-step pages, handles exact 256 boundary, and enforces MAX_TRAJECTORY_STEPS', async () => {
+    const totalSteps = 256 + 256 + 43; // 555 steps
+    const allServerSteps = Array.from({ length: totalSteps }, (_, idx) => ({
+      type: idx % 2 === 0 ? 'CORTEX_STEP_TYPE_USER_INPUT' : 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+      plannerResponse: { response: `step-${idx}` },
+    }));
+
+    const seenRequests = [];
+    const mockClient = {
+      async getCascadeTrajectorySteps(req) {
+        seenRequests.push(req);
+        const start = req.stepOffset ?? 0;
+        const slice = allServerSteps.slice(start, start + TRAJECTORY_STEPS_PAGE_SIZE);
+        return { steps: slice };
+      },
+    };
+
+    // 1. Full trajectory read from 0 (omits stepOffset on page 0)
+    const full = await fetchAllTrajectorySteps(mockClient, 'cas-paginated');
+    assert.equal(full.length, 555);
+    assert.equal(full[0].plannerResponse?.response, 'step-0');
+    assert.equal(full[554].plannerResponse?.response, 'step-554');
+    assert.deepEqual(seenRequests, [
+      { cascadeId: 'cas-paginated' },
+      { cascadeId: 'cas-paginated', stepOffset: 256 },
+      { cascadeId: 'cas-paginated', stepOffset: 512 },
+    ]);
+
+    // 2. Offset read from non-zero startOffset (120 -> 120..375 (256), 376..554 (179))
+    seenRequests.length = 0;
+    const from120 = await fetchTrajectoryStepsFrom(mockClient, 'cas-paginated', 120);
+    assert.equal(from120.length, 555 - 120);
+    assert.equal(from120[0].plannerResponse?.response, 'step-120');
+    assert.deepEqual(seenRequests, [
+      { cascadeId: 'cas-paginated', stepOffset: 120 },
+      { cascadeId: 'cas-paginated', stepOffset: 376 },
+    ]);
+
+    // 3. Exact 256-step multiple (256 steps -> page 1 has 256, page 2 at stepOffset=256 returns [] and breaks cleanly)
+    const exact256Steps = allServerSteps.slice(0, 256);
+    const exactRequests = [];
+    const exactClient = {
+      async getCascadeTrajectorySteps(req) {
+        exactRequests.push(req);
+        const start = req.stepOffset ?? 0;
+        return { steps: exact256Steps.slice(start, start + TRAJECTORY_STEPS_PAGE_SIZE) };
+      },
+    };
+    const exactRes = await fetchAllTrajectorySteps(exactClient, 'cas-256');
+    assert.equal(exactRes.length, 256);
+    assert.deepEqual(exactRequests, [
+      { cascadeId: 'cas-256' },
+      { cascadeId: 'cas-256', stepOffset: 256 },
+    ]);
+
+    // 4. Negative or non-integer startOffset rejected
+    await assert.rejects(
+      () => fetchTrajectoryStepsFrom(mockClient, 'cas-paginated', -1),
+      (err) => err instanceof LgsvrError && err.code === 'invalid_argument',
+    );
+
+    // 5. Malformed server ignoring stepOffset triggers MAX_TRAJECTORY_STEPS protocol_error guard
+    const endlessPage = Array.from({ length: TRAJECTORY_STEPS_PAGE_SIZE }, () => ({
+      type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+    }));
+    let callCount = 0;
+    const runawayClient = {
+      async getCascadeTrajectorySteps() {
+        callCount += 1;
+        return { steps: endlessPage };
+      },
+    };
+    await assert.rejects(
+      () => fetchAllTrajectorySteps(runawayClient, 'cas-runaway'),
+      (err) =>
+        err instanceof LgsvrError &&
+        err.code === 'protocol_error' &&
+        /65536/.test(err.message),
+    );
+    assert.equal(callCount, MAX_TRAJECTORY_STEPS / TRAJECTORY_STEPS_PAGE_SIZE + 1);
+  });
+
   it('decodes split TCP chunks and coalesced multi-frame payloads in server streams', async () => {
     await withStubServer(
       async (req, res) => {
@@ -242,7 +441,12 @@ describe('ConnectClient', () => {
             mainTrajectoryUpdate: {
               stepsUpdate: {
                 indices: [1],
-                steps: [{ type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', plannerResponse: { response: 'hi' } }],
+                steps: [
+                  {
+                    type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                    plannerResponse: { response: 'hi' },
+                  },
+                ],
               },
             },
           },
@@ -250,13 +454,11 @@ describe('ConnectClient', () => {
         const f3 = makeFrame(0x00, { update: { status: 'CASCADE_RUN_STATUS_IDLE' } });
         const end = makeFrame(0x02, {});
 
-        // Send frame 1 split byte-by-byte across chunks (including inside 5-byte header).
         for (let i = 0; i < f1.byteLength; i++) {
           res.write(f1.subarray(i, i + 1));
           await new Promise((r) => setTimeout(r, 1));
         }
 
-        // Send frames 2, 3, and EndStream coalesced in a single write.
         res.end(Buffer.concat([f2, f3, end]));
       },
       async ({ baseUrl }) => {
@@ -290,7 +492,7 @@ describe('ConnectClient', () => {
           makeFrame(0x02, {
             error: {
               code: 'resource_exhausted',
-              message: `quota hit for ${csrfToken} Bearer secret_mcp_tok ya29.abc123_XYZ https://x.test/cb?access_token=tok1&refresh_token=tok2`,
+              message: `quota hit for ${csrfToken} --csrf_token cli_tok_1 Bearer secret_mcp_tok ya29.abc123_XYZ+/== https://x.test/cb?access_token=tok1&refresh_token=tok2&api_key=ak_99`,
             },
           }),
         );
@@ -312,10 +514,13 @@ describe('ConnectClient', () => {
             assert.equal(err.code, 'resource_exhausted');
             assert.equal(err.retryable, true);
             assert.doesNotMatch(err.message, /super-secret-csrf-xyz/);
+            assert.doesNotMatch(err.message, /cli_tok_1/);
             assert.doesNotMatch(err.message, /secret_mcp_tok/);
             assert.doesNotMatch(err.message, /ya29\.abc123_XYZ/);
+            assert.doesNotMatch(err.message, /\+\/==/);
             assert.doesNotMatch(err.message, /tok1/);
             assert.doesNotMatch(err.message, /tok2/);
+            assert.doesNotMatch(err.message, /ak_99/);
             assert.match(err.message, /\[REDACTED\]/);
             return true;
           },
@@ -334,7 +539,6 @@ describe('ConnectClient', () => {
           serverClosed = true;
         });
         res.writeHead(200, { 'Content-Type': 'application/connect+json' });
-        // Only send the 5-byte header claiming 16 MiB + 1 byte (no actual 16 MiB body needed).
         const badHeader = Buffer.alloc(5);
         badHeader[0] = 0x00;
         badHeader.writeUInt32BE(16 * 1024 * 1024 + 1, 1);
@@ -426,7 +630,6 @@ describe('ConnectClient', () => {
         await readBody(req);
         res.writeHead(200, { 'Content-Type': 'application/connect+json' });
         const full = makeFrame(0x00, { update: { status: 'CASCADE_RUN_STATUS_RUNNING' } });
-        // Truncate last 3 bytes
         res.end(full.subarray(0, full.byteLength - 3));
       },
       async ({ baseUrl }) => {
@@ -456,7 +659,6 @@ describe('ConnectClient', () => {
         });
         res.writeHead(200, { 'Content-Type': 'application/connect+json' });
         res.write(makeFrame(0x00, { update: { status: 'CASCADE_RUN_STATUS_RUNNING' } }));
-        // Keep stream open until client aborts.
       },
       async ({ baseUrl }) => {
         const client = new ConnectClient({ baseUrl, csrfToken: 'tok' });
@@ -486,12 +688,10 @@ describe('ConnectClient', () => {
     await withStubServer(
       async (req, _res) => {
         await readBody(req);
-        // Never reply to simulate a hung RPC.
       },
       async ({ baseUrl }) => {
         const client = new ConnectClient({ baseUrl, csrfToken: 'tok', unaryTimeoutMs: 60 });
 
-        // Default client timeout
         await assert.rejects(
           () => client.getAuthStatus(),
           (err) =>
@@ -501,7 +701,6 @@ describe('ConnectClient', () => {
             /timed out/i.test(err.message),
         );
 
-        // Per-call timeout override (e.g., cancelCascadeInvocation)
         await assert.rejects(
           () => client.cancelCascadeInvocation({ cascadeId: 'c1' }, { timeoutMs: 40 }),
           (err) =>
@@ -510,7 +709,6 @@ describe('ConnectClient', () => {
             /40ms/.test(err.message),
         );
 
-        // Pre-aborted signal
         const preAborted = new AbortController();
         preAborted.abort();
         await assert.rejects(
@@ -518,7 +716,6 @@ describe('ConnectClient', () => {
           (err) => err instanceof LgsvrError && err.code === 'canceled' && err.retryable === false,
         );
 
-        // Mid-flight AbortSignal
         const ac = new AbortController();
         setTimeout(() => ac.abort(), 25);
         await assert.rejects(
@@ -648,20 +845,48 @@ describe('ConnectClient', () => {
     );
   });
 
-  it('redacts secrets via redactSecrets helper', () => {
-    const raw =
-      'X-Codeium-Csrf-Token: abc123 Authorization: Bearer my_bearer_99 token=ya29.a0AfH6SM_foo https://auth.test/?code=xyz&client_secret=s3cr3t&csrf_token=ctok';
-    const redacted = redactSecrets(raw, ['abc123']);
-    assert.doesNotMatch(redacted, /abc123/);
-    assert.doesNotMatch(redacted, /my_bearer_99/);
-    assert.doesNotMatch(redacted, /ya29\.a0AfH6SM_foo/);
-    assert.doesNotMatch(redacted, /code=xyz/);
-    assert.doesNotMatch(redacted, /client_secret=s3cr3t/);
-    assert.doesNotMatch(redacted, /csrf_token=ctok/);
+  it('redacts CLI --csrf_token, headers, Bearer, trailing-= ya29.*, and OAuth/API query params via L0 redactSecrets', () => {
+    const raw = [
+      'language_server.exe --csrf_token cli_secret_space --csrf_token=cli_secret_eq',
+      'X-Codeium-Csrf-Token: hdr_secret_1',
+      'csrf-token: "quoted_csrf_2"',
+      '{"csrf_token":"json_csrf_3"}',
+      'Authorization: Bearer my_bearer_99+/==',
+      'oauth=ya29.a0AfH6SM_foo+/== end',
+      'https://auth.test/?code=xyz&client_secret=s3cr3t&id_token=idtok1&api_key=apikey2&key=rawkey3&csrf_token=ctok4',
+      'extra_short and extra_short_extended',
+    ].join(' ');
+
+    const redacted = redactSecrets(raw, ['extra_short', 'extra_short_extended']);
+
+    for (const forbidden of [
+      'cli_secret_space',
+      'cli_secret_eq',
+      'hdr_secret_1',
+      'quoted_csrf_2',
+      'json_csrf_3',
+      'my_bearer_99',
+      'ya29.a0AfH6SM_foo',
+      '+/==',
+      'code=xyz',
+      'client_secret=s3cr3t',
+      'id_token=idtok1',
+      'api_key=apikey2',
+      'key=rawkey3',
+      'csrf_token=ctok4',
+      'extra_short',
+      '_extended',
+    ]) {
+      assert.equal(
+        redacted.includes(forbidden),
+        false,
+        `expected "${forbidden}" to be redacted in: ${redacted}`,
+      );
+    }
+    assert.equal(redacted.includes('oauth=[REDACTED] end'), true);
   });
 
   it('rejects stream EOF without EndStream (0x02) frame even on clean frame boundary', async () => {
-    // Case 1: One complete data frame followed by TCP FIN (0 trailing bytes, no EndStream).
     await withStubServer(
       async (req, res) => {
         await readBody(req);
@@ -689,7 +914,6 @@ describe('ConnectClient', () => {
       },
     );
 
-    // Case 2: Empty 200 stream with no EndStream frame at all.
     await withStubServer(
       async (req, res) => {
         await readBody(req);
@@ -725,7 +949,6 @@ describe('ConnectClient', () => {
         const f2 = makeFrame(0x00, { update: { status: 'CASCADE_RUN_STATUS_RUNNING' } });
         const f3 = makeFrame(0x00, { update: { status: 'CASCADE_RUN_STATUS_IDLE' } });
         const end = makeFrame(0x02, {});
-        // All frames coalesced in a single TCP chunk.
         res.end(Buffer.concat([f1, f2, f3, end]));
       },
       async ({ baseUrl }) => {
@@ -745,20 +968,17 @@ describe('ConnectClient', () => {
           },
           (err) => err instanceof LgsvrError && err.code === 'canceled' && err.retryable === false,
         );
-        // Must NOT have yielded f2 or f3 from the same coalesced buffer.
         assert.equal(received.length, 1);
       },
     );
   });
 
   it('maps AbortSignal and socket reset during non-2xx stream error body read to LgsvrError', async () => {
-    // Case 1: AbortSignal fires while reading a slow non-2xx error body.
     await withStubServer(
       async (req, res) => {
         await readBody(req);
         res.writeHead(500, { 'Content-Type': 'application/json' });
         res.write('{"code":"internal","message":"partial');
-        // Leave response open so client blocks inside readStreamUpTo.
       },
       async ({ baseUrl }) => {
         const client = new ConnectClient({ baseUrl, csrfToken: 'tok' });
@@ -779,7 +999,6 @@ describe('ConnectClient', () => {
       },
     );
 
-    // Case 2: Server destroys socket mid-body on non-2xx response -> unavailable (not raw Node error).
     await withStubServer(
       async (req, res) => {
         await readBody(req);

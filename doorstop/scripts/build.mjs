@@ -8,7 +8,12 @@ const __dirname = dirname(fileURLToPath(import.meta.url))
 const root = resolve(__dirname, '..')
 const srcDir = join(root, 'src')
 
-export function resolveGcc() {
+export function resolveGcc(env = process.env) {
+  const ccOverride = env.CC?.trim()
+  if (ccOverride) {
+    execFileSync(ccOverride, ['--version'], { stdio: 'ignore' })
+    return ccOverride
+  }
   for (const cmd of ['x86_64-w64-mingw32-gcc', 'gcc']) {
     try {
       execFileSync(cmd, ['--version'], { stdio: 'ignore' })
@@ -17,7 +22,7 @@ export function resolveGcc() {
       // Try next candidate.
     }
   }
-  throw new Error('Could not find MinGW-w64 gcc (tried x86_64-w64-mingw32-gcc, gcc)')
+  throw new Error('Could not find MinGW-w64 gcc (tried CC, x86_64-w64-mingw32-gcc, gcc)')
 }
 
 export function resolvePython() {

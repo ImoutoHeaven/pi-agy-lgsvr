@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process'
-import { lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { assertDoorstopModsDir } from '../../src/doorstop.ts'
+import { REQUIRED_MOD_NAMES } from '../../src/types.ts'
 import { resolveGcc } from './build.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -12,73 +14,40 @@ const repoRoot = resolve(doorstopRoot, '..')
 const srcDir = join(doorstopRoot, 'src')
 const modsDir = join(repoRoot, 'lgsvr-mods')
 
-const REQUIRED_MOD_FILES = [
-  'no-builtin-tools.json',
-  'no-checkpoint.json',
-  'no-customization-truncation.json',
-  'no-dynamic-reminders.json',
-  'no-lazy-mcp.json',
-  'no-mcp-desc-prefix.json',
-  'no-mcp-prefix.json',
-  'no-mcp-timeout.json',
-  'no-restart-notice.json',
-  'no-retry-notices.json',
-  'no-settings-change.json',
-  'no-step-truncation.json',
-  'no-tool-output-truncation.json',
-  'no-tool-summary.json',
-  'no-tool-timestamp.json',
-  'pre-stream-api-retry.json',
-]
-
 function verifyCuratedMods() {
-  const entries = readdirSync(modsDir).sort()
-  if (entries.length !== REQUIRED_MOD_FILES.length) {
+  const modFiles = assertDoorstopModsDir(modsDir, { exactSet: true })
+  const count = Object.keys(modFiles).length
+  if (count !== REQUIRED_MOD_NAMES.length) {
+    throw new Error(`Expected ${REQUIRED_MOD_NAMES.length} validated mods, got ${count}`)
+  }
+
+  const context1m = JSON.parse(readFileSync(modFiles['context-1m'], 'utf8'))
+  if (!Array.isArray(context1m.patches) || context1m.patches.length !== 3) {
     throw new Error(
-      `Expected exactly ${REQUIRED_MOD_FILES.length} files in lgsvr-mods/, found ${entries.length}: ${entries.join(', ')}`,
+      `context-1m.json must contain exactly 3 verified patches, got ${context1m.patches?.length}`,
     )
   }
-  for (let i = 0; i < REQUIRED_MOD_FILES.length; i++) {
-    if (entries[i] !== REQUIRED_MOD_FILES[i]) {
-      throw new Error(`Mod file mismatch at index ${i}: expected ${REQUIRED_MOD_FILES[i]}, got ${entries[i]}`)
-    }
-    const fullPath = join(modsDir, entries[i])
-    const st = lstatSync(fullPath)
-    if (st.isSymbolicLink() || !st.isFile()) {
-      throw new Error(`Mod file must be a regular non-symlink file: ${fullPath}`)
-    }
-    const parsed = JSON.parse(readFileSync(fullPath, 'utf8'))
-    const expectedName = entries[i].replace(/\.json$/, '')
-    if (parsed.name !== expectedName) {
-      throw new Error(`Mod name mismatch in ${entries[i]}: expected "${expectedName}", got "${parsed.name}"`)
-    }
-    if (parsed.enabled !== true) {
-      throw new Error(`Mod ${entries[i]} must have enabled: true`)
-    }
-    const hasPatchesArray = Array.isArray(parsed.patches) && parsed.patches.length > 0
-    const hasInlinePatch = typeof parsed.symbol === 'string' && typeof parsed.patch === 'string'
-    if (!hasPatchesArray && !hasInlinePatch) {
-      throw new Error(`Mod ${entries[i]} must define non-empty patches`)
-    }
-    if (entries[i] === 'no-tool-output-truncation.json') {
-      if (!Array.isArray(parsed.patches) || parsed.patches.length !== 4) {
-        throw new Error(
-          `no-tool-output-truncation.json must contain exactly 4 verified patches, got ${parsed.patches?.length}`,
-        )
-      }
-      for (const p of parsed.patches) {
-        if (typeof p.symbol === 'string' && p.symbol.includes('newOutputTruncationDecoratorV2026_10')) {
-          throw new Error('no-tool-output-truncation.json must not include newOutputTruncationDecoratorV2026_10')
-        }
-      }
+
+  const noTruncation = JSON.parse(readFileSync(modFiles['no-tool-output-truncation'], 'utf8'))
+  if (!Array.isArray(noTruncation.patches) || noTruncation.patches.length !== 4) {
+    throw new Error(
+      `no-tool-output-truncation.json must contain exactly 4 verified patches, got ${noTruncation.patches?.length}`,
+    )
+  }
+  for (const p of noTruncation.patches) {
+    if (typeof p.symbol === 'string' && p.symbol.includes('newOutputTruncationDecoratorV2026_10')) {
+      throw new Error(
+        'no-tool-output-truncation.json must not include newOutputTruncationDecoratorV2026_10',
+      )
     }
   }
-  console.log(`[PASS] verify_curated_mods (${REQUIRED_MOD_FILES.length} mods validated)`)
+
+  console.log(`[PASS] verify_curated_mods (${REQUIRED_MOD_NAMES.length} mods validated)`)
 }
 
 function main() {
   const gcc = resolveGcc()
-  const tempRoot = mkdtempSync(join(tmpdir(), 'pi-agy-lgsvr-doorstop-test-'))
+  const tempRoot = mkdtempSync(join(realpathSync(tmpdir()), 'pi-agy-lgsvr-doorstop-test-'))
   try {
     const testExe = join(tempRoot, 'test_doorstop.exe')
     console.log(`[test:doorstop] Compiling C11 unit tests with ${gcc}...`)

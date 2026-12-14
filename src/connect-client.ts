@@ -1,23 +1,27 @@
 /// <reference types="node" />
 
 /**
- * L1 Connect-RPC transport client for `exa.language_server_pb.LanguageServerService`.
+ * L1 Connect-RPC transport client and paginated trajectory step reader for
+ * `exa.language_server_pb.LanguageServerService`.
  *
  * Uses `node:http` exclusively against `http://127.0.0.1:<port>` with:
  * - Unary JSON RPCs (`application/json`) + configurable per-call timeout & AbortSignal
  * - Server-streaming RPC (`application/connect+json`) with 5-byte `[flags:u8][len:u32be]`
- *   envelope framing, 16 MiB frame cap, compression rejection, and EndStream error handling
- * - Typed `LgsvrError` mapping and secret redaction
+ *   envelope framing, `onOpen` handshake callback, 16 MiB frame cap, compression
+ *   rejection, and EndStream error handling
+ * - 256-step paginated trajectory step reading (`fetchTrajectoryStepsFrom` / `fetchAllTrajectorySteps`)
+ * - Typed `LgsvrError` mapping and canonical L0 secret redaction
  *
  * Strictly L1: depends only on `./types.ts` and Node built-in modules.
  */
 
 import * as http from 'node:http';
 import type { ClientRequest, IncomingMessage } from 'node:http';
-import { DEFAULT_CONFIG, LgsvrError } from './types.ts';
+import { DEFAULT_CONFIG, LgsvrError, redactSecrets } from './types.ts';
 import type {
   CancelCascadeInvocationRequest,
   CancelCascadeInvocationResponse,
+  CortexStep,
   DeleteCascadeTrajectoryRequest,
   DeleteCascadeTrajectoryResponse,
   ForkConversationRequest,
@@ -50,6 +54,9 @@ const FRAME_HEADER_BYTES = 5;
 const FLAG_COMPRESSED = 0x01;
 const FLAG_END_STREAM = 0x02;
 const EMPTY_BUFFER = Buffer.alloc(0);
+
+export const TRAJECTORY_STEPS_PAGE_SIZE = 256;
+export const MAX_TRAJECTORY_STEPS = 65_536;
 
 const CONNECT_CODE_MAP: Readonly<Record<string, LgsvrErrorCode>> = {
   unauthenticated: 'unauthenticated',
@@ -86,7 +93,10 @@ export interface ConnectCallOptions {
 export interface ConnectStreamOptions {
   signal?: AbortSignal;
   maxFrameBytes?: number;
+  onOpen?: () => void;
 }
+
+export type TrajectoryStepsClient = Pick<ConnectClient, 'getCascadeTrajectorySteps'>;
 
 interface ParsedEndpoint {
   hostname: string;
@@ -103,37 +113,16 @@ interface ConnectEndStreamPayload {
   error?: ConnectErrorPayload;
 }
 
-/**
- * Redacts CSRF tokens, bearer tokens, Google `ya29.*` tokens, and sensitive OAuth
- * query parameters from error messages and diagnostic strings.
- */
-export function redactSecrets(input: string, extraSecrets?: readonly string[]): string {
-  let out = input;
-  if (extraSecrets) {
-    for (const secret of extraSecrets) {
-      if (secret.length > 0) {
-        out = out.split(secret).join('[REDACTED]');
-      }
-    }
-  }
-  out = out.replace(/(x-codeium-csrf-token\s*[:=]\s*)([^\s,;'"&]+)/gi, '$1[REDACTED]');
-  out = out.replace(/(\bBearer\s+)([A-Za-z0-9._~+/=-]+)/gi, '$1[REDACTED]');
-  out = out.replace(/\bya29\.[A-Za-z0-9._~+/=-]+/g, '[REDACTED]');
-  out = out.replace(
-    /([?&](?:access_token|refresh_token|id_token|client_secret|code|token|csrf_token|api_key|key)=)([^&\s'"#]+)/gi,
-    '$1[REDACTED]',
-  );
-  return out;
-}
-
 function parseLoopbackEndpoint(baseUrl: string): ParsedEndpoint {
   let parsed: URL;
   try {
     parsed = new URL(baseUrl);
   } catch (err) {
-    throw new LgsvrError('invalid_argument', `Invalid Connect-RPC baseUrl: ${redactSecrets(baseUrl)}`, {
-      cause: err,
-    });
+    throw new LgsvrError(
+      'invalid_argument',
+      `Invalid Connect-RPC baseUrl: ${redactSecrets(baseUrl)}`,
+      { cause: err },
+    );
   }
 
   if (parsed.protocol !== 'http:') {
@@ -152,7 +141,7 @@ function parseLoopbackEndpoint(baseUrl: string): ParsedEndpoint {
 
   const port = parsed.port.length > 0 ? Number(parsed.port) : 80;
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new LgsvrError('invalid_argument', `Invalid Connect-RPC port in baseUrl`);
+    throw new LgsvrError('invalid_argument', 'Invalid Connect-RPC port in baseUrl');
   }
 
   const basePath = parsed.pathname.endsWith('/')
@@ -400,6 +389,7 @@ export class ConnectClient {
             ),
           );
         }, timeoutMs);
+        timer.unref();
       }
 
       req.on('error', (err) => {
@@ -712,6 +702,15 @@ export class ConnectClient {
         throw buildConnectError(method, statusCode, errBuf.toString('utf8'), this.#csrfToken);
       }
 
+      if (aborted || signal?.aborted) {
+        throw new LgsvrError('canceled', this.#redact(`Connect stream ${method} canceled`), {
+          retryable: false,
+          cause: signal?.reason,
+        });
+      }
+
+      options?.onOpen?.();
+
       let buffer: Buffer = EMPTY_BUFFER;
       let endedCleanly = false;
 
@@ -1009,6 +1008,57 @@ export class ConnectClient {
   }
 }
 
-export function createConnectClient(options: ConnectClientOptions): ConnectClient {
-  return new ConnectClient(options);
+/**
+ * Fetches trajectory steps starting at `startOffset` across 256-step server pages
+ * (`while (page.length >= TRAJECTORY_STEPS_PAGE_SIZE)`), bounded by `MAX_TRAJECTORY_STEPS`.
+ */
+export async function fetchTrajectoryStepsFrom(
+  client: TrajectoryStepsClient,
+  cascadeId: string,
+  startOffset: number = 0,
+  options?: ConnectCallOptions,
+): Promise<CortexStep[]> {
+  if (!Number.isInteger(startOffset) || startOffset < 0) {
+    throw new LgsvrError(
+      'invalid_argument',
+      `Invalid trajectory step startOffset: ${String(startOffset)}`,
+    );
+  }
+
+  const collected: CortexStep[] = [];
+  let offset = startOffset;
+
+  while (true) {
+    const req: GetCascadeTrajectoryStepsRequest =
+      offset > 0 ? { cascadeId, stepOffset: offset } : { cascadeId };
+    const res = await client.getCascadeTrajectorySteps(req, options);
+    const page = res.steps ?? [];
+    if (page.length === 0) {
+      break;
+    }
+    if (collected.length + page.length > MAX_TRAJECTORY_STEPS) {
+      throw new LgsvrError(
+        'protocol_error',
+        `Cascade trajectory step count exceeded maximum ${MAX_TRAJECTORY_STEPS} steps`,
+      );
+    }
+    collected.push(...page);
+    offset += page.length;
+    if (page.length < TRAJECTORY_STEPS_PAGE_SIZE) {
+      break;
+    }
+  }
+
+  return collected;
+}
+
+/**
+ * Fetches all trajectory steps from index 0 across 256-step server pages.
+ */
+export async function fetchAllTrajectorySteps(
+  client: TrajectoryStepsClient,
+  cascadeId: string,
+  options?: ConnectCallOptions,
+): Promise<CortexStep[]> {
+  return fetchTrajectoryStepsFrom(client, cascadeId, 0, options);
 }

@@ -6,6 +6,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   unlinkSync,
@@ -16,13 +17,16 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   assertDoorstopLogApplied,
+  assertDoorstopModsDir,
   assertDoorstopPreflight,
   assertDoorstopReady,
+  assertNoSymlinkAncestors,
   resolveLanguageServerCommand,
 } from '../src/doorstop.ts';
 import { LgsvrError, REQUIRED_MOD_NAMES } from '../src/types.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const REAL_TMP = realpathSync(tmpdir());
 const MZ_STUB = Buffer.from([0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00]);
 
 function makeModJson(name, overrides = {}) {
@@ -53,8 +57,9 @@ function makeInlineModJson(name, overrides = {}) {
       enabled: true,
       symbol: `example/${name}.SingleFunc`,
       match_mode: 'pattern',
-      pattern: '48 83 ec 28',
-      patch_offset: 0,
+      pattern: '48 83 ec ??',
+      patch_offset: -4,
+      expected: '?? 83 ec ??',
       patch: '31 c0 c3 90',
       ...overrides,
     },
@@ -64,7 +69,7 @@ function makeInlineModJson(name, overrides = {}) {
 }
 
 function createValidStage() {
-  const root = mkdtempSync(join(tmpdir(), 'pi-agy-lgsvr-doorstop-'));
+  const root = mkdtempSync(join(REAL_TMP, 'pi-agy-lgsvr-doorstop-'));
   const binDir = join(root, 'bin');
   const modsDir = join(binDir, 'lgsvr-mods');
   const dummyTargetDir = join(root, 'dummy-target-dir');
@@ -90,11 +95,6 @@ function createValidStage() {
   };
 }
 
-/**
- * Creates a file symlink when permitted, or falls back to a Windows NTFS junction
- * when unprivileged file symlinks return EPERM. In both cases `lstatSync(linkPath).isSymbolicLink()`
- * is strictly `true`, exercising the exact symlink-rejection path.
- */
 function createSymlinkPath(targetFile, linkPath, fallbackTargetDir) {
   try {
     symlinkSync(targetFile, linkPath, 'file');
@@ -127,20 +127,28 @@ function assertMisconfigured(fn, messagePattern) {
 function buildAllOkLines(pid) {
   return (
     REQUIRED_MOD_NAMES.map(
-      (name, idx) => `[pid=${pid}] [OK] ${name} (1 patch applied, first=0x${(0x1000 + idx).toString(16)})`,
+      (name, idx) =>
+        `[pid=${pid}] [OK] ${name} (1 patch applied, first=0x${(0x1000 + idx).toString(16)})`,
     ).join('\r\n') + '\r\n'
   );
 }
 
-test('preflight passes on valid staged layout and returns logStartOffset', () => {
+test('REQUIRED_MOD_NAMES has all 17 mods in lexicographical order including context-1m', () => {
+  assert.equal(REQUIRED_MOD_NAMES.length, 17);
+  assert.equal(REQUIRED_MOD_NAMES[0], 'context-1m');
+  const sorted = [...REQUIRED_MOD_NAMES].sort();
+  assert.deepEqual([...REQUIRED_MOD_NAMES], sorted);
+});
+
+test('preflight passes on valid 17-mod staged layout and returns logStartOffset', () => {
   const stage = createValidStage();
   try {
     const res1 = assertDoorstopPreflight(stage.binDir, {});
     assert.equal(res1.modsDir, stage.modsDir);
     assert.equal(res1.logStartOffset, 0);
-    assert.equal(Object.keys(res1.modFiles).length, REQUIRED_MOD_NAMES.length);
+    assert.equal(Object.keys(res1.modFiles).length, 17);
 
-    const priorContent = '[pid=100] [OK] no-builtin-tools (1 patch applied, first=0x1000)\r\n';
+    const priorContent = '[pid=100] [OK] context-1m (3 patches applied, first=0x1000)\r\n';
     const logPath = join(stage.modsDir, 'doorstop.log');
     writeFileSync(logPath, priorContent, 'utf8');
 
@@ -152,8 +160,42 @@ test('preflight passes on valid staged layout and returns logStartOffset', () =>
   }
 });
 
-test('preflight accepts inline single-patch schema, rejects mixed schema, and validates all 16 real repo lgsvr-mods', () => {
-  // Single-patch inline schema accepted
+test('assertDoorstopModsDir validates all 17 real repo lgsvr-mods with exactSet: true and rejects extra .json only when exactSet is true', () => {
+  const realModFiles = assertDoorstopModsDir(join(REPO_ROOT, 'lgsvr-mods'), { exactSet: true });
+  assert.equal(Object.keys(realModFiles).length, 17);
+
+  const stage = createValidStage();
+  try {
+    writeFileSync(join(stage.modsDir, 'doorstop.log'), '[pid=1] [OK] context-1m\n', 'utf8');
+    // doorstop.log is allowed even with exactSet: true
+    assert.equal(Object.keys(assertDoorstopModsDir(stage.modsDir, { exactSet: true })).length, 17);
+
+    // Extra valid .json is allowed when exactSet is omitted/false, but rejected when exactSet: true
+    writeFileSync(join(stage.modsDir, 'custom-extra.json'), makeModJson('custom-extra'), 'utf8');
+    assert.equal(Object.keys(assertDoorstopModsDir(stage.modsDir)).length, 17);
+    assertMisconfigured(
+      () => assertDoorstopModsDir(stage.modsDir, { exactSet: true }),
+      /extra mod JSON/i,
+    );
+  } finally {
+    stage.cleanup();
+  }
+});
+
+test('assertDoorstopModsDir enforces full C11 mod_loader.c schema, hex, wildcard, mode, int64, and size bounds', () => {
+  const targetMod = 'context-1m';
+
+  function withMutatedMod(rawContent, expectedPattern) {
+    const stage = createValidStage();
+    try {
+      writeFileSync(join(stage.modsDir, `${targetMod}.json`), rawContent);
+      assertMisconfigured(() => assertDoorstopModsDir(stage.modsDir), expectedPattern);
+    } finally {
+      stage.cleanup();
+    }
+  }
+
+  // 1. Inline single-patch pattern schema with ?? in pattern/expected & negative patch_offset passes
   {
     const stage = createValidStage();
     try {
@@ -162,53 +204,323 @@ test('preflight accepts inline single-patch schema, rejects mixed schema, and va
         makeInlineModJson('no-lazy-mcp'),
         'utf8',
       );
-      const res = assertDoorstopPreflight(stage.binDir, {});
-      assert.equal(res.modsDir, stage.modsDir);
+      assert.equal(Object.keys(assertDoorstopModsDir(stage.modsDir)).length, 17);
     } finally {
       stage.cleanup();
     }
   }
 
-  // Mixing `patches` array and top-level `symbol`/`patch` rejected
+  // 2. 8 patches accepted; 0 or 9 patches rejected
+  {
+    const stage = createValidStage();
+    try {
+      const eightPatches = Array.from({ length: 8 }, (_, idx) => ({
+        symbol: `pkg/sym.F${idx}`,
+        match_mode: 'offset',
+        offset: idx,
+        expected: '90 ??',
+        patch: 'c3 90',
+      }));
+      writeFileSync(
+        join(stage.modsDir, `${targetMod}.json`),
+        makeModJson(targetMod, { patches: eightPatches }),
+        'utf8',
+      );
+      assert.doesNotThrow(() => assertDoorstopModsDir(stage.modsDir));
+    } finally {
+      stage.cleanup();
+    }
+  }
+  withMutatedMod(makeModJson(targetMod, { patches: [] }), /1\.\.8/);
+  withMutatedMod(
+    makeModJson(targetMod, {
+      patches: Array.from({ length: 9 }, (_, i) => ({
+        symbol: `pkg/sym.F${i}`,
+        expected: '90',
+        patch: 'c3',
+      })),
+    }),
+    /1\.\.8/,
+  );
+
+  // 3. File size bounds: 0 bytes and 65537 bytes rejected; 65536 bytes accepted
+  withMutatedMod(Buffer.alloc(0), /1\.\.65536/);
+  {
+    const base = makeModJson(targetMod);
+    const pad65536 = base + ' '.repeat(65_536 - Buffer.byteLength(base, 'utf8'));
+    assert.equal(Buffer.byteLength(pad65536, 'utf8'), 65_536);
+    const stage = createValidStage();
+    try {
+      writeFileSync(join(stage.modsDir, `${targetMod}.json`), pad65536, 'utf8');
+      assert.doesNotThrow(() => assertDoorstopModsDir(stage.modsDir));
+    } finally {
+      stage.cleanup();
+    }
+    withMutatedMod(pad65536 + ' ', /1\.\.65536/);
+  }
+
+  // 4. Name bounds (1..127 UTF-8 bytes, no < 0x20 control chars)
+  withMutatedMod(makeModJson(''), /"name"/);
+  withMutatedMod(makeModJson('a'.repeat(128)), /"name"/);
+  withMutatedMod(makeModJson('bad\nname'), /"name"/);
+  withMutatedMod(makeModJson('bad\tname'), /"name"/);
+
+  // 5. Symbol bounds (1..511 UTF-8 bytes, no < 0x20 control chars)
   {
     const stage = createValidStage();
     try {
       writeFileSync(
-        join(stage.modsDir, 'no-lazy-mcp.json'),
-        JSON.stringify(
-          {
-            name: 'no-lazy-mcp',
-            enabled: true,
-            symbol: 'example/mixed.Func',
-            patch: '31 c0 c3',
-            patches: [{ symbol: 'example/mixed.Func2', patch: '90 90' }],
-          },
-          null,
-          2,
-        ),
+        join(stage.modsDir, `${targetMod}.json`),
+        makeModJson(targetMod, {
+          patches: [{ symbol: 's'.repeat(511), expected: '90', patch: 'c3' }],
+        }),
         'utf8',
       );
-      assertMisconfigured(() => assertDoorstopPreflight(stage.binDir, {}), /must not mix/i);
+      assert.doesNotThrow(() => assertDoorstopModsDir(stage.modsDir));
     } finally {
       stage.cleanup();
     }
   }
+  withMutatedMod(
+    makeModJson(targetMod, {
+      patches: [{ symbol: 's'.repeat(512), expected: '90', patch: 'c3' }],
+    }),
+    /"symbol"/,
+  );
+  withMutatedMod(
+    makeModJson(targetMod, {
+      patches: [{ symbol: 'pkg/bad\nsym', expected: '90', patch: 'c3' }],
+    }),
+    /"symbol"/,
+  );
 
-  // Direct verification against all 16 real lgsvr-mods/*.json in this repository
+  // 6. Mixing patches array with ANY inline patch key rejected
+  for (const inlineKey of [
+    'symbol',
+    'match_mode',
+    'offset',
+    'patch_offset',
+    'pattern',
+    'expected',
+    'patch',
+  ]) {
+    withMutatedMod(
+      makeModJson(targetMod, { [inlineKey]: inlineKey === 'offset' ? 0 : '90' }),
+      /must not mix/i,
+    );
+  }
+
+  // 7. Hex rules: ?? forbidden in patch, allowed in pattern & expected; 1..256 bytes; 2-nibble tokens
+  withMutatedMod(
+    makeModJson(targetMod, {
+      patches: [{ symbol: 'pkg.F', expected: '90 90', patch: '90 ??' }],
+    }),
+    /"patch" hex/,
+  );
+  withMutatedMod(
+    makeModJson(targetMod, {
+      patches: [{ symbol: 'pkg.F', expected: '0x90', patch: 'c3' }],
+    }),
+    /"expected" hex/,
+  );
+  withMutatedMod(
+    makeModJson(targetMod, {
+      patches: [{ symbol: 'pkg.F', expected: '9', patch: 'c3' }],
+    }),
+    /"expected" hex/,
+  );
+  const hex256 = Array.from({ length: 256 }, () => '90').join(' ');
+  const hex257 = Array.from({ length: 257 }, () => '90').join(' ');
   {
-    const root = mkdtempSync(join(tmpdir(), 'pi-agy-lgsvr-real-mods-'));
+    const stage = createValidStage();
     try {
-      const binDir = join(root, 'bin');
-      mkdirSync(binDir, { recursive: true });
-      writeFileSync(join(binDir, 'dbghelp.dll'), MZ_STUB);
-      cpSync(join(REPO_ROOT, 'lgsvr-mods'), join(binDir, 'lgsvr-mods'), { recursive: true });
-
-      const res = assertDoorstopPreflight(binDir, {});
-      assert.equal(Object.keys(res.modFiles).length, 16);
-      assert.equal(res.logStartOffset, 0);
+      writeFileSync(
+        join(stage.modsDir, `${targetMod}.json`),
+        makeModJson(targetMod, {
+          patches: [{ symbol: 'pkg.F', expected: hex256, patch: hex256 }],
+        }),
+        'utf8',
+      );
+      assert.doesNotThrow(() => assertDoorstopModsDir(stage.modsDir));
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      stage.cleanup();
     }
+  }
+  withMutatedMod(
+    makeModJson(targetMod, {
+      patches: [{ symbol: 'pkg.F', expected: hex256, patch: hex257 }],
+    }),
+    /"patch" hex/,
+  );
+  withMutatedMod(
+    makeModJson(targetMod, {
+      patches: [{ symbol: 'pkg.F', match_mode: 'pattern', pattern: hex257, patch: 'c3' }],
+    }),
+    /"pattern" hex/,
+  );
+
+  // 8. match_mode exclusivity and signed 64-bit integer offset / patch_offset bounds
+  withMutatedMod(
+    makeModJson(targetMod, {
+      patches: [{ symbol: 'pkg.F', match_mode: 'regex', expected: '90', patch: 'c3' }],
+    }),
+    /"match_mode"/,
+  );
+  // offset mode missing expected
+  withMutatedMod(
+    makeModJson(targetMod, {
+      patches: [{ symbol: 'pkg.F', match_mode: 'offset', offset: 0, patch: 'c3' }],
+    }),
+    /requires "expected"/,
+  );
+  // offset mode with pattern or patch_offset
+  withMutatedMod(
+    makeModJson(targetMod, {
+      patches: [{ symbol: 'pkg.F', expected: '90', pattern: '90', patch: 'c3' }],
+    }),
+    /cannot specify "pattern" or "patch_offset"/,
+  );
+  withMutatedMod(
+    makeModJson(targetMod, {
+      patches: [{ symbol: 'pkg.F', expected: '90', patch_offset: 0, patch: 'c3' }],
+    }),
+    /cannot specify "pattern" or "patch_offset"/,
+  );
+  // pattern mode missing pattern or with offset
+  withMutatedMod(
+    makeModJson(targetMod, {
+      patches: [{ symbol: 'pkg.F', match_mode: 'pattern', patch: 'c3' }],
+    }),
+    /requires "pattern"/,
+  );
+  withMutatedMod(
+    makeModJson(targetMod, {
+      patches: [{ symbol: 'pkg.F', match_mode: 'pattern', pattern: '90', offset: 0, patch: 'c3' }],
+    }),
+    /cannot specify "offset"/,
+  );
+  // int64 bounds: -INT64_MAX (-9223372036854775807) & +INT64_MAX (9223372036854775807) accepted;
+  // INT64_MIN (-9223372036854775808), INT64_MAX+1 (9223372036854775808), and float 1.5 rejected (matching mod_loader.c:218)
+  {
+    const stage = createValidStage();
+    try {
+      const validMaxInt64 = `{"name":"${targetMod}","enabled":true,"patches":[{"symbol":"pkg.F","match_mode":"pattern","pattern":"90","patch_offset":9223372036854775807,"patch":"c3"},{"symbol":"pkg.G","match_mode":"pattern","pattern":"90","patch_offset":-9223372036854775807,"patch":"c3"}]}`;
+      writeFileSync(join(stage.modsDir, `${targetMod}.json`), validMaxInt64, 'utf8');
+      assert.doesNotThrow(() => assertDoorstopModsDir(stage.modsDir));
+    } finally {
+      stage.cleanup();
+    }
+  }
+  withMutatedMod(
+    `{"name":"${targetMod}","enabled":true,"patches":[{"symbol":"pkg.F","match_mode":"pattern","pattern":"90","patch_offset":9223372036854775808,"patch":"c3"}]}`,
+    /"patch_offset"/,
+  );
+  withMutatedMod(
+    `{"name":"${targetMod}","enabled":true,"patches":[{"symbol":"pkg.F","match_mode":"pattern","pattern":"90","patch_offset":-9223372036854775808,"patch":"c3"}]}`,
+    /"patch_offset"/,
+  );
+  withMutatedMod(
+    `{"name":"${targetMod}","enabled":true,"patches":[{"symbol":"pkg.F","match_mode":"offset","expected":"90","offset":1.5,"patch":"c3"}]}`,
+    /"offset"/,
+  );
+
+  // 9. C11 lexical & structural parity: \uXXXX escapes, duplicate object keys, >63-byte keys, and >16 nesting depth
+  withMutatedMod(
+    `{"name":"context\\u002d1m","enabled":true,"patches":[{"symbol":"pkg.F","expected":"90","patch":"c3"}]}`,
+    /unsupported "\\u" string escape/i,
+  );
+  withMutatedMod(
+    `{"name":"${targetMod}","enabled":true,"note":"unicode \\u0041","patches":[{"symbol":"pkg.F","expected":"90","patch":"c3"}]}`,
+    /unsupported "\\u" string escape/i,
+  );
+  withMutatedMod(
+    `{"name":"${targetMod}","enabled":true,"enabled":true,"patches":[{"symbol":"pkg.F","expected":"90","patch":"c3"}]}`,
+    /duplicate object key "enabled"/i,
+  );
+  withMutatedMod(
+    `{"name":"${targetMod}","enabled":true,"patches":[{"symbol":"pkg.F","symbol":"pkg.G","expected":"90","patch":"c3"}]}`,
+    /duplicate object key "symbol"/i,
+  );
+
+  // 63-byte key accepted; 64-byte key rejected (char key[64] in mod_loader.c)
+  {
+    const stage = createValidStage();
+    try {
+      const key63 = 'k'.repeat(63);
+      writeFileSync(
+        join(stage.modsDir, `${targetMod}.json`),
+        makeModJson(targetMod, { [key63]: 'ok' }),
+        'utf8',
+      );
+      assert.doesNotThrow(() => assertDoorstopModsDir(stage.modsDir));
+    } finally {
+      stage.cleanup();
+    }
+  }
+  withMutatedMod(makeModJson(targetMod, { ['k'.repeat(64)]: 'too-long' }), /63 UTF-8 bytes/);
+
+  // Container nesting depth: 16 containers accepted (root '{' + 15 '['); 17 containers rejected (root '{' + 16 '[')
+  {
+    const stage = createValidStage();
+    try {
+      const nested15Arrays = '['.repeat(15) + '1' + ']'.repeat(15);
+      const depth16Json = `{"name":"${targetMod}","enabled":true,"extra":${nested15Arrays},"patches":[{"symbol":"pkg.F","expected":"90","patch":"c3"}]}`;
+      writeFileSync(join(stage.modsDir, `${targetMod}.json`), depth16Json, 'utf8');
+      assert.doesNotThrow(() => assertDoorstopModsDir(stage.modsDir));
+    } finally {
+      stage.cleanup();
+    }
+  }
+  {
+    const nested16Arrays = '['.repeat(16) + '1' + ']'.repeat(16);
+    const depth17Json = `{"name":"${targetMod}","enabled":true,"extra":${nested16Arrays},"patches":[{"symbol":"pkg.F","expected":"90","patch":"c3"}]}`;
+    withMutatedMod(depth17Json, /max nesting depth \(16\)/i);
+  }
+});
+
+test('assertDoorstopModsDir enforces dllmain.c MAX_MOD_FILES (128) total .json cap even when exactSet is omitted', () => {
+  const stage = createValidStage();
+  try {
+    // 17 required + 111 extra = 128 total .json files -> accepted when exactSet is omitted
+    for (let i = 0; i < 111; i++) {
+      const extraName = `extra-mod-${i}`;
+      writeFileSync(join(stage.modsDir, `${extraName}.json`), makeModJson(extraName), 'utf8');
+    }
+    assert.equal(Object.keys(assertDoorstopModsDir(stage.modsDir)).length, 17);
+
+    // 129th .json file -> rejected (> 128)
+    writeFileSync(
+      join(stage.modsDir, 'extra-mod-111.json'),
+      makeModJson('extra-mod-111'),
+      'utf8',
+    );
+    assertMisconfigured(() => assertDoorstopModsDir(stage.modsDir), /129 > 128/);
+  } finally {
+    stage.cleanup();
+  }
+});
+
+test('rejects symlinked ancestor directories above binDir, modsDir, and language_server.exe', () => {
+  const stage = createValidStage();
+  try {
+    const symlinkParent = join(stage.root, 'symlink-parent');
+    createDirSymlink(stage.binDir, symlinkParent);
+
+    assertMisconfigured(
+      () => assertNoSymlinkAncestors(join(symlinkParent, 'lgsvr-mods')),
+      /symlink ancestor/i,
+    );
+    assertMisconfigured(
+      () => assertDoorstopModsDir(join(symlinkParent, 'lgsvr-mods')),
+      /symlink ancestor/i,
+    );
+    assertMisconfigured(() => assertDoorstopPreflight(symlinkParent, {}), /symlink/i);
+    assertMisconfigured(
+      () => assertDoorstopReady({ command: join(symlinkParent, 'language_server.exe') }, {}),
+      /symlink ancestor/i,
+    );
+  } finally {
+    stage.cleanup();
   }
 });
 
@@ -229,7 +541,6 @@ test('preflight rejects AGY_DOORSTOP_DISABLE=1 (case-insensitive)', () => {
 });
 
 test('preflight rejects missing, non-MZ, and symlink dbghelp.dll', () => {
-  // Missing dbghelp.dll
   {
     const stage = createValidStage();
     try {
@@ -240,7 +551,6 @@ test('preflight rejects missing, non-MZ, and symlink dbghelp.dll', () => {
     }
   }
 
-  // Non-MZ header
   {
     const stage = createValidStage();
     try {
@@ -251,7 +561,6 @@ test('preflight rejects missing, non-MZ, and symlink dbghelp.dll', () => {
     }
   }
 
-  // Symlink dbghelp.dll
   {
     const stage = createValidStage();
     try {
@@ -268,7 +577,6 @@ test('preflight rejects missing, non-MZ, and symlink dbghelp.dll', () => {
 });
 
 test('preflight rejects missing/symlink lgsvr-mods, missing/disabled/invalid/symlink mod JSONs', () => {
-  // Missing lgsvr-mods
   {
     const stage = createValidStage();
     try {
@@ -279,7 +587,6 @@ test('preflight rejects missing/symlink lgsvr-mods, missing/disabled/invalid/sym
     }
   }
 
-  // Symlink lgsvr-mods
   {
     const stage = createValidStage();
     try {
@@ -296,18 +603,17 @@ test('preflight rejects missing/symlink lgsvr-mods, missing/disabled/invalid/sym
     }
   }
 
-  // Missing one required mod
+  // Missing context-1m.json
   {
     const stage = createValidStage();
     try {
-      unlinkSync(join(stage.modsDir, 'no-lazy-mcp.json'));
-      assertMisconfigured(() => assertDoorstopPreflight(stage.binDir, {}), /no-lazy-mcp/);
+      unlinkSync(join(stage.modsDir, 'context-1m.json'));
+      assertMisconfigured(() => assertDoorstopPreflight(stage.binDir, {}), /context-1m/);
     } finally {
       stage.cleanup();
     }
   }
 
-  // Required mod disabled
   {
     const stage = createValidStage();
     try {
@@ -322,7 +628,6 @@ test('preflight rejects missing/symlink lgsvr-mods, missing/disabled/invalid/sym
     }
   }
 
-  // Required mod name mismatch
   {
     const stage = createValidStage();
     try {
@@ -337,7 +642,6 @@ test('preflight rejects missing/symlink lgsvr-mods, missing/disabled/invalid/sym
     }
   }
 
-  // Symlink required mod JSON
   {
     const stage = createValidStage();
     try {
@@ -352,7 +656,6 @@ test('preflight rejects missing/symlink lgsvr-mods, missing/disabled/invalid/sym
     }
   }
 
-  // Extra symlink .json in lgsvr-mods
   {
     const stage = createValidStage();
     try {
@@ -365,7 +668,6 @@ test('preflight rejects missing/symlink lgsvr-mods, missing/disabled/invalid/sym
     }
   }
 
-  // Extra invalid .json in lgsvr-mods
   {
     const stage = createValidStage();
     try {
@@ -375,12 +677,28 @@ test('preflight rejects missing/symlink lgsvr-mods, missing/disabled/invalid/sym
       stage.cleanup();
     }
   }
+
+  // Real 17 mods directory copy passes full preflight
+  {
+    const root = mkdtempSync(join(REAL_TMP, 'pi-agy-lgsvr-real-mods-'));
+    try {
+      const binDir = join(root, 'bin');
+      mkdirSync(binDir, { recursive: true });
+      writeFileSync(join(binDir, 'dbghelp.dll'), MZ_STUB);
+      cpSync(join(REPO_ROOT, 'lgsvr-mods'), join(binDir, 'lgsvr-mods'), { recursive: true });
+
+      const res = assertDoorstopPreflight(binDir, {});
+      assert.equal(Object.keys(res.modFiles).length, 17);
+      assert.equal(res.logStartOffset, 0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
 });
 
 test('assertDoorstopReady resolves config.command, PI_AGY_LGSVR_COMMAND, default path, and rejects symlink/non-MZ exe', () => {
   const stage = createValidStage();
   try {
-    // 1. config.command takes precedence over PI_AGY_LGSVR_COMMAND
     const byConfig = assertDoorstopReady(
       { command: stage.commandPath },
       { PI_AGY_LGSVR_COMMAND: join(stage.root, 'nonexistent.exe') },
@@ -392,7 +710,6 @@ test('assertDoorstopReady resolves config.command, PI_AGY_LGSVR_COMMAND, default
     assert.equal(byConfig.modsDir, stage.modsDir);
     assert.equal(byConfig.logStartOffset, 0);
 
-    // 2. PI_AGY_LGSVR_COMMAND (case-insensitive) when config.command is omitted
     const byEnv = assertDoorstopReady(
       undefined,
       { pi_agy_lgsvr_command: stage.commandPath },
@@ -401,7 +718,6 @@ test('assertDoorstopReady resolves config.command, PI_AGY_LGSVR_COMMAND, default
     assert.equal(byEnv.commandPath, stage.commandPath);
     assert.equal(byEnv.modsDir, stage.modsDir);
 
-    // 3. Default vendor/lgsvr/language_server.exe path under packageRoot
     const fakePkgRoot = join(stage.root, 'fake-pkg');
     const defaultBinDir = join(fakePkgRoot, 'vendor', 'lgsvr');
     const defaultModsDir = join(defaultBinDir, 'lgsvr-mods');
@@ -420,11 +736,9 @@ test('assertDoorstopReady resolves config.command, PI_AGY_LGSVR_COMMAND, default
     assert.equal(byDefault.commandPath, join(defaultBinDir, 'language_server.exe'));
     assert.equal(byDefault.modsDir, defaultModsDir);
 
-    // 4. Rejects non-MZ language_server.exe
     writeFileSync(stage.commandPath, Buffer.from('NOT-MZ'));
     assertMisconfigured(() => assertDoorstopReady({ command: stage.commandPath }, {}), /MZ/);
 
-    // 5. Rejects symlink language_server.exe
     const realExe = join(stage.root, 'real-language_server.exe');
     writeFileSync(realExe, MZ_STUB);
     unlinkSync(stage.commandPath);
@@ -450,14 +764,13 @@ test('symlink doorstop.log is rejected in both preflight and post-launch verific
   }
 });
 
-test('assertDoorstopLogApplied enforces incremental offset and PID filtering', () => {
+test('assertDoorstopLogApplied enforces incremental offset, PID filtering, and all 17 mods', () => {
   const stage = createValidStage();
   try {
     const logPath = join(stage.modsDir, 'doorstop.log');
     const oldPid = 1001;
     const currentPid = 2002;
 
-    // Prior launch left [ERROR] and 16 [OK] lines for oldPid
     const priorText =
       `[pid=${oldPid}] [ERROR] doorstop: stale error from previous process\r\n` +
       buildAllOkLines(oldPid);
@@ -472,17 +785,22 @@ test('assertDoorstopLogApplied enforces incremental offset and PID filtering', (
       /no incremental entries/,
     );
 
-    // 2. Only oldPid wrote 16 [OK] after logStartOffset (currentPid missing) -> fail-closed
-    appendFileSync(logPath, buildAllOkLines(oldPid), 'utf8');
+    // 2. Only 16 mods logged (missing context-1m) -> fail-closed
+    const missingContext1m =
+      REQUIRED_MOD_NAMES.filter((name) => name !== 'context-1m')
+        .map((name) => `[pid=${currentPid}] [OK] ${name} (1 patch applied, first=0x1000)`)
+        .join('\r\n') + '\r\n';
+    appendFileSync(logPath, missingContext1m, 'utf8');
     assertMisconfigured(
       () => assertDoorstopLogApplied(modsDir, currentPid, logStartOffset),
-      /missing \[OK\]/,
+      /missing \[OK\].*context-1m/,
     );
 
-    // 3. Old PID [ERROR] after logStartOffset does NOT falsely fail currentPid when currentPid has all 16 [OK]
+    // 3. Old PID [ERROR] after logStartOffset does NOT fail currentPid once context-1m [OK] arrives
     appendFileSync(
       logPath,
-      `[pid=${oldPid}] [ERROR] doorstop: unrelated old pid error\r\n` + buildAllOkLines(currentPid),
+      `[pid=${oldPid}] [ERROR] doorstop: unrelated old pid error\r\n` +
+        `[pid=${currentPid}] [OK] context-1m (3 patches applied, first=0x2000)\r\n`,
       'utf8',
     );
     assert.doesNotThrow(() => assertDoorstopLogApplied(modsDir, currentPid, logStartOffset));
@@ -490,7 +808,7 @@ test('assertDoorstopLogApplied enforces incremental offset and PID filtering', (
     // 4. Current PID [ERROR] line -> fail-closed
     appendFileSync(
       logPath,
-      `[pid=${currentPid}] [ERROR] no-tool-output-truncation: expected bytes mismatch\r\n`,
+      `[pid=${currentPid}] [ERROR] context-1m: pattern match count=0\r\n`,
       'utf8',
     );
     assertMisconfigured(

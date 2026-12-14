@@ -2,10 +2,10 @@
 
 /**
  * L0 shared domain types, Connect-RPC wire DTOs, error taxonomy, configuration,
- * and cross-layer contracts for pi-agy-lgsvr.
+ * canonical secret redaction, and cross-layer contracts for pi-agy-lgsvr.
  *
- * Zero internal dependencies; compatible with TypeScript 7 `erasableSyntaxOnly`
- * and `verbatimModuleSyntax`.
+ * Zero internal or external package dependencies; compatible with TypeScript 7
+ * `erasableSyntaxOnly` and `verbatimModuleSyntax`.
  */
 
 // ---------------------------------------------------------------------------
@@ -46,10 +46,43 @@ export class LgsvrError extends Error {
 }
 
 // ---------------------------------------------------------------------------
-// Required Doorstop Mods (16 Cascade-Engine Mods, Spec §3.3)
+// Canonical Secret Redaction (Spec §3.1)
+// ---------------------------------------------------------------------------
+
+/**
+ * Redacts literal secret values, `--csrf_token` CLI flags, CSRF headers/fields,
+ * `Bearer` tokens, Google `ya29.*` tokens, and OAuth/API query parameters.
+ */
+export function redactSecrets(input: string, extraSecrets?: readonly string[]): string {
+  let out = input;
+  if (extraSecrets !== undefined && extraSecrets.length > 0) {
+    const literals = [...extraSecrets]
+      .filter((secret) => typeof secret === 'string' && secret.length > 0)
+      .sort((a, b) => b.length - a.length);
+    for (const secret of literals) {
+      out = out.split(secret).join('[REDACTED]');
+    }
+  }
+  out = out.replace(/(--csrf_token(?:=|\s+)["']?)([^\s"'&]+)/gi, '$1[REDACTED]');
+  out = out.replace(
+    /((?:x-codeium-csrf-token|csrf[_-]?token)["']?\s*[:=]\s*["']?)([^\s,;'"&}]+)/gi,
+    '$1[REDACTED]',
+  );
+  out = out.replace(/(\bBearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1[REDACTED]');
+  out = out.replace(/\bya29\.[A-Za-z0-9._~+/=-]+/gi, '[REDACTED]');
+  out = out.replace(
+    /([?&](?:access_token|refresh_token|id_token|client_secret|code|token|csrf_token|api_key|key)=)([^&\s'"#<>]+)/gi,
+    '$1[REDACTED]',
+  );
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Required Doorstop Mods (17 Cascade-Engine Mods, Spec §3.3)
 // ---------------------------------------------------------------------------
 
 export const REQUIRED_MOD_NAMES = [
+  'context-1m',
   'no-builtin-tools',
   'no-checkpoint',
   'no-customization-truncation',
@@ -125,6 +158,8 @@ export const DEFAULT_CONFIG: LgsvrConfig = {
 export interface ServerHandle {
   baseUrl: string;
   csrfToken: string;
+  /** Resolved --gemini_dir when backed by a persistent locked isolatedHome; undefined when ephemeral or fake. */
+  readonly persistentHomeDir?: string;
   onExit(cb: (code: number | null, signal: NodeJS.Signals | null) => void): void;
   dispose(): Promise<void>;
 }
@@ -180,7 +215,11 @@ export interface GetAvailableModelsResponse {
 }
 
 // 3. RefreshMcpServers
-export type RefreshMcpServersRequest = EmptyObject;
+export interface RefreshMcpServersRequest {
+  shallow?: boolean;
+  serverName?: string;
+}
+
 export type RefreshMcpServersResponse = EmptyObject;
 
 // 4. StartCascade
@@ -309,6 +348,7 @@ export interface StreamAgentStateUpdatesResponse {
 // 7. GetCascadeTrajectorySteps
 export interface GetCascadeTrajectoryStepsRequest {
   cascadeId: string;
+  stepOffset?: number;
 }
 
 export interface GetCascadeTrajectoryStepsResponse {
@@ -353,7 +393,8 @@ export interface ForkConversationRequest {
 }
 
 export interface ForkConversationResponse {
-  cascadeId: string;
+  newCascadeId: string;
+  forkedAtStepIndex?: number;
 }
 
 // 12. DeleteCascadeTrajectory
@@ -413,10 +454,8 @@ export interface McpBridge {
   readonly url: string;
   readonly token: string;
   setTools(tools: readonly PiToolDef[]): void;
-  setActiveToolCallHandler(
-    handler: McpToolCallHandler | null,
-    expectedConversationId?: string,
-  ): void;
+  registerCascadeHandler(cascadeId: string, handler: McpToolCallHandler): void;
+  unregisterCascadeHandler(cascadeId: string): void;
   close(): Promise<void>;
 }
 
@@ -443,26 +482,35 @@ export type TurnEvent =
   | { type: 'thinking_delta'; delta: string }
   | { type: 'text_delta'; delta: string }
   | { type: 'tool_use'; toolCalls: TurnToolCall[] }
-  | { type: 'done'; stopReason: 'stop' | 'length'; usage: TurnUsage; finalStepCount: number }
+  | {
+      type: 'done';
+      stopReason: 'stop' | 'length';
+      usage: TurnUsage;
+      finalStepCount: number;
+      finalMetaCount: number;
+    }
   | { type: 'error'; error: LgsvrError };
 
 export interface TurnAnchor {
   prefixKeys: string[];
   /** Exclusive step count (`steps.length` after IDLE settle). */
   stepCount: number;
+  /** Exclusive generatorMetadata count (`allMeta.length` after IDLE settle). */
+  metaCount: number;
 }
 
 export interface ActiveTurnHandle {
   readonly cascadeId: string;
   readonly parkedCallCount: number;
   readonly parkedCallIds: readonly string[];
-  readonly preToolPrefixKeys: readonly string[];
+  expectedPreToolPrefixKeys: string[];
   handleToolCall: McpToolCallHandler;
+  noteShortCircuitedToolCall(rawName: string, rawArgs: Record<string, unknown>): void;
   resumeWithToolResults(
     results: ReadonlyMap<string, McpToolResult>,
     signal?: AbortSignal,
   ): AsyncIterable<TurnEvent>;
-  cancel(): Promise<void>;
+  cancel(options?: { skipRpc?: boolean }): Promise<void>;
 }
 
 export interface CascadeSession {
@@ -471,8 +519,15 @@ export interface CascadeSession {
   modelId: string;
   modelEnum: string;
   dirty: boolean;
+  verified: boolean;
   lastStepCount: number;
+  lastMetaCount: number;
   turnAnchors: TurnAnchor[];
+  advertisedToolDigests: Map<string, string>;
+  advertisedToolSchemaDigests: Map<string, string>;
+  knownTools: Map<string, string>;
+  routedViaCallTool: Set<string>;
+  allowedTools: Map<string, PiToolDef>;
   activeTurn: ActiveTurnHandle | null;
   lastUsedAt: number;
 }
@@ -481,6 +536,7 @@ export interface NormalizedUserMessage {
   role: 'user';
   text: string;
   images: CascadeMediaItem[];
+  systemUpdate?: boolean;
 }
 
 export interface NormalizedAssistantMessage {

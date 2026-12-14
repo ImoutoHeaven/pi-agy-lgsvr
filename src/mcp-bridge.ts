@@ -5,6 +5,8 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net';
 import {
   DEFAULT_CONFIG,
+  LgsvrError,
+  redactSecrets,
   type McpBridge,
   type McpToolCallHandler,
   type PiToolDef,
@@ -27,10 +29,6 @@ export interface McpBridgeOptions {
   serverVersion?: string;
   /** HTTP endpoint path (default: `/mcp`). */
   path?: string;
-}
-
-export interface McpBridgeInstance extends McpBridge {
-  dispose(): Promise<void>;
 }
 
 type JsonRpcId = string | number | null;
@@ -64,20 +62,6 @@ function isValidJsonRpcId(value: unknown): value is JsonRpcId {
   return value === null || typeof value === 'string' || typeof value === 'number';
 }
 
-function redactSecrets(message: string, token: string): string {
-  let out = message;
-  if (token.length > 0) {
-    out = out.split(token).join('[REDACTED]');
-  }
-  out = out.replace(/ya29\.[A-Za-z0-9._-]+/g, '[REDACTED]');
-  out = out.replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]');
-  out = out.replace(
-    /([?&](?:access_token|refresh_token|client_secret|code|token)=)[^&\s]+/gi,
-    '$1[REDACTED]',
-  );
-  return out;
-}
-
 function isConnectionClosed(req: IncomingMessage, res: ServerResponse): boolean {
   return (
     res.writableEnded ||
@@ -98,6 +82,44 @@ function sendJson(res: ServerResponse, statusCode: number, payload: unknown): vo
   res.end(body);
 }
 
+function sendPayloadTooLargeAndClose(res: ServerResponse): void {
+  const sock = res.socket ?? null;
+  if (res.headersSent || res.writableEnded || res.destroyed) {
+    if (sock && !sock.destroyed) {
+      sock.destroy();
+    }
+    return;
+  }
+
+  // Override `destroySoon` before `Connection: close` triggers Node's internal `resOnFinish`,
+  // preventing immediate 0ms `closesocket()` TCP RST on Windows while unread POST bytes sit in Winsock.
+  if (sock && !sock.destroyed) {
+    sock.destroySoon = () => {
+      if (sock.destroyed) {
+        return;
+      }
+      sock.end();
+      const timer = setTimeout(() => {
+        if (!sock.destroyed) {
+          sock.destroy();
+        }
+      }, 100);
+      timer.unref();
+      sock.once('close', () => {
+        clearTimeout(timer);
+      });
+    };
+  }
+
+  const body = JSON.stringify({ error: 'Payload Too Large' });
+  res.writeHead(413, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body, 'utf8'),
+    Connection: 'close',
+  });
+  res.end(body);
+}
+
 function writeSseMessage(res: ServerResponse, payload: unknown): void {
   if (res.writableEnded || res.destroyed) return;
   res.write(`event: message\ndata: ${JSON.stringify(payload)}\n\n`);
@@ -108,6 +130,7 @@ function readRequestBody(req: IncomingMessage, maxBodyBytes: number): Promise<Bu
   if (typeof contentLengthHeader === 'string') {
     const declaredLength = Number.parseInt(contentLengthHeader, 10);
     if (Number.isFinite(declaredLength) && declaredLength > maxBodyBytes) {
+      req.pause();
       return Promise.reject(new BodyTooLargeError(maxBodyBytes));
     }
   }
@@ -136,6 +159,7 @@ function readRequestBody(req: IncomingMessage, maxBodyBytes: number): Promise<Bu
       const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
       totalBytes += buf.length;
       if (totalBytes > maxBodyBytes) {
+        req.pause();
         fail(new BodyTooLargeError(maxBodyBytes));
         return;
       }
@@ -180,7 +204,7 @@ function verifyBearerToken(
 /**
  * Creates a pure L1 loopback Streamable HTTP/SSE MCP bridge bound strictly to `127.0.0.1:0`.
  */
-export async function createMcpBridge(options?: McpBridgeOptions): Promise<McpBridgeInstance> {
+export async function createMcpBridge(options?: McpBridgeOptions): Promise<McpBridge> {
   const sseKeepaliveMs = options?.sseKeepaliveMs ?? DEFAULT_CONFIG.sseKeepaliveMs;
   const maxBodyBytes = options?.maxBodyBytes ?? DEFAULT_CONFIG.maxMcpBodyBytes;
   const serverName = options?.serverName ?? DEFAULT_SERVER_NAME;
@@ -191,9 +215,8 @@ export async function createMcpBridge(options?: McpBridgeOptions): Promise<McpBr
   const expectedTokenBuf = Buffer.from(token, 'utf8');
 
   let tools: PiToolDef[] = [];
-  let activeHandler: McpToolCallHandler | null = null;
-  let expectedConversationId: string | undefined;
-  let disposed = false;
+  const handlers = new Map<string, McpToolCallHandler>();
+  let closed = false;
   let closePromise: Promise<void> | null = null;
 
   const inFlightCalls = new Set<InFlightCall>();
@@ -223,32 +246,41 @@ export async function createMcpBridge(options?: McpBridgeOptions): Promise<McpBr
       return;
     }
 
-    const toolName = params['name'];
-    const toolArgs: Record<string, unknown> = rawArgs ?? {};
-    const meta = isRecord(params['_meta']) ? params['_meta'] : undefined;
-
-    const handler = activeHandler;
-    if (disposed || handler === null) {
+    if (closed) {
       sendJson(res, 200, {
         jsonrpc: '2.0',
         id,
-        error: { code: -32000, message: 'No active tool call handler' },
+        error: { code: -32000, message: 'MCP bridge closed' },
       });
       return;
     }
 
-    const incomingConversationId = meta?.[CONVERSATION_ID_META_KEY];
-    if (
-      expectedConversationId !== undefined &&
-      expectedConversationId.length > 0 &&
-      incomingConversationId !== undefined &&
-      incomingConversationId !== null &&
-      incomingConversationId !== expectedConversationId
-    ) {
+    const toolName = params['name'];
+    const toolArgs: Record<string, unknown> = rawArgs ?? {};
+    const meta = isRecord(params['_meta']) ? params['_meta'] : undefined;
+    const conversationId = meta?.[CONVERSATION_ID_META_KEY];
+
+    if (typeof conversationId !== 'string' || conversationId.length === 0) {
       sendJson(res, 200, {
         jsonrpc: '2.0',
         id,
-        error: { code: -32000, message: 'Conversation ID mismatch' },
+        error: {
+          code: -32000,
+          message: 'Missing or invalid _meta["antigravity.google/conversation_id"]',
+        },
+      });
+      return;
+    }
+
+    const handler = handlers.get(conversationId);
+    if (handler === undefined) {
+      sendJson(res, 200, {
+        jsonrpc: '2.0',
+        id,
+        error: {
+          code: -32000,
+          message: 'No registered tool call handler for conversation_id',
+        },
       });
       return;
     }
@@ -322,6 +354,7 @@ export async function createMcpBridge(options?: McpBridgeOptions): Promise<McpBr
           });
         }
       }, sseKeepaliveMs);
+      inFlight.timer.unref();
     }
 
     try {
@@ -336,7 +369,7 @@ export async function createMcpBridge(options?: McpBridgeOptions): Promise<McpBr
       }
     } catch (err: unknown) {
       const rawMessage = err instanceof Error ? err.message : String(err);
-      const safeMessage = redactSecrets(rawMessage || 'Tool call failed', token);
+      const safeMessage = redactSecrets(rawMessage || 'Tool call failed', [token]);
       if (!res.writableEnded && !res.destroyed) {
         writeSseMessage(res, {
           jsonrpc: '2.0',
@@ -390,14 +423,13 @@ export async function createMcpBridge(options?: McpBridgeOptions): Promise<McpBr
       return;
     }
 
-    // 4. Read request body with strict byte cap.
+    // 4. Read request body with strict byte cap (never calling req.resume() on oversized bodies).
     let rawBody: Buffer;
     try {
       rawBody = await readRequestBody(req, maxBodyBytes);
     } catch (err: unknown) {
       if (err instanceof BodyTooLargeError) {
-        sendJson(res, 413, { error: 'Payload Too Large' });
-        req.resume();
+        sendPayloadTooLargeAndClose(res);
         return;
       }
       if (!res.writableEnded && !res.destroyed) {
@@ -531,7 +563,7 @@ export async function createMcpBridge(options?: McpBridgeOptions): Promise<McpBr
   const server: Server = createServer((req, res) => {
     void handleRequest(req, res).catch((err: unknown) => {
       const rawMessage = err instanceof Error ? err.message : String(err);
-      const safeMessage = redactSecrets(rawMessage || 'Internal server error', token);
+      const safeMessage = redactSecrets(rawMessage || 'Internal server error', [token]);
       if (!res.headersSent && !res.writableEnded && !res.destroyed) {
         sendJson(res, 500, {
           jsonrpc: '2.0',
@@ -566,7 +598,7 @@ export async function createMcpBridge(options?: McpBridgeOptions): Promise<McpBr
 
   const url = `http://127.0.0.1:${addr.port}${mcpPath}`;
 
-  const shutdown = (): Promise<void> => {
+  const close = (): Promise<void> => {
     if (closePromise !== null) return closePromise;
 
     let resolveClose!: () => void;
@@ -576,9 +608,8 @@ export async function createMcpBridge(options?: McpBridgeOptions): Promise<McpBr
       rejectClose = reject;
     });
 
-    disposed = true;
-    activeHandler = null;
-    expectedConversationId = undefined;
+    closed = true;
+    handlers.clear();
 
     const pendingCalls = Array.from(inFlightCalls);
     inFlightCalls.clear();
@@ -589,13 +620,13 @@ export async function createMcpBridge(options?: McpBridgeOptions): Promise<McpBr
         call.timer = null;
       }
       if (!call.abortController.signal.aborted) {
-        call.abortController.abort(new Error('MCP bridge disposed'));
+        call.abortController.abort(new Error('MCP bridge closed'));
       }
       if (!call.res.writableEnded && !call.res.destroyed) {
         writeSseMessage(call.res, {
           jsonrpc: '2.0',
           id: call.id,
-          error: { code: -32000, message: 'MCP bridge disposed' },
+          error: { code: -32000, message: 'MCP bridge closed' },
         });
         call.res.end();
       }
@@ -620,17 +651,17 @@ export async function createMcpBridge(options?: McpBridgeOptions): Promise<McpBr
         inputSchema: tool.inputSchema,
       }));
     },
-    setActiveToolCallHandler(
-      handler: McpToolCallHandler | null,
-      conversationId?: string,
-    ): void {
-      activeHandler = handler;
-      expectedConversationId =
-        handler !== null && typeof conversationId === 'string' && conversationId.length > 0
-          ? conversationId
-          : undefined;
+    registerCascadeHandler(cascadeId: string, handler: McpToolCallHandler): void {
+      if (typeof cascadeId !== 'string' || cascadeId.length === 0) {
+        throw new LgsvrError('invalid_argument', 'cascadeId must be a non-empty string');
+      }
+      if (!closed) {
+        handlers.set(cascadeId, handler);
+      }
     },
-    close: shutdown,
-    dispose: shutdown,
+    unregisterCascadeHandler(cascadeId: string): void {
+      handlers.delete(cascadeId);
+    },
+    close,
   };
 }
