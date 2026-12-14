@@ -4,6 +4,7 @@ import {
   DEFAULT_CONFIG,
   DEFAULT_CONTEXT_WINDOW,
   DEFAULT_MAX_OUTPUT_TOKENS,
+  REQUIRED_MOD_NAMES,
   THINKING_LEVEL_ORDER,
   getEnvCaseInsensitive,
   isPlainRecord,
@@ -28,10 +29,13 @@ describe('L0 types & shared helpers', () => {
     assert.doesNotMatch(lines.join(' '), /private/);
   });
 
-  it('exports default model limits, thinking level order, and config defaults', () => {
+  it('exports default model limits, thinking level order, required mod names, and config defaults', () => {
     assert.equal(DEFAULT_CONTEXT_WINDOW, 1_000_000);
     assert.equal(DEFAULT_MAX_OUTPUT_TOKENS, 65_536);
     assert.deepEqual(THINKING_LEVEL_ORDER, ['minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+    assert.equal(REQUIRED_MOD_NAMES.length, 18);
+    assert.ok(REQUIRED_MOD_NAMES.includes('no-default-prompt'));
+    assert.deepEqual([...REQUIRED_MOD_NAMES], [...REQUIRED_MOD_NAMES].sort());
     assert.equal(DEFAULT_CONFIG.longDecodeContinuations, 3);
     assert.equal(DEFAULT_CONFIG.turnInactivityTimeoutMs, 300_000);
   });
