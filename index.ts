@@ -35,7 +35,7 @@ import {
 } from './src/pi-adapter.ts';
 import { LgsvrRuntime } from './src/runtime.ts';
 import type { RuntimeStatus } from './src/runtime.ts';
-import { isPlainRecord, redactSecrets } from './src/types.ts';
+import { isPlainRecord, redactSecrets, reportError } from './src/types.ts';
 import type { CatalogModel, TestHostOverrides } from './src/types.ts';
 
 export { PROVIDER_API, PROVIDER_ID };
@@ -202,7 +202,8 @@ function extractRawSessionId(ctx: Partial<ExtensionContext> | undefined): string
       if (typeof rawId === 'string' && rawId.trim().length > 0) {
         return rawId.trim();
       }
-    } catch {
+    } catch (err) {
+      if (!isRunnerContextInvalidated(ctx)) reportError('extension: read session id', err);
       return undefined;
     }
   }
@@ -451,12 +452,16 @@ function startDetachedRunnerCleanup(
   const tasks: Promise<unknown>[] = [];
   if (options?.teardownRawSids !== false && batch.releasedRawSids.length > 0) {
     for (const sid of batch.releasedRawSids) {
-      tasks.push(runtime.teardownSessionTurn(sid).catch(() => undefined));
+      tasks.push(
+        runtime.teardownSessionTurn(sid).catch((err) => reportError('extension: teardown released session', err)),
+      );
     }
   }
   if (batch.namespacedToReset.length > 0) {
     for (const sid of batch.namespacedToReset) {
-      tasks.push(runtime.resetSession(sid).catch(() => undefined));
+      tasks.push(
+        runtime.resetSession(sid).catch((err) => reportError('extension: reset released session', err)),
+      );
     }
   }
   return tasks.length > 0 ? Promise.all(tasks).then(() => undefined) : Promise.resolve();
@@ -964,7 +969,7 @@ export default function agyLgsvrExtension(
           }
         }
       })
-      .catch(() => undefined);
+      .catch((err) => reportError('extension: refresh quota', err));
   });
 
   const handleSessionBoundaryTeardown = async (
@@ -974,7 +979,9 @@ export default function agyLgsvrExtension(
     const state = getState();
     const resolvedSid = resolveRunnerOwnedSessionIdForTeardown(state, mountId, ctx);
     if (resolvedSid !== undefined) {
-      await state.runtime.teardownSessionTurn(resolvedSid).catch(() => undefined);
+      await state.runtime
+        .teardownSessionTurn(resolvedSid)
+        .catch((err) => reportError('extension: teardown session', err));
     }
   };
 

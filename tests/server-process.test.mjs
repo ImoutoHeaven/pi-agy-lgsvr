@@ -46,7 +46,7 @@ function getArg(flag) {
 const port = Number(getArg('--http_server_port'));
 const csrfToken = getArg('--csrf_token') ?? '';
 const geminiDir = getArg('--gemini_dir') ?? '';
-const configDir = getArg('--config_dir') ?? '';
+const configDir = join(geminiDir, getArg('--config_dir') ?? '');
 const modsDir = process.env.FAKE_MODS_DIR ?? '';
 const logMode = process.env.FAKE_LOG_MODE ?? 'ok';
 const authValid = process.env.FAKE_AUTH_VALID !== '0';
@@ -123,6 +123,12 @@ const server = http.createServer((req, res) => {
   }
 
   if (req.method === 'POST' && req.url === '/exa.language_server_pb.LanguageServerService/GetAuthStatus') {
+    if (process.env.FAKE_AUTH_ERROR) {
+      process.stderr.write('F1214 main.go:374] Language server failed - bad config ' + csrfToken + ' Bearer fake-token\\n' + 'x'.repeat(5000) + '\\n');
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ code: 'unavailable', message: 'auth still starting' }));
+      return;
+    }
     const reqCsrf = req.headers['x-codeium-csrf-token'];
     if (reqCsrf !== csrfToken) {
       res.writeHead(401, { 'Content-Type': 'application/json' });
@@ -413,11 +419,12 @@ test('isolates mcp_config.json in per-spawn --config_dir, locks default <USERPRO
     assert.equal(dump.argv[dump.argv.indexOf('--app_data_dir') + 1], 'antigravity');
     assert.equal(dump.argv[dump.argv.indexOf('--gemini_dir') + 1], expectedDurableHome);
 
-    const perSpawnConfigDir = dump.argv[dump.argv.indexOf('--config_dir') + 1];
-    assert.ok(perSpawnConfigDir && perSpawnConfigDir !== expectedDurableHome);
+    const configName = dump.argv[dump.argv.indexOf('--config_dir') + 1];
+    assert.match(configName, /^pi-agy-lgsvr-cfg-[a-zA-Z0-9]+$/);
+    const perSpawnConfigDir = join(expectedDurableHome, configName);
     assert.equal(existsSync(join(perSpawnConfigDir, 'mcp_config.json')), true);
 
-    // Durable home must NEVER contain mcp_config.json!
+    // The persistent config locations must stay untouched.
     assert.equal(dump.geminiHasMcpConfig, false);
     assert.equal(existsSync(join(expectedDurableHome, 'mcp_config.json')), false);
     assert.equal(existsSync(join(expectedDurableHome, 'antigravity', 'mcp_config.json')), false);
@@ -909,6 +916,70 @@ test('fails closed and kills child when doorstop.log is missing 17th mod [OK], h
     } finally {
       stage.cleanup();
     }
+  }
+});
+
+test('early exit keeps an unterminated stderr diagnostic and redacts secrets', async () => {
+  const stage = createValidStage();
+  try {
+    writeFileSync(stage.fakeScriptPath, "process.stderr.write('fatal: bad config Bearer hidden'); process.exitCode = 1;");
+    await assert.rejects(startLanguageServer({
+      config: { command: stage.commandPath },
+      mcpUrl: 'http://127.0.0.1:45678/mcp',
+      mcpToken: 'test-mcp',
+      env: createIsolatedEnv(stage),
+      maxAttempts: 1,
+      spawnImpl: createFakeSpawn(stage.fakeScriptPath),
+    }), /fatal: bad config Bearer \[REDACTED\]/);
+  } finally {
+    stage.cleanup();
+  }
+});
+
+test('cleanup rejects a replaced config directory and releases the owner lock', async () => {
+  const stage = createValidStage();
+  let handle;
+  try {
+    const dumpPath = join(stage.root, 'dump.json');
+    handle = await startLanguageServer({
+      config: { command: stage.commandPath },
+      mcpUrl: 'http://127.0.0.1:45678/mcp',
+      mcpToken: 'test-mcp',
+      env: createIsolatedEnv(stage),
+      spawnImpl: createFakeSpawn(stage.fakeScriptPath, { FAKE_DUMP_PATH: dumpPath, FAKE_MODS_DIR: stage.modsDir }),
+    });
+    const { configDir, geminiDir } = JSON.parse(readFileSync(dumpPath, 'utf8'));
+    const otherConfig = join(stage.dummyDir, 'mcp_config.json');
+    writeFileSync(otherConfig, 'untouched');
+    rmSync(configDir, { recursive: true });
+    createDirSymlink(stage.dummyDir, configDir);
+    await handle.dispose();
+    assert.equal(readFileSync(otherConfig, 'utf8'), 'untouched');
+    assert.equal(existsSync(join(geminiDir, 'owner.lock')), false);
+  } finally {
+    await handle?.dispose();
+    stage.cleanup();
+  }
+});
+
+test('readiness timeout preserves the probe error and redacted fatal line despite a long stack', async () => {
+  const stage = createValidStage();
+  try {
+    await assert.rejects(startLanguageServer({
+      config: { command: stage.commandPath, startupTimeoutMs: 1_500 },
+      mcpUrl: 'http://127.0.0.1:45678/mcp',
+      mcpToken: 'test-mcp',
+      env: createIsolatedEnv(stage),
+      spawnImpl: createFakeSpawn(stage.fakeScriptPath, { FAKE_AUTH_ERROR: '1' }, []),
+    }), (err) => {
+      assert.equal(err.code, 'unavailable');
+      assert.match(err.message, /auth still starting/);
+      assert.match(err.message, /bad config \[REDACTED\] Bearer \[REDACTED\]/);
+      assert.doesNotMatch(err.message, /fake-token/);
+      return true;
+    });
+  } finally {
+    stage.cleanup();
   }
 });
 

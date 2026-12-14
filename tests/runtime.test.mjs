@@ -3528,6 +3528,24 @@ int main(void) {
     }
   });
 
+  it('reports unreadable session state once without printing its contents or failing startup', async (t) => {
+    const home = makeTempDir('pi-agy-diagnostics-');
+    const { runtime } = createTestRuntime({ isolatedHome: home }, { persistentHomeDir: home });
+    const log = t.mock.method(console, 'error', () => {});
+    try {
+      writeFileSync(join(home, 'sessions.json'), 'private-prompt-content');
+      await runtime.listModels();
+      await runtime.resetSession('missing');
+      assert.equal(log.mock.callCount(), 1);
+      const [line] = log.mock.calls[0].arguments;
+      assert.match(line, /sessions\.json.*SyntaxError/);
+      assert.doesNotMatch(line, /private/);
+    } finally {
+      await runtime.dispose();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it('21. awaits in-flight start in dispose(), handles BOM & corrupt sessions.json, notifies onModelsChanged, and manages L3 quota pill & persisted display mode', async () => {
     // 21a. dispose() awaits in-flight #startPromise and disposes late-resolving ServerHandle
     let releaseStart;

@@ -19,7 +19,7 @@ import type {
   ConnectClient,
   ConnectStreamOptions,
 } from './connect-client.ts';
-import { DEFAULT_CONFIG, LgsvrError, redactSecrets } from './types.ts';
+import { DEFAULT_CONFIG, LgsvrError, redactSecrets, reportError } from './types.ts';
 import type {
   ActiveTurnHandle,
   CascadeMediaItem,
@@ -1794,7 +1794,7 @@ export class TurnCoordinator implements ActiveTurnHandle {
     if (this.#streamGenerator !== null) {
       const gen = this.#streamGenerator;
       this.#streamGenerator = null;
-      void Promise.resolve(gen.return()).catch(() => undefined);
+      void Promise.resolve(gen.return()).catch((err) => reportError('turn: close stream', err));
     }
   }
 
@@ -1828,12 +1828,11 @@ export class TurnCoordinator implements ActiveTurnHandle {
             { timeoutMs: this.#cancelTimeoutMs, signal: rpcAbort.signal },
           );
         })
-        .then(() => undefined)
-        .catch(() => undefined);
+        .then(() => undefined);
 
       await Promise.race([rpcPromise, timeoutPromise, abortPromise]);
-    } catch {
-      // Best-effort: swallow all errors.
+    } catch (err) {
+      if (!rpcAbort.signal.aborted) reportError('turn: CancelCascadeInvocation', err);
     } finally {
       if (this.#cancelRpcAbortController === rpcAbort) {
         this.#cancelRpcAbortController = null;

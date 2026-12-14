@@ -12,17 +12,19 @@
 // Error Taxonomy
 // ---------------------------------------------------------------------------
 
-export type LgsvrErrorCode =
-  | 'unauthenticated'
-  | 'invalid_argument'
-  | 'failed_precondition'
-  | 'resource_exhausted'
-  | 'unavailable'
-  | 'canceled'
-  | 'internal'
-  | 'doorstop_misconfigured'
-  | 'protocol_error'
-  | 'unknown';
+const LGSVR_ERROR_CODES = [
+  'unauthenticated',
+  'invalid_argument',
+  'failed_precondition',
+  'resource_exhausted',
+  'unavailable',
+  'canceled',
+  'internal',
+  'doorstop_misconfigured',
+  'protocol_error',
+  'unknown',
+] as const;
+export type LgsvrErrorCode = (typeof LGSVR_ERROR_CODES)[number];
 
 export interface LgsvrErrorOptions {
   httpStatus?: number;
@@ -79,6 +81,39 @@ export function redactSecrets(input: string, extraSecrets?: readonly string[]): 
     '"$1":"[REDACTED]"',
   );
   return out;
+}
+
+const SYSTEM_ERROR_CODES = new Set([
+  'EACCES', 'EPERM', 'EBUSY', 'EEXIST', 'ENOENT', 'EISDIR', 'ENOTDIR', 'ENOTEMPTY', 'ELOOP',
+  'ENOSPC', 'EMFILE', 'EIO', 'EROFS', 'EPIPE', 'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT',
+]);
+const SYSTEM_CALLS = new Set([
+  'open', 'read', 'write', 'rename', 'unlink', 'chmod', 'mkdir', 'rmdir', 'stat', 'lstat',
+  'close', 'connect', 'spawn', 'kill',
+]);
+
+/** Use a static operation label. Even Error.message can contain entire RPC or JSON payloads. */
+export function reportError(scope: string, error: unknown): void {
+  try {
+    let detail = 'unknown error';
+    if (error instanceof LgsvrError) {
+      const { code, httpStatus } = error;
+      if (code === 'canceled') return;
+      detail = LGSVR_ERROR_CODES.includes(code) ? 'LgsvrError ' + code : 'LgsvrError';
+      if (httpStatus !== undefined && Number.isInteger(httpStatus) && httpStatus >= 100 && httpStatus <= 599) {
+        detail += ' HTTP ' + httpStatus;
+      }
+    } else if (error instanceof Error) {
+      const { name, code, syscall } = error as NodeJS.ErrnoException;
+      if (name === 'AbortError' || code === 'ABORT_ERR') return;
+      detail = ['TypeError', 'SyntaxError', 'RangeError', 'ReferenceError'].includes(name) ? name : 'Error';
+      if (code && SYSTEM_ERROR_CODES.has(code)) detail += ' ' + code;
+      if (syscall && SYSTEM_CALLS.has(syscall)) detail += ' ' + syscall;
+    }
+    console.error(`[pi-agy-lgsvr] ${redactSecrets(scope)}: ${detail}`);
+  } catch {
+    // A hostile thrown value or broken stderr must not interrupt recovery.
+  }
 }
 
 // ---------------------------------------------------------------------------

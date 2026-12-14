@@ -28,7 +28,7 @@ import {
 } from 'node:fs';
 import * as net from 'node:net';
 import { homedir, tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { ConnectClient } from './connect-client.ts';
 import {
   assertDoorstopLogApplied,
@@ -41,6 +41,7 @@ import {
   isPlainRecord,
   LgsvrError,
   redactSecrets,
+  reportError,
   resolveConfig,
 } from './types.ts';
 import type { LgsvrConfig, LgsvrConfigInput, ServerHandle } from './types.ts';
@@ -287,14 +288,20 @@ function readLockFilePid(lockPath: string): number | undefined {
   let rawText: string;
   try {
     rawText = readFileSync(lockPath, 'utf8');
-  } catch {
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      reportError('server: read owner lock', err);
+    }
     return undefined;
   }
 
+  // A competing owner may have created the file but not yet written its PID.
+  if (!rawText.trim()) return undefined;
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawText);
-  } catch {
+  } catch (err) {
+    reportError('server: parse owner lock', err);
     return undefined;
   }
 
@@ -345,13 +352,14 @@ function tryCreateExclusiveLockFile(
   } catch (err) {
     try {
       closeSync(fd);
-    } catch {
-      // Ignore close error.
+    } catch (err) {
+      reportError('server: close lock', err);
     }
     try {
+      assertSafePathNoSymlinks(lockPath, label);
       unlinkSync(lockPath);
-    } catch {
-      // Ignore cleanup error.
+    } catch (err) {
+      reportError('server: remove failed lock', err);
     }
     const message = err instanceof Error ? err.message : String(err);
     throw new LgsvrError(
@@ -365,8 +373,8 @@ function tryCreateExclusiveLockFile(
   if (process.platform !== 'win32') {
     try {
       chmodSync(lockPath, 0o600);
-    } catch {
-      // Best-effort permission tightening.
+    } catch (err) {
+      reportError('server: set lock permissions', err);
     }
   }
   return 'acquired';
@@ -375,6 +383,7 @@ function tryCreateExclusiveLockFile(
 function unlinkWithWindowsRetry(filePath: string, label: string): 'ok' | 'busy' {
   for (let attempt = 1; attempt <= RECLAIM_MAX_ATTEMPTS; attempt++) {
     try {
+      assertSafePathNoSymlinks(filePath, label);
       unlinkSync(filePath);
       return 'ok';
     } catch (err) {
@@ -406,8 +415,8 @@ function safeUnlinkRegularFile(filePath: string): void {
     if (st !== undefined && !st.isSymbolicLink() && st.isFile()) {
       unlinkWithWindowsRetry(filePath, 'owner.lock.reclaim');
     }
-  } catch {
-    // Best-effort cleanup.
+  } catch (err) {
+    reportError('server: clean up lock', err);
   }
 }
 
@@ -568,8 +577,8 @@ function acquireOwnerLockOrFallback(params: {
   if (process.platform !== 'win32') {
     try {
       chmodSync(ephemeralHome, 0o700);
-    } catch {
-      // Best-effort permission tightening.
+    } catch (err) {
+      reportError('server: set ephemeral home permissions', err);
     }
   }
   mkdirSync(join(ephemeralHome, 'antigravity'), { recursive: true, mode: 0o700 });
@@ -615,12 +624,13 @@ function prepareSpawnIsolation(params: {
 
   let perSpawnConfigDir: string | undefined;
   try {
-    perSpawnConfigDir = mkdtempSync(join(realTmpRoot, 'pi-agy-lgsvr-cfg-'));
+    perSpawnConfigDir = mkdtempSync(join(homeLock.geminiDir, 'pi-agy-lgsvr-cfg-'));
+    assertSafeExistingDir(perSpawnConfigDir, 'per-spawn config directory');
     if (process.platform !== 'win32') {
       try {
         chmodSync(perSpawnConfigDir, 0o700);
-      } catch {
-        // Best-effort permission tightening.
+      } catch (err) {
+        reportError('server: set config directory permissions', err);
       }
     }
 
@@ -640,15 +650,17 @@ function prepareSpawnIsolation(params: {
       2,
     );
 
+    assertSafePathNoSymlinks(mcpConfigPath, 'MCP config');
     writeFileSync(mcpConfigPath, `${mcpConfigContent}\n`, {
+      flag: 'wx',
       encoding: 'utf8',
       mode: 0o600,
     });
     if (process.platform !== 'win32') {
       try {
         chmodSync(mcpConfigPath, 0o600);
-      } catch {
-        // Best-effort permission tightening.
+      } catch (err) {
+        reportError('server: set MCP config permissions', err);
       }
     }
 
@@ -660,74 +672,64 @@ function prepareSpawnIsolation(params: {
   } catch (err) {
     if (perSpawnConfigDir !== undefined) {
       try {
+        assertSafeExistingOrMissingDir(perSpawnConfigDir, 'per-spawn config directory');
         rmSync(perSpawnConfigDir, { recursive: true, force: true });
-      } catch {
-        // Best-effort cleanup.
+      } catch (err) {
+        reportError('server: remove failed config directory', err);
       }
     }
-    if (homeLock.ownedLockPath !== undefined) {
-      try {
-        const st = lstatSync(homeLock.ownedLockPath, { throwIfNoEntry: false });
-        if (st !== undefined && !st.isSymbolicLink() && st.isFile()) {
-          unlinkSync(homeLock.ownedLockPath);
-        }
-      } catch {
-        // Best-effort cleanup.
-      }
-    }
-    if (homeLock.ownsGeminiDir) {
-      try {
-        rmSync(homeLock.geminiDir, { recursive: true, force: true });
-      } catch {
-        // Best-effort cleanup.
-      }
-    }
+    releaseHomeSync(homeLock);
     throw err;
   }
 }
 
 function cleanupSpawnIsolationSync(setup: SpawnIsolationSetup): void {
   try {
+    assertSafeExistingOrMissingDir(setup.perSpawnConfigDir, 'per-spawn config directory');
     const mcpSt = lstatSync(setup.mcpConfigPath, { throwIfNoEntry: false });
-    if (mcpSt !== undefined && !mcpSt.isSymbolicLink() && mcpSt.isFile()) {
+    if (mcpSt !== undefined && !mcpSt.isSymbolicLink() && mcpSt.isFile() && mcpSt.nlink === 1) {
       try {
         writeFileSync(setup.mcpConfigPath, '{}\n', 'utf8');
-      } catch {
-        // Best-effort overwrite before removal.
+      } catch (err) {
+        reportError('server: clear MCP config', err);
       }
     }
-  } catch {
-    // Best-effort cleanup.
+  } catch (err) {
+    reportError('server: inspect MCP config', err);
   }
 
   try {
-    const cfgSt = lstatSync(setup.perSpawnConfigDir, { throwIfNoEntry: false });
-    if (cfgSt !== undefined && !cfgSt.isSymbolicLink()) {
-      rmSync(setup.perSpawnConfigDir, { recursive: true, force: true });
-    }
-  } catch {
-    // Best-effort cleanup.
+    assertSafeExistingOrMissingDir(setup.perSpawnConfigDir, 'per-spawn config directory');
+    rmSync(setup.perSpawnConfigDir, { recursive: true, force: true });
+  } catch (err) {
+    reportError('server: remove config directory', err);
   }
 
+  releaseHomeSync(setup);
+}
+
+function releaseHomeSync(setup: ReturnType<typeof acquireOwnerLockOrFallback>): void {
   if (setup.ownedLockPath !== undefined) {
     try {
+      assertSafePathNoSymlinks(setup.ownedLockPath, 'owner lock');
       const lockSt = lstatSync(setup.ownedLockPath, { throwIfNoEntry: false });
       if (lockSt !== undefined && !lockSt.isSymbolicLink() && lockSt.isFile()) {
         unlinkSync(setup.ownedLockPath);
       }
-    } catch {
-      // Best-effort unlock.
+    } catch (err) {
+      reportError('server: release owner lock', err);
     }
   }
 
   if (setup.ownsGeminiDir) {
     try {
+      assertSafePathNoSymlinks(setup.geminiDir, 'ephemeral home');
       const homeSt = lstatSync(setup.geminiDir, { throwIfNoEntry: false });
       if (homeSt !== undefined && !homeSt.isSymbolicLink()) {
         rmSync(setup.geminiDir, { recursive: true, force: true });
       }
-    } catch {
-      // Best-effort ephemeral home removal.
+    } catch (err) {
+      reportError('server: remove ephemeral home', err);
     }
   }
 }
@@ -783,7 +785,7 @@ export function buildLanguageServerArgs(params: {
     '--gemini_dir',
     params.geminiDir,
     '--config_dir',
-    params.configDir,
+    basename(params.configDir),
     '--app_data_dir',
     'antigravity',
     '--cloud_code_endpoint',
@@ -878,7 +880,8 @@ function runForceTaskkill(pid: number, timeoutMs: number): Promise<boolean> {
         stdio: 'ignore',
         windowsHide: true,
       });
-    } catch {
+    } catch (err) {
+      reportKillError('server: start taskkill', err);
       resolveKill(false);
       return;
     }
@@ -895,14 +898,17 @@ function runForceTaskkill(pid: number, timeoutMs: number): Promise<boolean> {
     const timer = setTimeout(() => {
       try {
         killer.kill('SIGKILL');
-      } catch {
-        // Ignore.
+      } catch (err) {
+        reportKillError('server: stop taskkill', err);
       }
       finish(false);
     }, Math.max(200, timeoutMs));
     timer.unref();
 
-    killer.once('error', () => finish(false));
+    killer.once('error', (err) => {
+      reportKillError('server: run taskkill', err);
+      finish(false);
+    });
     killer.once('exit', (code) => finish(code === 0));
   });
 }
@@ -915,20 +921,21 @@ function terminateProcessTreeSync(child: ChildProcess | null): void {
   if (pid !== undefined && pid > 0) {
     if (process.platform === 'win32') {
       try {
-        spawnSync('taskkill', ['/T', '/F', '/PID', String(pid)], {
+        const result = spawnSync('taskkill', ['/T', '/F', '/PID', String(pid)], {
           stdio: 'ignore',
           windowsHide: true,
           timeout: 2_000,
         });
-      } catch {
-        // Best-effort synchronous tree kill.
+        if (result.error) reportKillError('server: terminate child tree', result.error);
+      } catch (err) {
+        reportKillError('server: terminate child tree', err);
       }
       try {
         if (isChildAlive(child)) {
           child.kill('SIGKILL');
         }
-      } catch {
-        // Ignore.
+      } catch (err) {
+        reportKillError('server: kill child', err);
       }
       return;
     }
@@ -936,15 +943,15 @@ function terminateProcessTreeSync(child: ChildProcess | null): void {
     try {
       process.kill(-pid, 'SIGKILL');
       return;
-    } catch {
-      // Fall back to direct child SIGKILL.
+    } catch (err) {
+      reportKillError('server: kill process group', err);
     }
   }
 
   try {
     child.kill('SIGKILL');
-  } catch {
-    // Ignore.
+  } catch (err) {
+    reportKillError('server: kill child', err);
   }
 }
 
@@ -960,8 +967,8 @@ async function terminateProcessTree(child: ChildProcess, shutdownTimeoutMs: numb
   if (pid === undefined || pid <= 0) {
     try {
       child.kill('SIGKILL');
-    } catch {
-      // Ignore.
+    } catch (err) {
+      reportKillError('server: stop child', err);
     }
     return;
   }
@@ -973,8 +980,8 @@ async function terminateProcessTree(child: ChildProcess, shutdownTimeoutMs: numb
     }
     try {
       child.kill('SIGKILL');
-    } catch {
-      // Ignore.
+    } catch (err) {
+      reportKillError('server: force stop child', err);
     }
     await waitForChildExit(child, 500);
     return;
@@ -983,11 +990,12 @@ async function terminateProcessTree(child: ChildProcess, shutdownTimeoutMs: numb
   // POSIX: signal the detached process group (-pid), falling back to child.kill.
   try {
     process.kill(-pid, 'SIGTERM');
-  } catch {
+  } catch (err) {
+    reportKillError('server: terminate process group', err);
     try {
       child.kill('SIGTERM');
-    } catch {
-      // Ignore.
+    } catch (err) {
+      reportKillError('server: terminate child', err);
     }
   }
 
@@ -997,11 +1005,12 @@ async function terminateProcessTree(child: ChildProcess, shutdownTimeoutMs: numb
 
   try {
     process.kill(-pid, 'SIGKILL');
-  } catch {
+  } catch (err) {
+    reportKillError('server: kill process group', err);
     try {
       child.kill('SIGKILL');
-    } catch {
-      // Ignore.
+    } catch (err) {
+      reportKillError('server: kill child', err);
     }
   }
   await waitForChildExit(child, 500);
@@ -1024,13 +1033,8 @@ function sleepInterruptible(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-function appendTail(current: string, chunk: Buffer | string): string {
-  const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-  const combined = current + text;
-  if (combined.length <= MAX_DIAGNOSTIC_BYTES) {
-    return combined;
-  }
-  return combined.slice(combined.length - MAX_DIAGNOSTIC_BYTES);
+function reportKillError(scope: string, err: unknown): void {
+  if ((err as NodeJS.ErrnoException | null)?.code !== 'ESRCH') reportError(scope, err);
 }
 
 async function launchSingleAttempt(params: {
@@ -1101,12 +1105,46 @@ async function launchSingleAttempt(params: {
 
   onChildSpawned(child);
 
-  let diagnosticTail = '';
-  const onData = (chunk: Buffer | string): void => {
-    diagnosticTail = appendTail(diagnosticTail, chunk);
+  // A Go fatal line can precede a stack dump much larger than the diagnostic budget.
+  let fatal = '';
+  let lastError = '';
+  let lastProbe = '';
+  let lastLine = '';
+  function captureLine(line: string): void {
+    if (!line || line === 'ERROR: logging before google.Init:') return;
+    lastLine = redactSecrets(line, secretsToRedact).slice(0, 1024);
+    if (/\bF\d{4} |\bfatal(?: error)?:|Language server failed/i.test(line)) fatal = lastLine;
+    else if (/\bE\d{4} |\berror:|failed/i.test(line)) lastError = lastLine;
+  }
+  function captureStream() {
+    let pending = '';
+    let oversized = false;
+    const onData = (chunk: Buffer | string): void => {
+      const lines = chunk.toString().split('\n');
+      for (const [index, part] of lines.entries()) {
+        if (pending.length + part.length > MAX_DIAGNOSTIC_BYTES) oversized = true;
+        if (!oversized) pending += part;
+        if (index < lines.length - 1) {
+          if (!oversized) captureLine(pending.trim());
+          pending = '';
+          oversized = false;
+        }
+      }
+    };
+    const flush = (): void => {
+      if (!oversized) captureLine(pending.trim());
+    };
+    return { onData, flush };
+  }
+  const stdout = captureStream();
+  const stderr = captureStream();
+  const diagnostic = (): string => {
+    stdout.flush();
+    stderr.flush();
+    return fatal || lastError || lastLine;
   };
-  child.stdout?.on('data', onData);
-  child.stderr?.on('data', onData);
+  child.stdout?.on('data', stdout.onData);
+  child.stderr?.on('data', stderr.onData);
 
   const probeAbort = new AbortController();
   const childState: {
@@ -1131,7 +1169,7 @@ async function launchSingleAttempt(params: {
     childState.exited = true;
     childState.exitCode = code;
     childState.exitSignal = sig;
-    probeAbort.abort(new EarlyChildExitError(code, sig, diagnosticTail));
+    probeAbort.abort(new EarlyChildExitError(code, sig, diagnostic()));
   };
 
   const onCallerAbort = (): void => {
@@ -1168,7 +1206,7 @@ async function launchSingleAttempt(params: {
       throw new EarlyChildExitError(
         childState.exited ? childState.exitCode : child.exitCode,
         childState.exited ? childState.exitSignal : child.signalCode,
-        redactSecrets(diagnosticTail.trim(), secretsToRedact),
+        diagnostic(),
       );
     }
   };
@@ -1198,7 +1236,8 @@ async function launchSingleAttempt(params: {
         throw new LgsvrError(
           'unavailable',
           redactSecrets(
-            `Language server failed to become ready within ${config.startupTimeoutMs}ms`,
+            [`Language server failed to become ready within ${config.startupTimeoutMs}ms`, lastProbe, diagnostic()]
+              .filter(Boolean).join('; '),
             secretsToRedact,
           ),
           { retryable: true },
@@ -1232,6 +1271,7 @@ async function launchSingleAttempt(params: {
         if (err instanceof LgsvrError && err.code === 'unauthenticated') {
           throw err;
         }
+        lastProbe = redactSecrets(err instanceof Error ? err.message : String(err), secretsToRedact).slice(0, 512);
         const sleepMs = Math.min(pollIntervalMs, Math.max(0, deadline - Date.now()));
         if (sleepMs > 0) {
           await sleepInterruptible(sleepMs, probeAbort.signal);
@@ -1255,8 +1295,8 @@ async function launchSingleAttempt(params: {
 
     // Startup succeeded: detach startup-only listeners and keep draining stdio safely.
     cleanupStartupListeners();
-    child.stdout?.off('data', onData);
-    child.stderr?.off('data', onData);
+    child.stdout?.off('data', stdout.onData);
+    child.stderr?.off('data', stderr.onData);
     child.stdout?.resume();
     child.stderr?.resume();
 
@@ -1439,8 +1479,8 @@ export async function startLanguageServer(
       for (const listener of [...exitListeners]) {
         try {
           listener(code, sig);
-        } catch {
-          // Never allow a listener exception to crash the process.
+        } catch (err) {
+          reportError('server: notify exit listener', err);
         }
       }
     } finally {
@@ -1453,8 +1493,8 @@ export async function startLanguageServer(
     handleUnexpectedExit(child.exitCode, child.signalCode);
   }
   // Prevent unhandled 'error' event on child after startup.
-  child.on('error', () => {
-    // Exit handler covers unexpected termination.
+  child.on('error', (err) => {
+    reportError('server: child process', err);
   });
 
   return {
@@ -1474,8 +1514,8 @@ export async function startLanguageServer(
           if (!disposing && exitListeners.has(cb)) {
             try {
               cb(recorded.code, recorded.signal);
-            } catch {
-              // Ignore listener errors.
+            } catch (err) {
+              reportError('server: notify late exit listener', err);
             }
           }
         });

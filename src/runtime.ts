@@ -45,6 +45,7 @@ import {
   isPlainRecord,
   LgsvrError,
   redactSecrets,
+  reportError,
   resolveConfig,
   THINKING_LEVEL_ORDER,
 } from './types.ts';
@@ -1299,6 +1300,25 @@ function cloneSessionSnapshot(session: CascadeSession): CascadeSession {
   return hydrated;
 }
 
+// Missing or divergent history is a normal signal to try the next recovery step.
+function reportRecoveryFailure(scope: string, err: unknown): void {
+  if (err instanceof LgsvrError && (err.httpStatus === 404 || err.httpStatus === 412)) return;
+  reportError(scope, err);
+}
+
+function reportCancelFailure(err: unknown): void {
+  reportError('runtime: cancel turn', err);
+}
+
+function reportBridgeCloseFailure(err: unknown): void {
+  reportError('runtime: close MCP bridge', err);
+}
+
+function reportDeleteFailure(err: unknown): void {
+  if (err instanceof LgsvrError && err.httpStatus === 404) return;
+  reportError('runtime: DeleteCascadeTrajectory', err);
+}
+
 function sleepSyncBrief(ms: number): void {
   try {
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -1469,8 +1489,8 @@ export class LgsvrRuntime {
             }
           }
         }
-      } catch {
-        // Ignore unreadable/corrupt preference file; fall back to default.
+      } catch (err) {
+        reportError('runtime: read quota-display.json', err);
       }
     }
     return this.#quotaDisplayMode ?? 'remaining';
@@ -1514,8 +1534,8 @@ export class LgsvrRuntime {
       if (process.platform !== 'win32') {
         try {
           chmodSync(tmpPath, 0o600);
-        } catch {
-          // Best-effort permission tightening.
+        } catch (err) {
+          reportError('runtime: chmod quota-display.json temp file', err);
         }
       }
       for (let retry = 0; ; retry++) {
@@ -1543,8 +1563,8 @@ export class LgsvrRuntime {
       if (existsSync(tmpPath)) {
         try {
           unlinkSync(tmpPath);
-        } catch {
-          // Best-effort temp file cleanup.
+        } catch (err) {
+          reportError('runtime: remove quota-display.json temp file', err);
         }
       }
     }
@@ -1579,7 +1599,7 @@ export class LgsvrRuntime {
       // Pre-cancel any currently streaming turn on this sessionId so an active SSE consumer wakes up and releases the session lock
       const inFlight = this.#sessions.get(sessionId);
       if (inFlight?.activeTurn !== null && inFlight?.activeTurn !== undefined) {
-        void inFlight.activeTurn.cancel().catch(() => undefined);
+        void inFlight.activeTurn.cancel().catch(reportCancelFailure);
       }
 
       let release: () => void;
@@ -2041,6 +2061,7 @@ export class LgsvrRuntime {
                   cause: request.signal?.reason ?? err,
                 });
               }
+              reportRecoveryFailure('runtime: revert cascade', err);
               // Fall through to Step 5 (ForkConversation, including self-fork)
             }
           }
@@ -2145,7 +2166,7 @@ export class LgsvrRuntime {
               if (supersededCascadeId !== null) {
                 void host.client
                   .deleteCascadeTrajectory({ cascadeId: supersededCascadeId })
-                  .catch(() => undefined);
+                  .catch(reportDeleteFailure);
               }
 
               targetCascadeId = forkedSession.cascadeId;
@@ -2165,6 +2186,7 @@ export class LgsvrRuntime {
                   cause: request.signal?.reason ?? err,
                 });
               }
+              reportRecoveryFailure('runtime: fork conversation', err);
               // Try next verified fork candidate before falling back to Step 6
             }
           }
@@ -2245,7 +2267,7 @@ export class LgsvrRuntime {
             if (supersededCascadeId !== null) {
               void host.client
                 .deleteCascadeTrajectory({ cascadeId: supersededCascadeId })
-                .catch(() => undefined);
+                .catch(reportDeleteFailure);
             }
           } else {
             ephemeralCascadeId = targetCascadeId;
@@ -2380,7 +2402,7 @@ export class LgsvrRuntime {
           if (deleteCid !== null && this.#client !== null) {
             await this.#client
               .deleteCascadeTrajectory({ cascadeId: deleteCid })
-              .catch(() => undefined);
+              .catch(reportDeleteFailure);
           }
         }
       }
@@ -2485,7 +2507,7 @@ export class LgsvrRuntime {
           maxBodyBytes: this.#config.maxMcpBodyBytes,
         });
         if (this.#disposed) {
-          await createdBridge.close().catch(() => undefined);
+          await createdBridge.close().catch(reportBridgeCloseFailure);
           throw new LgsvrError('canceled', 'LgsvrRuntime disposed during startup', {
             retryable: false,
           });
@@ -2508,11 +2530,11 @@ export class LgsvrRuntime {
       }
 
       if (this.#disposed) {
-        await serverHandle.dispose().catch(() => undefined);
+        await serverHandle.dispose().catch((err) => reportError('runtime: dispose server', err));
         const bridge = this.#mcpBridge;
         this.#mcpBridge = null;
         if (bridge !== null) {
-          await bridge.close().catch(() => undefined);
+          await bridge.close().catch(reportBridgeCloseFailure);
         }
         throw new LgsvrError('canceled', 'LgsvrRuntime disposed during startup', {
           retryable: false,
@@ -2547,7 +2569,7 @@ export class LgsvrRuntime {
       if (this.#disposed && this.#mcpBridge !== null) {
         const bridge = this.#mcpBridge;
         this.#mcpBridge = null;
-        await bridge.close().catch(() => undefined);
+        await bridge.close().catch(reportBridgeCloseFailure);
       }
       throw err;
     } finally {
@@ -2666,8 +2688,8 @@ export class LgsvrRuntime {
     if (persistDirty) {
       try {
         this.#persistSessionsSync();
-      } catch {
-        // Best-effort persistence on shutdown.
+      } catch (err) {
+        reportError('runtime: save sessions.json on shutdown', err);
       }
     }
 
@@ -2676,7 +2698,7 @@ export class LgsvrRuntime {
     await Promise.all([
       ...ephTurns.map(async (turn) => {
         this.#mcpBridge?.unregisterCascadeHandler(turn.cascadeId);
-        await turn.cancel().catch(() => undefined);
+        await turn.cancel().catch(reportCancelFailure);
       }),
       ...sessions.map(async (session) => {
         if (session.cascadeId.length > 0) {
@@ -2685,7 +2707,7 @@ export class LgsvrRuntime {
         const turn = session.activeTurn;
         session.activeTurn = null;
         if (turn !== null) {
-          await turn.cancel().catch(() => undefined);
+          await turn.cancel().catch(reportCancelFailure);
         }
       }),
     ]);
@@ -2708,10 +2730,10 @@ export class LgsvrRuntime {
     this.#catalogCache.invalidate();
 
     if (serverHandle !== null) {
-      await serverHandle.dispose().catch(() => undefined);
+      await serverHandle.dispose().catch((err) => reportError('runtime: dispose server', err));
     }
     if (mcpBridge !== null) {
-      await mcpBridge.close().catch(() => undefined);
+      await mcpBridge.close().catch(reportBridgeCloseFailure);
     }
   }
 
@@ -2724,7 +2746,7 @@ export class LgsvrRuntime {
       Math.max(IDLE_SWEEP_MIN_INTERVAL_MS, Math.floor(this.#config.idleSessionTtlMs / 2)),
     );
     this.#idleSweepTimer = setInterval(() => {
-      void this.sweepIdleSessions().catch(() => undefined);
+      void this.sweepIdleSessions().catch((err) => reportError('runtime: sweep idle sessions', err));
     }, intervalMs);
     this.#idleSweepTimer.unref();
   }
@@ -3128,12 +3150,14 @@ export class LgsvrRuntime {
     try {
       const rawText = readFileSync(sessionsPath, 'utf8').replace(/^\uFEFF/, '');
       parsed = JSON.parse(rawText);
-    } catch {
+    } catch (err) {
+      reportError('runtime: read sessions.json', err);
       this.#sessionsLoadCorruptedHomeDir = homeDir;
       return;
     }
 
     if (!isPlainRecord(parsed) || parsed['version'] !== 1 || !Array.isArray(parsed['sessions'])) {
+      reportError('runtime: invalid sessions.json format or version', new SyntaxError());
       this.#sessionsLoadCorruptedHomeDir = homeDir;
       return;
     }
@@ -3258,8 +3282,8 @@ export class LgsvrRuntime {
       if (process.platform !== 'win32') {
         try {
           chmodSync(tmpPath, 0o600);
-        } catch {
-          // Best-effort permission tightening.
+        } catch (err) {
+          reportError('runtime: chmod sessions.json temp file', err);
         }
       }
 
@@ -3291,8 +3315,8 @@ export class LgsvrRuntime {
       if (existsSync(tmpPath)) {
         try {
           unlinkSync(tmpPath);
-        } catch {
-          // Best-effort temp file cleanup.
+        } catch (err) {
+          reportError('runtime: remove sessions.json temp file', err);
         }
       }
     }
@@ -3433,6 +3457,7 @@ export class LgsvrRuntime {
           cause: signal?.reason ?? err,
         });
       }
+      reportRecoveryFailure('runtime: verify cascade', err);
       working.cascadeId = '';
       working.turnAnchors = [];
       working.lastStepCount = 0;
@@ -3506,7 +3531,7 @@ export class LgsvrRuntime {
       if (res.staleCascadeIdToDelete !== null) {
         void host.client
           .deleteCascadeTrajectory({ cascadeId: res.staleCascadeIdToDelete })
-          .catch(() => undefined);
+          .catch(reportDeleteFailure);
       }
       return false;
     }
@@ -3668,7 +3693,7 @@ export class LgsvrRuntime {
             if (res.staleCascadeIdToDelete !== null) {
               void host.client
                 .deleteCascadeTrajectory({ cascadeId: res.staleCascadeIdToDelete })
-                .catch(() => undefined);
+                .catch(reportDeleteFailure);
             }
           }
         }
@@ -3723,8 +3748,8 @@ export class LgsvrRuntime {
       for (const listener of [...this.#modelsChangedListeners]) {
         try {
           listener(snapshot);
-        } catch {
-          // Isolate subscriber errors from runtime catalog fetch.
+        } catch (err) {
+          reportError('runtime: notify model listener', err);
         }
       }
     }
@@ -4049,7 +4074,7 @@ export class LgsvrRuntime {
       this.#mcpBridge?.unregisterCascadeHandler(session.cascadeId);
     }
     if (turn !== null) {
-      await turn.cancel().catch(() => undefined);
+      await turn.cancel().catch(reportCancelFailure);
     }
     const cascadeId = session.cascadeId.length > 0 ? session.cascadeId : null;
     session.cascadeId = '';
@@ -4064,7 +4089,7 @@ export class LgsvrRuntime {
     const unique = Array.from(new Set(cascadeIds.filter((id) => id.length > 0)));
     await Promise.all(
       unique.map((cascadeId) =>
-        client.deleteCascadeTrajectory({ cascadeId }).catch(() => undefined),
+        client.deleteCascadeTrajectory({ cascadeId }).catch(reportDeleteFailure),
       ),
     );
   }

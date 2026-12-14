@@ -8,6 +8,7 @@ import {
   isPlainRecord,
   LgsvrError,
   redactSecrets,
+  reportError,
   type McpBridge,
   type McpToolCallHandler,
   type PiToolDef,
@@ -559,6 +560,7 @@ export async function createMcpBridge(options?: McpBridgeOptions): Promise<McpBr
 
   const server: Server = createServer((req, res) => {
     void handleRequest(req, res).catch((err: unknown) => {
+      if (!req.aborted && !res.destroyed) reportError('MCP: handle request', err);
       const rawMessage = err instanceof Error ? err.message : String(err);
       const safeMessage = redactSecrets(rawMessage || 'Internal server error', [token]);
       if (!res.headersSent && !res.writableEnded && !res.destroyed) {

@@ -7,11 +7,27 @@ import {
   THINKING_LEVEL_ORDER,
   getEnvCaseInsensitive,
   isPlainRecord,
+  LgsvrError,
   redactSecrets,
+  reportError,
   resolveConfig,
 } from '../src/types.ts';
 
 describe('L0 types & shared helpers', () => {
+  it('reports only safe error metadata and ignores normal cancellation', (t) => {
+    const log = t.mock.method(console, 'error', () => {});
+    reportError('test', new LgsvrError('canceled', 'stop'));
+    reportError('test', new DOMException('stop', 'AbortError'));
+    reportError('test', Object.assign(new Error('private prompt'), { code: 'EACCES', syscall: 'open' }));
+    reportError('test', new LgsvrError('unavailable', 'private response', { httpStatus: 503 }));
+    reportError('test', { code: 'private', message: 'private' });
+    const lines = log.mock.calls.map(({ arguments: args }) => args.join(' '));
+    assert.equal(lines.length, 3);
+    assert.match(lines[0], /test.*EACCES.*open/);
+    assert.match(lines[1], /unavailable.*503/);
+    assert.doesNotMatch(lines.join(' '), /private/);
+  });
+
   it('exports default model limits, thinking level order, and config defaults', () => {
     assert.equal(DEFAULT_CONTEXT_WINDOW, 1_000_000);
     assert.equal(DEFAULT_MAX_OUTPUT_TOKENS, 65_536);

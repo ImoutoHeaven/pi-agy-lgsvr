@@ -44,6 +44,7 @@ import {
   THINKING_LEVEL_ORDER,
   isPlainRecord,
   redactSecrets,
+  reportError,
 } from './types.ts';
 import type {
   CascadeMediaItem,
@@ -125,7 +126,8 @@ function toJsonObject(value: unknown): JsonObject {
   try {
     const cloned: unknown = JSON.parse(JSON.stringify(value));
     return isPlainRecord(cloned) ? (cloned as JsonObject) : {};
-  } catch {
+  } catch (err) {
+    reportError('adapter: serialize tool arguments', err);
     return {};
   }
 }
@@ -137,7 +139,8 @@ function toInputSchema(parameters: unknown): Record<string, unknown> {
   try {
     const cloned: unknown = JSON.parse(JSON.stringify(parameters));
     return isPlainRecord(cloned) ? cloned : { type: 'object', properties: {} };
-  } catch {
+  } catch (err) {
+    reportError('adapter: serialize tool schema', err);
     return { type: 'object', properties: {} };
   }
 }
@@ -1033,8 +1036,8 @@ export function createStreamSimple(
         if (typeof it.return === 'function') {
           try {
             await it.return();
-          } catch {
-            // Ignore cleanup errors when closing an already-unwinding iterator.
+          } catch (err) {
+            reportError('adapter: close turn iterator', err);
           }
         }
       };
@@ -1049,7 +1052,9 @@ export function createStreamSimple(
           currentTurnRequest.sessionId.length > 0
         ) {
           sawPersistentToolUse = false;
-          await runtime.teardownSessionTurn(currentTurnRequest.sessionId).catch(() => undefined);
+          await runtime
+            .teardownSessionTurn(currentTurnRequest.sessionId)
+            .catch((err) => reportError('adapter: teardown abandoned turn', err));
         }
       };
 

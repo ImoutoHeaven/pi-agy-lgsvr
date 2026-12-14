@@ -178,9 +178,9 @@ Redundant wrappers, duplicate methods, and static placeholder catalogs are omitt
   ```
   `--headless` is omitted so `language_server.exe` authenticates through the OS keyring (`compositeTokenStorage`). `stdin` is `'ignore'`.
 - **Per-Spawn `--config_dir` (`mcp_config.json` Isolation)**:
-  - `language_server.exe` natively reads `<config_dir>/mcp_config.json` via `--config_dir <absPath>` (`fs.SetConfigDir`).
-  - `startLanguageServer` creates a fresh private `0o700` directory `perSpawnConfigDir = mkdtempSync(join(realpathSync(os.tmpdir()), 'pi-agy-lgsvr-cfg-'))` on every server launch and writes `<perSpawnConfigDir>/mcp_config.json` (`0o600`) pointing `"host"` to `{ serverUrl: mcpUrl, headers: { Authorization: "Bearer <mcpToken>" } }`.
-  - Durable `<isolatedHome>` never stores MCP Bearer tokens, and concurrent `pi` processes never overwrite or unlink each other's `mcp_config.json`.
+  - `language_server.exe` resolves a relative `--config_dir` under `--gemini_dir`. Pass only the generated directory name.
+  - Each launch creates a private `pi-agy-lgsvr-cfg-*` directory (mode `0o700`) under the locked or ephemeral Gemini home. Its `mcp_config.json` (mode `0o600`) holds the host bridge URL and bearer token.
+  - Shutdown clears the token and removes the temporary directory. A forced process kill can leave an orphan directory; subsequent launches use a fresh directory.
 - **Durable `isolatedHome` Resolution & Exclusive `<isolatedHome>/owner.lock`**:
   - Candidate durable `isolatedHome` resolves in order:
     1. `config.isolatedHome` (when non-empty; marks `explicitIsolatedHome = true`)
