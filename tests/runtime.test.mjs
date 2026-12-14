@@ -1301,7 +1301,7 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
     try {
       // 7a. Runtime 1 writes sessions.json, handles simulated server crash, and lazily recovers via pure RPC on respawn!
       const { runtime: rt1, fakes: fakes1 } = createTestRuntime(
-        { isolatedHome, maxLiveSessions: 16, idleSessionTtlMs: 40 },
+        { isolatedHome, maxLiveSessions: 16, idleSessionTtlMs: 2_000 },
         { trajectoryStore: sharedStore, persistentHomeDir: isolatedHome },
       );
 
@@ -1461,11 +1461,11 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
         assert.equal(fake2.rpcLog.filter((r) => r.method === 'StartCascade').length, 1);
 
         // Non-destructive idle sweep: evicts all 3 from memory (#sessions) WITHOUT calling DeleteCascadeTrajectory!
-        await new Promise((r) => setTimeout(r, 60));
+        assert.equal(rt1.getStatus().liveSessionCount, 3);
         const deletesBeforeSweep = fake2.rpcLog.filter(
           (r) => r.method === 'DeleteCascadeTrajectory',
         ).length;
-        const evictedCount = await rt1.sweepIdleSessions();
+        const evictedCount = await rt1.sweepIdleSessions(Date.now() + 5_000);
         assert.equal(evictedCount, 3);
         assert.equal(rt1.getStatus().liveSessionCount, 0);
         assert.equal(

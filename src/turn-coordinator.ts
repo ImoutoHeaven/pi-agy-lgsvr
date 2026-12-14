@@ -1447,7 +1447,6 @@ export class TurnCoordinator implements ActiveTurnHandle {
       }
       this.#triggerToolBatchYield();
     }, this.#microSettleMs);
-    this.#microSettleTimer.unref();
   }
 
   #clearMicroSettleTimer(): void {
@@ -1721,7 +1720,6 @@ export class TurnCoordinator implements ActiveTurnHandle {
           rpcAbort.abort();
           resolve();
         }, this.#cancelTimeoutMs);
-        timer.unref();
       });
 
       const rpcPromise = Promise.resolve()
