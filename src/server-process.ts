@@ -16,15 +16,20 @@ import {
   chmodSync,
   closeSync,
   constants,
+  fsyncSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
+  readdirSync,
   readFileSync,
+  readSync,
   realpathSync,
+  renameSync,
   rmSync,
   unlinkSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs';
 import * as net from 'node:net';
 import { homedir, tmpdir } from 'node:os';
@@ -54,8 +59,12 @@ const MAX_PERSISTENT_SLOTS = 8;
 const RECLAIM_STALE_MS = 10_000;
 const RECLAIM_MAX_ATTEMPTS = 3;
 const RECLAIM_RETRY_DELAY_MS = 15;
+const MIGRATE_CHUNK_BYTES = 256 * 1024;
+const SAFE_CASCADE_ID_RE = /^[A-Za-z0-9_-]+$/;
+const ORPHAN_CONFIG_DIR_RE = /^agy-lgsvr-cfg-/;
 const WINDOWS_TRANSIENT_FS_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
 const SLEEP_SYNC_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+let migrateSeq = 0;
 
 const STRIPPED_ENV_KEYS_UPPER = new Set([
   'GEMINI_API_KEY',
@@ -104,6 +113,7 @@ class EarlyChildExitError extends Error {
 }
 
 interface SpawnIsolationSetup {
+  readonly rootHomeDir: string;
   readonly geminiDir: string;
   readonly ownsGeminiDir: boolean;
   readonly persistentHomeDir: string | undefined;
@@ -380,11 +390,15 @@ function tryCreateExclusiveLockFile(
   return 'acquired';
 }
 
-function unlinkWithWindowsRetry(filePath: string, label: string): 'ok' | 'busy' {
+function unlinkWithWindowsRetry(
+  filePath: string,
+  label: string,
+  unlinkFn: typeof unlinkSync = unlinkSync,
+): 'ok' | 'busy' {
   for (let attempt = 1; attempt <= RECLAIM_MAX_ATTEMPTS; attempt++) {
     try {
       assertSafePathNoSymlinks(filePath, label);
-      unlinkSync(filePath);
+      unlinkFn(filePath);
       return 'ok';
     } catch (err) {
       const code = (err as NodeJS.ErrnoException | undefined)?.code;
@@ -427,8 +441,11 @@ function isStaleDeadExternalLock(lockPath: string): boolean {
   }
 
   const pid = readLockFilePid(lockPath);
-  if (pid === undefined || pid === process.pid) {
+  if (pid === process.pid) {
     return false;
+  }
+  if (pid === undefined) {
+    return Date.now() - Number(st.mtimeMs) >= RECLAIM_STALE_MS;
   }
 
   return !isPidAliveSync(pid);
@@ -624,6 +641,9 @@ function prepareSpawnIsolation(params: {
 
   let perSpawnConfigDir: string | undefined;
   try {
+    if (homeLock.persistentHomeDir !== undefined) {
+      sweepOrphanedConfigDirsSync(homeLock.geminiDir);
+    }
     perSpawnConfigDir = mkdtempSync(join(homeLock.geminiDir, 'agy-lgsvr-cfg-'));
     assertSafeExistingDir(perSpawnConfigDir, 'per-spawn config directory');
     if (process.platform !== 'win32') {
@@ -665,6 +685,7 @@ function prepareSpawnIsolation(params: {
     }
 
     return {
+      rootHomeDir: resolvedHome,
       ...homeLock,
       perSpawnConfigDir,
       mcpConfigPath,
@@ -708,22 +729,61 @@ function cleanupSpawnIsolationSync(setup: SpawnIsolationSetup): void {
   releaseHomeSync(setup);
 }
 
-function releaseHomeSync(setup: ReturnType<typeof acquireOwnerLockOrFallback>): void {
-  if (setup.ownedLockPath !== undefined) {
+function releaseOwnedLockSync(lockPath: string): void {
+  try {
+    assertSafePathNoSymlinks(lockPath, 'owner lock');
+    const lockSt = lstatSync(lockPath, { throwIfNoEntry: false });
+    if (lockSt !== undefined && !lockSt.isSymbolicLink() && lockSt.isFile()) {
+      if (unlinkWithWindowsRetry(lockPath, 'owner.lock') === 'busy') {
+        reportError(
+          'server: release owner lock',
+          new Error(`owner.lock remained busy after retries at ${lockPath}`),
+        );
+      }
+    }
+  } catch (err) {
+    reportError('server: release owner lock', err);
+  }
+}
+
+function sweepOrphanedConfigDirsSync(dir: string): void {
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch (err) {
+    reportError('server: sweep orphaned config dir', err);
+    return;
+  }
+
+  for (const entry of entries) {
+    if (!ORPHAN_CONFIG_DIR_RE.test(entry.name)) {
+      continue;
+    }
+    const entryPath = join(dir, entry.name);
     try {
-      assertSafePathNoSymlinks(setup.ownedLockPath, 'owner lock');
-      const lockSt = lstatSync(setup.ownedLockPath, { throwIfNoEntry: false });
-      if (lockSt !== undefined && !lockSt.isSymbolicLink() && lockSt.isFile()) {
-        if (unlinkWithWindowsRetry(setup.ownedLockPath, 'owner.lock') === 'busy') {
-          reportError(
-            'server: release owner lock',
-            new Error(`owner.lock remained busy after retries at ${setup.ownedLockPath}`),
-          );
+      const st = lstatSync(entryPath, { throwIfNoEntry: false });
+      if (st === undefined || st.isSymbolicLink() || !st.isDirectory()) {
+        continue;
+      }
+      const mcpPath = join(entryPath, 'mcp_config.json');
+      const mcpSt = lstatSync(mcpPath, { throwIfNoEntry: false });
+      if (mcpSt !== undefined && !mcpSt.isSymbolicLink() && mcpSt.isFile() && mcpSt.nlink === 1) {
+        try {
+          writeFileSync(mcpPath, '{}\n', 'utf8');
+        } catch (err) {
+          reportError('server: scrub orphaned MCP config', err);
         }
       }
+      rmSync(entryPath, { recursive: true, force: true });
     } catch (err) {
-      reportError('server: release owner lock', err);
+      reportError('server: sweep orphaned config dir', err);
     }
+  }
+}
+
+function releaseHomeSync(setup: ReturnType<typeof acquireOwnerLockOrFallback>): void {
+  if (setup.ownedLockPath !== undefined) {
+    releaseOwnedLockSync(setup.ownedLockPath);
   }
 
   if (setup.ownsGeminiDir) {
@@ -735,6 +795,382 @@ function releaseHomeSync(setup: ReturnType<typeof acquireOwnerLockOrFallback>): 
       }
     } catch (err) {
       reportError('server: remove ephemeral home', err);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Cross-Slot Discovery, Transient Locking & Two-Phase Trajectory Commit (§3.2)
+// ---------------------------------------------------------------------------
+
+function samePath(a: string, b: string): boolean {
+  const resolvedA = resolve(a);
+  const resolvedB = resolve(b);
+  return process.platform === 'win32'
+    ? resolvedA.toLowerCase() === resolvedB.toLowerCase()
+    : resolvedA === resolvedB;
+}
+
+function assertOptionalRegularFile(
+  filePath: string,
+  label: string,
+): ReturnType<typeof lstatSync> {
+  const st = lstatSync(filePath, { throwIfNoEntry: false });
+  if (st === undefined) {
+    return undefined;
+  }
+  if (st.isSymbolicLink()) {
+    throw new LgsvrError('failed_precondition', `Refusing symlink for ${label}: ${filePath}`, {
+      retryable: false,
+    });
+  }
+  if (!st.isFile()) {
+    throw new LgsvrError(
+      'failed_precondition',
+      `Expected regular file for ${label}: ${filePath}`,
+      { retryable: false },
+    );
+  }
+  return st;
+}
+
+function copyFileExclusiveAndFsyncSync(srcPath: string, dstTmpPath: string, label: string): void {
+  let srcFd: number | undefined;
+  let dstFd: number | undefined;
+  try {
+    srcFd = openSync(srcPath, constants.O_RDONLY);
+    dstFd = openSync(dstTmpPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
+    const buf = Buffer.allocUnsafe(MIGRATE_CHUNK_BYTES);
+    while (true) {
+      const bytesRead = readSync(srcFd, buf, 0, buf.length, null);
+      if (bytesRead === 0) {
+        break;
+      }
+      let offset = 0;
+      while (offset < bytesRead) {
+        const written = writeSync(dstFd, buf, offset, bytesRead - offset);
+        if (written <= 0) {
+          throw new LgsvrError(
+            'failed_precondition',
+            `Short write while staging ${label}: ${dstTmpPath}`,
+            { retryable: false },
+          );
+        }
+        offset += written;
+      }
+    }
+    fsyncSync(dstFd);
+  } catch (err) {
+    if (err instanceof LgsvrError) {
+      throw err;
+    }
+    const message = err instanceof Error ? err.message : String(err);
+    throw new LgsvrError(
+      'failed_precondition',
+      `Failed to stage ${label} at ${dstTmpPath}: ${message}`,
+      { retryable: false, cause: err },
+    );
+  } finally {
+    if (dstFd !== undefined) {
+      try {
+        closeSync(dstFd);
+      } catch (err) {
+        reportError('server: close staged file', err);
+      }
+    }
+    if (srcFd !== undefined) {
+      try {
+        closeSync(srcFd);
+      } catch (err) {
+        reportError('server: close source file', err);
+      }
+    }
+  }
+
+  if (process.platform !== 'win32') {
+    try {
+      chmodSync(dstTmpPath, 0o600);
+    } catch (err) {
+      reportError('server: set staged file permissions', err);
+    }
+  }
+}
+
+function renameWithWindowsRetry(
+  srcPath: string,
+  dstPath: string,
+  label: string,
+  renameFn: typeof renameSync = renameSync,
+): void {
+  for (let attempt = 0; attempt <= RECLAIM_MAX_ATTEMPTS; attempt++) {
+    try {
+      assertSafePathNoSymlinks(dstPath, label);
+      renameFn(srcPath, dstPath);
+      return;
+    } catch (err) {
+      if (isWindowsTransientFsError(err) && attempt < RECLAIM_MAX_ATTEMPTS) {
+        sleepSyncMs(RECLAIM_RETRY_DELAY_MS);
+        continue;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      throw new LgsvrError(
+        'failed_precondition',
+        `Failed to rename ${label} to ${dstPath}: ${message}`,
+        { retryable: false, cause: err },
+      );
+    }
+  }
+}
+
+export function isSafeCascadeId(cascadeId: string): boolean {
+  return typeof cascadeId === 'string' && SAFE_CASCADE_ID_RE.test(cascadeId);
+}
+
+export function enumerateSiblingSlotDirs(rootHomeDir: string, currentSlotDir: string): string[] {
+  const root = resolve(rootHomeDir);
+  const current = resolve(currentSlotDir);
+  assertSafeExistingOrMissingDir(root, 'root isolatedHome');
+  const rootSt = lstatSync(root, { throwIfNoEntry: false });
+  if (rootSt === undefined) {
+    return [];
+  }
+
+  const candidates: string[] = [root];
+  const slotsDir = join(root, 'slots');
+  const slotsSt = lstatSync(slotsDir, { throwIfNoEntry: false });
+  if (slotsSt !== undefined) {
+    if (slotsSt.isSymbolicLink() || !slotsSt.isDirectory()) {
+      reportError(
+        'server: enumerate sibling slots',
+        new LgsvrError(
+          'failed_precondition',
+          `Skipping unsafe slots directory: ${slotsDir}`,
+          { retryable: false },
+        ),
+      );
+    } else {
+      for (let slotIndex = 1; slotIndex <= MAX_PERSISTENT_SLOTS; slotIndex++) {
+        candidates.push(join(slotsDir, `slot-${slotIndex}`));
+      }
+    }
+  }
+
+  const result: string[] = [];
+  for (const candidate of candidates) {
+    if (samePath(candidate, current)) {
+      continue;
+    }
+    const st = lstatSync(candidate, { throwIfNoEntry: false });
+    if (st !== undefined && !st.isSymbolicLink() && st.isDirectory()) {
+      result.push(candidate);
+    }
+  }
+  return result;
+}
+
+export function withIdleSlotLock<T>(
+  slotDir: string,
+  fn: () => T,
+): { acquired: true; value: T } | { acquired: false } {
+  const resolvedSlotDir = resolve(slotDir);
+  assertSafeExistingDir(resolvedSlotDir, 'sibling slot');
+  if (!acquireExclusiveOwnerLock(resolvedSlotDir, process.pid)) {
+    return { acquired: false };
+  }
+  const lockPath = join(resolvedSlotDir, 'owner.lock');
+  try {
+    return { acquired: true, value: fn() };
+  } finally {
+    releaseOwnedLockSync(lockPath);
+  }
+}
+
+export type MigrateTrajectoryResult = 'migrated' | 'not_found' | 'target_exists';
+
+export function stageAndCommitTrajectoryDb(params: {
+  sourceSlotDir: string;
+  targetHomeDir: string;
+  cascadeId: string;
+  overwriteExistingTarget?: boolean;
+  /** @internal Optional rename override for offline unit testing. */
+  renameImpl?: typeof renameSync;
+  /** @internal Optional unlink override for offline unit testing. */
+  unlinkImpl?: typeof unlinkSync;
+}): MigrateTrajectoryResult {
+  if (!isSafeCascadeId(params.cascadeId)) {
+    throw new LgsvrError('invalid_argument', 'Invalid cascadeId for trajectory migration', {
+      retryable: false,
+    });
+  }
+
+  const sourceSlotDir = resolve(params.sourceSlotDir);
+  const targetHomeDir = resolve(params.targetHomeDir);
+  if (samePath(sourceSlotDir, targetHomeDir)) {
+    return 'target_exists';
+  }
+
+  assertSafeExistingOrMissingDir(sourceSlotDir, 'source slot directory');
+  const sourceAgyDir = join(sourceSlotDir, 'antigravity');
+  assertSafeExistingOrMissingDir(sourceAgyDir, 'source antigravity directory');
+  const sourceConvDir = join(sourceAgyDir, 'conversations');
+  assertSafeExistingOrMissingDir(sourceConvDir, 'source conversations directory');
+
+  assertSafeExistingOrMissingDir(targetHomeDir, 'target home directory');
+  const targetAgyDir = join(targetHomeDir, 'antigravity');
+  assertSafeExistingOrMissingDir(targetAgyDir, 'target antigravity directory');
+  const targetConvDir = join(targetAgyDir, 'conversations');
+  assertSafeExistingOrMissingDir(targetConvDir, 'target conversations directory');
+
+  if (lstatSync(sourceConvDir, { throwIfNoEntry: false }) === undefined) {
+    return 'not_found';
+  }
+
+  const srcDb = join(sourceConvDir, `${params.cascadeId}.db`);
+  const srcWal = join(sourceConvDir, `${params.cascadeId}.db-wal`);
+  const dstDb = join(targetConvDir, `${params.cascadeId}.db`);
+  const dstWal = join(targetConvDir, `${params.cascadeId}.db-wal`);
+  const dstShm = join(targetConvDir, `${params.cascadeId}.db-shm`);
+
+  const srcDbSt = assertOptionalRegularFile(srcDb, 'source trajectory .db');
+  if (srcDbSt === undefined) {
+    return 'not_found';
+  }
+  const srcWalSt = assertOptionalRegularFile(srcWal, 'source trajectory .db-wal');
+
+  const dstDbSt = assertOptionalRegularFile(dstDb, 'target trajectory .db');
+  if (dstDbSt !== undefined && params.overwriteExistingTarget !== true) {
+    return 'target_exists';
+  }
+  assertOptionalRegularFile(dstWal, 'target trajectory .db-wal');
+  assertOptionalRegularFile(dstShm, 'target trajectory .db-shm');
+
+  mkdirSync(targetConvDir, { recursive: true, mode: 0o700 });
+  assertSafeExistingDir(targetConvDir, 'target conversations directory');
+
+  const renameFn = params.renameImpl ?? renameSync;
+  const unlinkFn = params.unlinkImpl ?? unlinkSync;
+
+  let tmpWal: string | undefined;
+  let tmpDb: string | undefined;
+  let walCommitted = false;
+
+  try {
+    if (srcWalSt !== undefined) {
+      tmpWal = join(targetConvDir, `${params.cascadeId}.db-wal.${process.pid}.${++migrateSeq}.tmp`);
+      copyFileExclusiveAndFsyncSync(srcWal, tmpWal, 'staged trajectory .db-wal');
+    }
+    tmpDb = join(targetConvDir, `${params.cascadeId}.db.${process.pid}.${++migrateSeq}.tmp`);
+    copyFileExclusiveAndFsyncSync(srcDb, tmpDb, 'staged trajectory .db');
+
+    const dstDbRecheck = assertOptionalRegularFile(dstDb, 'target trajectory .db');
+    if (dstDbRecheck !== undefined && params.overwriteExistingTarget !== true) {
+      return 'target_exists';
+    }
+
+    if (tmpWal === undefined) {
+      const orphanWalSt = assertOptionalRegularFile(dstWal, 'target orphan .db-wal');
+      if (orphanWalSt !== undefined) {
+        if (unlinkWithWindowsRetry(dstWal, 'target orphan .db-wal', unlinkFn) === 'busy') {
+          throw new LgsvrError(
+            'failed_precondition',
+            `Target orphan .db-wal remained busy: ${dstWal}`,
+            { retryable: false },
+          );
+        }
+      }
+    }
+
+    const dstShmSt = assertOptionalRegularFile(dstShm, 'target .db-shm');
+    if (dstShmSt !== undefined) {
+      if (unlinkWithWindowsRetry(dstShm, 'target .db-shm', unlinkFn) === 'busy') {
+        throw new LgsvrError(
+          'failed_precondition',
+          `Target .db-shm remained busy: ${dstShm}`,
+          { retryable: false },
+        );
+      }
+    }
+
+    if (tmpWal !== undefined) {
+      renameWithWindowsRetry(tmpWal, dstWal, 'target trajectory .db-wal', renameFn);
+      tmpWal = undefined;
+      walCommitted = true;
+    }
+
+    try {
+      renameWithWindowsRetry(tmpDb, dstDb, 'target trajectory .db', renameFn);
+      tmpDb = undefined;
+    } catch (err) {
+      if (walCommitted) {
+        try {
+          const st = lstatSync(dstWal, { throwIfNoEntry: false });
+          if (st !== undefined && !st.isSymbolicLink() && st.isFile()) {
+            unlinkWithWindowsRetry(dstWal, 'rollback target .db-wal', unlinkFn);
+          }
+        } catch (rollbackErr) {
+          reportError('server: rollback target .db-wal', rollbackErr);
+        }
+      }
+      throw err;
+    }
+
+    return 'migrated';
+  } finally {
+    if (tmpWal !== undefined) {
+      try {
+        const st = lstatSync(tmpWal, { throwIfNoEntry: false });
+        if (st !== undefined && !st.isSymbolicLink() && st.isFile()) {
+          unlinkWithWindowsRetry(tmpWal, 'staged trajectory .db-wal', unlinkFn);
+        }
+      } catch (cleanupErr) {
+        reportError('server: clean up staged .db-wal', cleanupErr);
+      }
+    }
+    if (tmpDb !== undefined) {
+      try {
+        const st = lstatSync(tmpDb, { throwIfNoEntry: false });
+        if (st !== undefined && !st.isSymbolicLink() && st.isFile()) {
+          unlinkWithWindowsRetry(tmpDb, 'staged trajectory .db', unlinkFn);
+        }
+      } catch (cleanupErr) {
+        reportError('server: clean up staged .db', cleanupErr);
+      }
+    }
+  }
+}
+
+export function removeTrajectoryDb(sourceSlotDir: string, cascadeId: string): void {
+  if (!isSafeCascadeId(cascadeId)) {
+    throw new LgsvrError('invalid_argument', 'Invalid cascadeId for trajectory removal', {
+      retryable: false,
+    });
+  }
+
+  const resolvedSlotDir = resolve(sourceSlotDir);
+  assertSafeExistingOrMissingDir(resolvedSlotDir, 'source slot directory');
+  const agyDir = join(resolvedSlotDir, 'antigravity');
+  assertSafeExistingOrMissingDir(agyDir, 'source antigravity directory');
+  const convDir = join(agyDir, 'conversations');
+  assertSafeExistingOrMissingDir(convDir, 'source conversations directory');
+
+  if (lstatSync(convDir, { throwIfNoEntry: false }) === undefined) {
+    return;
+  }
+
+  for (const suffix of ['.db', '.db-wal', '.db-shm'] as const) {
+    const filePath = join(convDir, `${cascadeId}${suffix}`);
+    try {
+      const st = lstatSync(filePath, { throwIfNoEntry: false });
+      if (st !== undefined && !st.isSymbolicLink() && st.isFile()) {
+        if (unlinkWithWindowsRetry(filePath, `source trajectory ${suffix}`) === 'busy') {
+          reportError(
+            'server: remove trajectory file',
+            new Error(`Trajectory file remained busy at ${filePath}`),
+          );
+        }
+      }
+    } catch (err) {
+      reportError('server: remove trajectory file', err);
     }
   }
 }
@@ -1505,6 +1941,7 @@ export async function startLanguageServer(
   return {
     baseUrl,
     csrfToken,
+    rootHomeDir: isolation.rootHomeDir,
     ...(isolation.persistentHomeDir !== undefined
       ? { persistentHomeDir: isolation.persistentHomeDir }
       : {}),

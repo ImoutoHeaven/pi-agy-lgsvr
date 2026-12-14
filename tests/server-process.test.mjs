@@ -6,8 +6,10 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   unlinkSync,
@@ -16,13 +18,18 @@ import {
 } from 'node:fs';
 import * as net from 'node:net';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ConnectClient } from '../src/connect-client.ts';
 import {
   acquireExclusiveOwnerLock,
   allocateEphemeralPort,
+  enumerateSiblingSlotDirs,
+  isSafeCascadeId,
+  removeTrajectoryDb,
+  stageAndCommitTrajectoryDb,
   startLanguageServer,
+  withIdleSlotLock,
 } from '../src/server-process.ts';
 import { LgsvrError, REQUIRED_MOD_NAMES } from '../src/types.ts';
 
@@ -410,7 +417,9 @@ test('isolates mcp_config.json in per-spawn --config_dir, locks default <USERPRO
     const expectedDurableHome = resolve(
       join(stage.fakeUserProfile, '.cache', 'antigravity-lgsvr'),
     );
+    assert.equal(handle.rootHomeDir, expectedDurableHome);
     assert.equal(handle.persistentHomeDir, expectedDurableHome);
+    assert.equal('geminiDir' in handle, false);
 
     const dump = JSON.parse(readFileSync(dumpPath, 'utf8'));
     assert.ok(!dump.argv.includes('--headless'));
@@ -514,6 +523,7 @@ test('handles owner.lock contention: allocates persistent slots/slot-1 for PI_AG
       }),
     });
 
+    assert.equal(handle1.rootHomeDir, resolve(sharedEnvHome));
     assert.equal(handle1.persistentHomeDir, resolve(sharedEnvHome));
     const dump1 = JSON.parse(readFileSync(dump1Path, 'utf8'));
 
@@ -556,6 +566,7 @@ test('handles owner.lock contention: allocates persistent slots/slot-1 for PI_AG
     });
 
     const expectedSlot1 = resolve(join(sharedEnvHome, 'slots', 'slot-1'));
+    assert.equal(handle2.rootHomeDir, resolve(sharedEnvHome));
     assert.equal(handle2.persistentHomeDir, expectedSlot1);
     const dump2 = JSON.parse(readFileSync(dump2Path, 'utf8'));
     assert.equal(dump2.geminiDir, expectedSlot1);
@@ -664,7 +675,9 @@ test('falls back to ephemeral --gemini_dir only when primary home and all 8 pers
       }),
     });
 
+    assert.equal(handle.rootHomeDir, resolve(sharedEnvHome));
     assert.equal(handle.persistentHomeDir, undefined);
+    assert.equal('geminiDir' in handle, false);
     const dump = JSON.parse(readFileSync(dumpPath, 'utf8'));
     assert.notEqual(dump.geminiDir, resolve(sharedEnvHome));
     assert.ok(!dump.geminiDir.startsWith(resolve(join(sharedEnvHome, 'slots'))));
@@ -1329,5 +1342,492 @@ test('acquireExclusiveOwnerLock reclaims stale owner.lock when owner.lock.reclai
     assert.equal(owner.pid, process.pid);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('isSafeCascadeId accepts ASCII alphanumerics, underscores, and hyphens and rejects traversal/control characters', () => {
+  for (const valid of [
+    'a',
+    'cas-1_2',
+    'ABC_09-xyz',
+    '123e4567-e89b-12d3-a456-426614174000',
+  ]) {
+    assert.equal(isSafeCascadeId(valid), true, `expected valid cascadeId: ${valid}`);
+  }
+
+  for (const invalid of [
+    '',
+    '.',
+    '..',
+    '../evil',
+    '..\\evil',
+    'a/b',
+    'a\\b',
+    'a:b',
+    'cas.db',
+    'cas 1',
+    'cas\0id',
+    'cas\nid',
+    'cas\tid',
+  ]) {
+    assert.equal(isSafeCascadeId(invalid), false, `expected invalid cascadeId: ${JSON.stringify(invalid)}`);
+  }
+});
+
+test('enumerateSiblingSlotDirs excludes current slot (case-insensitively on win32), skips missing/symlinked slots, and fails closed on symlinked root', (t) => {
+  const stage = createValidStage();
+  const logMock = t.mock.method(console, 'error', () => {});
+  try {
+    // Missing root returns []
+    assert.deepEqual(
+      enumerateSiblingSlotDirs(join(stage.root, 'missing-root'), join(stage.root, 'missing-root')),
+      [],
+    );
+
+    // Symlinked root throws failed_precondition
+    const symRoot = join(stage.root, 'sym-root');
+    createDirSymlink(stage.dummyDir, symRoot);
+    assert.throws(
+      () => enumerateSiblingSlotDirs(symRoot, symRoot),
+      (err) => err instanceof LgsvrError && err.code === 'failed_precondition',
+    );
+
+    // Populate root + slot-1 + slot-3 + symlinked slot-2
+    const rootHome = join(stage.root, 'enum-home');
+    const slot1 = join(rootHome, 'slots', 'slot-1');
+    const slot2 = join(rootHome, 'slots', 'slot-2');
+    const slot3 = join(rootHome, 'slots', 'slot-3');
+    mkdirSync(slot1, { recursive: true });
+    mkdirSync(slot3, { recursive: true });
+    createDirSymlink(stage.dummyDir, slot2);
+
+    // From root: returns [slot-1, slot-3] (skips root, missing slots, symlinked slot-2)
+    assert.deepEqual(enumerateSiblingSlotDirs(rootHome, rootHome), [
+      resolve(slot1),
+      resolve(slot3),
+    ]);
+
+    // From slot-1 (testing case-insensitive exclusion on win32): returns [root, slot-3]
+    const currentArg = process.platform === 'win32' ? slot1.toUpperCase() : slot1;
+    assert.deepEqual(enumerateSiblingSlotDirs(rootHome, currentArg), [
+      resolve(rootHome),
+      resolve(slot3),
+    ]);
+
+    // Symlinked slots/ directory omits all slot-* entries and reports error without throwing
+    const rootWithSymSlots = join(stage.root, 'enum-sym-slots');
+    mkdirSync(rootWithSymSlots, { recursive: true });
+    createDirSymlink(stage.dummyDir, join(rootWithSymSlots, 'slots'));
+    const callsBefore = logMock.mock.callCount();
+    assert.deepEqual(
+      enumerateSiblingSlotDirs(rootWithSymSlots, join(rootWithSymSlots, 'slots', 'slot-1')),
+      [resolve(rootWithSymSlots)],
+    );
+    assert.ok(logMock.mock.callCount() > callsBefore);
+  } finally {
+    stage.cleanup();
+  }
+});
+
+test('withIdleSlotLock acquires/releases owner.lock on idle and dead-PID slots, skips live slots, releases on throw, and rejects symlinked slotDir', async () => {
+  const stage = createValidStage();
+  try {
+    const slotDir = join(stage.root, 'idle-slot');
+    mkdirSync(slotDir, { recursive: true });
+    const lockPath = join(slotDir, 'owner.lock');
+
+    // 1. Idle slot: acquires lock during fn and releases after
+    let lockExistedInside = false;
+    const res = withIdleSlotLock(slotDir, () => {
+      lockExistedInside = existsSync(lockPath);
+      return 42;
+    });
+    assert.deepEqual(res, { acquired: true, value: 42 });
+    assert.equal(lockExistedInside, true);
+    assert.equal(existsSync(lockPath), false);
+
+    // 2. Live-PID locked slot: returns { acquired: false } without invoking fn
+    writeFileSync(
+      lockPath,
+      `${JSON.stringify({ pid: process.pid, startedAt: Date.now() })}\n`,
+      'utf8',
+    );
+    let called = false;
+    const busyRes = withIdleSlotLock(slotDir, () => {
+      called = true;
+      return 'nope';
+    });
+    assert.deepEqual(busyRes, { acquired: false });
+    assert.equal(called, false);
+    assert.equal(existsSync(lockPath), true);
+
+    // 3. Dead-PID locked slot: reclaims lock, runs fn, releases lock
+    const deadPid = Number(
+      execFileSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], {
+        encoding: 'utf8',
+      }).trim(),
+    );
+    assert.equal(await waitUntilPidDead(deadPid), true);
+    writeFileSync(lockPath, `${JSON.stringify({ pid: deadPid, startedAt: 1 })}\n`, 'utf8');
+    const reclaimedRes = withIdleSlotLock(slotDir, () => 'reclaimed');
+    assert.deepEqual(reclaimedRes, { acquired: true, value: 'reclaimed' });
+    assert.equal(existsSync(lockPath), false);
+
+    // 4. Releases owner.lock even when fn throws
+    assert.throws(
+      () =>
+        withIdleSlotLock(slotDir, () => {
+          assert.equal(existsSync(lockPath), true);
+          throw new Error('boom');
+        }),
+      /boom/,
+    );
+    assert.equal(existsSync(lockPath), false);
+
+    // 5. Fails closed on symlinked slotDir
+    const symSlot = join(stage.root, 'sym-idle-slot');
+    createDirSymlink(stage.dummyDir, symSlot);
+    assert.throws(
+      () => withIdleSlotLock(symSlot, () => 'never'),
+      (err) => err instanceof LgsvrError && err.code === 'failed_precondition',
+    );
+  } finally {
+    stage.cleanup();
+  }
+});
+
+test('stageAndCommitTrajectoryDb stages & commits WAL-before-DB, cleans orphan WAL/SHM, handles overwriteExistingTarget & rollback, and removeTrajectoryDb cleans source', () => {
+  const stage = createValidStage();
+  try {
+    const srcSlot = join(stage.root, 'src-slot');
+    const dstHome = join(stage.root, 'dst-home');
+    const srcConv = join(srcSlot, 'antigravity', 'conversations');
+    const dstConv = join(dstHome, 'antigravity', 'conversations');
+    mkdirSync(srcConv, { recursive: true });
+    mkdirSync(dstConv, { recursive: true });
+
+    // 1. Happy path WITH .db-wal (omitting .db-shm) + WAL-before-DB rename order + source intact
+    writeFileSync(join(srcConv, 'cas-1.db'), 'db-bytes-v1', 'utf8');
+    writeFileSync(join(srcConv, 'cas-1.db-wal'), 'wal-bytes-v1', 'utf8');
+    writeFileSync(join(srcConv, 'cas-1.db-shm'), 'shm-bytes-v1', 'utf8');
+
+    const renameOrder = [];
+    const res1 = stageAndCommitTrajectoryDb({
+      sourceSlotDir: srcSlot,
+      targetHomeDir: dstHome,
+      cascadeId: 'cas-1',
+      renameImpl: (oldPath, newPath) => {
+        renameOrder.push(basename(String(newPath)));
+        renameSync(oldPath, newPath);
+      },
+    });
+    assert.equal(res1, 'migrated');
+    assert.deepEqual(renameOrder, ['cas-1.db-wal', 'cas-1.db']);
+    assert.equal(readFileSync(join(dstConv, 'cas-1.db'), 'utf8'), 'db-bytes-v1');
+    assert.equal(readFileSync(join(dstConv, 'cas-1.db-wal'), 'utf8'), 'wal-bytes-v1');
+    assert.equal(existsSync(join(dstConv, 'cas-1.db-shm')), false);
+    // Source remains intact until removeTrajectoryDb
+    assert.equal(existsSync(join(srcConv, 'cas-1.db')), true);
+    assert.equal(existsSync(join(srcConv, 'cas-1.db-wal')), true);
+    assert.equal(existsSync(join(srcConv, 'cas-1.db-shm')), true);
+
+    removeTrajectoryDb(srcSlot, 'cas-1');
+    assert.equal(existsSync(join(srcConv, 'cas-1.db')), false);
+    assert.equal(existsSync(join(srcConv, 'cas-1.db-wal')), false);
+    assert.equal(existsSync(join(srcConv, 'cas-1.db-shm')), false);
+
+    // 2. overwriteExistingTarget: false (default) vs true
+    writeFileSync(join(srcConv, 'cas-1.db'), 'db-bytes-v2', 'utf8');
+    const resExists = stageAndCommitTrajectoryDb({
+      sourceSlotDir: srcSlot,
+      targetHomeDir: dstHome,
+      cascadeId: 'cas-1',
+    });
+    assert.equal(resExists, 'target_exists');
+    assert.equal(readFileSync(join(dstConv, 'cas-1.db'), 'utf8'), 'db-bytes-v1');
+
+    // Also plant orphan dstShm; source has NO .db-wal, so orphan dstWal and dstShm must be removed
+    writeFileSync(join(dstConv, 'cas-1.db-shm'), 'stale-shm', 'utf8');
+    const resOverwrite = stageAndCommitTrajectoryDb({
+      sourceSlotDir: srcSlot,
+      targetHomeDir: dstHome,
+      cascadeId: 'cas-1',
+      overwriteExistingTarget: true,
+    });
+    assert.equal(resOverwrite, 'migrated');
+    assert.equal(readFileSync(join(dstConv, 'cas-1.db'), 'utf8'), 'db-bytes-v2');
+    assert.equal(existsSync(join(dstConv, 'cas-1.db-wal')), false);
+    assert.equal(existsSync(join(dstConv, 'cas-1.db-shm')), false);
+
+    // 3. Rollback: if .db rename fails after .db-wal rename succeeded, dstWal is unlinked & no .tmp left
+    writeFileSync(join(srcConv, 'cas-rollback.db'), 'rb-db', 'utf8');
+    writeFileSync(join(srcConv, 'cas-rollback.db-wal'), 'rb-wal', 'utf8');
+    assert.throws(
+      () =>
+        stageAndCommitTrajectoryDb({
+          sourceSlotDir: srcSlot,
+          targetHomeDir: dstHome,
+          cascadeId: 'cas-rollback',
+          renameImpl: (oldPath, newPath) => {
+            if (basename(String(newPath)) === 'cas-rollback.db') {
+              const err = Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+              throw err;
+            }
+            renameSync(oldPath, newPath);
+          },
+        }),
+      (err) => err instanceof LgsvrError && err.code === 'failed_precondition',
+    );
+    assert.equal(existsSync(join(dstConv, 'cas-rollback.db')), false);
+    assert.equal(existsSync(join(dstConv, 'cas-rollback.db-wal')), false);
+    assert.equal(
+      readdirSync(dstConv).some((name) => name.includes('.tmp')),
+      false,
+    );
+    assert.equal(existsSync(join(srcConv, 'cas-rollback.db')), true);
+
+    // 4. Busy orphan dstWal / dstShm fails closed with LgsvrError('failed_precondition')
+    writeFileSync(join(srcConv, 'cas-busy.db'), 'busy-db', 'utf8');
+    writeFileSync(join(dstConv, 'cas-busy.db-wal'), 'orphan-wal', 'utf8');
+    assert.throws(
+      () =>
+        stageAndCommitTrajectoryDb({
+          sourceSlotDir: srcSlot,
+          targetHomeDir: dstHome,
+          cascadeId: 'cas-busy',
+          unlinkImpl: (p) => {
+            if (basename(String(p)) === 'cas-busy.db-wal') {
+              throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+            }
+            unlinkSync(p);
+          },
+        }),
+      (err) => err instanceof LgsvrError && err.code === 'failed_precondition',
+    );
+    assert.equal(existsSync(join(dstConv, 'cas-busy.db')), false);
+    assert.equal(
+      readdirSync(dstConv).some((name) => name.includes('.tmp')),
+      false,
+    );
+
+    unlinkSync(join(dstConv, 'cas-busy.db-wal'));
+    writeFileSync(join(dstConv, 'cas-busy.db-shm'), 'orphan-shm', 'utf8');
+    assert.throws(
+      () =>
+        stageAndCommitTrajectoryDb({
+          sourceSlotDir: srcSlot,
+          targetHomeDir: dstHome,
+          cascadeId: 'cas-busy',
+          unlinkImpl: (p) => {
+            if (basename(String(p)) === 'cas-busy.db-shm') {
+              throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+            }
+            unlinkSync(p);
+          },
+        }),
+      (err) => err instanceof LgsvrError && err.code === 'failed_precondition',
+    );
+    assert.equal(existsSync(join(dstConv, 'cas-busy.db')), false);
+    assert.equal(
+      readdirSync(dstConv).some((name) => name.includes('.tmp')),
+      false,
+    );
+  } finally {
+    stage.cleanup();
+  }
+});
+
+test('stageAndCommitTrajectoryDb and removeTrajectoryDb reject missing source, invalid cascadeId, and symlinks', () => {
+  const stage = createValidStage();
+  try {
+    const srcSlot = join(stage.root, 'safe-src');
+    const dstHome = join(stage.root, 'safe-dst');
+    const srcConv = join(srcSlot, 'antigravity', 'conversations');
+    const dstConv = join(dstHome, 'antigravity', 'conversations');
+    mkdirSync(srcConv, { recursive: true });
+    mkdirSync(dstConv, { recursive: true });
+
+    // Missing source .db returns 'not_found'
+    assert.equal(
+      stageAndCommitTrajectoryDb({
+        sourceSlotDir: srcSlot,
+        targetHomeDir: dstHome,
+        cascadeId: 'missing-id',
+      }),
+      'not_found',
+    );
+
+    // Same path returns 'target_exists'
+    assert.equal(
+      stageAndCommitTrajectoryDb({
+        sourceSlotDir: srcSlot,
+        targetHomeDir: srcSlot,
+        cascadeId: 'missing-id',
+      }),
+      'target_exists',
+    );
+
+    // Invalid cascadeIds throw invalid_argument
+    for (const badId of ['../evil', 'a/b', '', 'bad\0id']) {
+      assert.throws(
+        () =>
+          stageAndCommitTrajectoryDb({
+            sourceSlotDir: srcSlot,
+            targetHomeDir: dstHome,
+            cascadeId: badId,
+          }),
+        (err) => err instanceof LgsvrError && err.code === 'invalid_argument',
+      );
+      assert.throws(
+        () => removeTrajectoryDb(srcSlot, badId),
+        (err) => err instanceof LgsvrError && err.code === 'invalid_argument',
+      );
+    }
+
+    const dummyTargetFile = join(stage.root, 'dummy-target.db');
+    writeFileSync(dummyTargetFile, 'dummy', 'utf8');
+
+    // Symlinked source .db
+    createSymlinkFileOrJunction(dummyTargetFile, join(srcConv, 'sym-src.db'), stage.dummyDir);
+    assert.throws(
+      () =>
+        stageAndCommitTrajectoryDb({
+          sourceSlotDir: srcSlot,
+          targetHomeDir: dstHome,
+          cascadeId: 'sym-src',
+        }),
+      (err) => err instanceof LgsvrError && err.code === 'failed_precondition',
+    );
+
+    // Symlinked source .db-wal
+    writeFileSync(join(srcConv, 'sym-wal.db'), 'ok-db', 'utf8');
+    createSymlinkFileOrJunction(dummyTargetFile, join(srcConv, 'sym-wal.db-wal'), stage.dummyDir);
+    assert.throws(
+      () =>
+        stageAndCommitTrajectoryDb({
+          sourceSlotDir: srcSlot,
+          targetHomeDir: dstHome,
+          cascadeId: 'sym-wal',
+        }),
+      (err) => err instanceof LgsvrError && err.code === 'failed_precondition',
+    );
+
+    // Symlinked target .db
+    writeFileSync(join(srcConv, 'sym-dst.db'), 'ok-db', 'utf8');
+    createSymlinkFileOrJunction(dummyTargetFile, join(dstConv, 'sym-dst.db'), stage.dummyDir);
+    assert.throws(
+      () =>
+        stageAndCommitTrajectoryDb({
+          sourceSlotDir: srcSlot,
+          targetHomeDir: dstHome,
+          cascadeId: 'sym-dst',
+          overwriteExistingTarget: true,
+        }),
+      (err) => err instanceof LgsvrError && err.code === 'failed_precondition',
+    );
+
+    // Symlinked target conversations/
+    const symTargetHome = join(stage.root, 'sym-target-home');
+    mkdirSync(join(symTargetHome, 'antigravity'), { recursive: true });
+    createDirSymlink(stage.dummyDir, join(symTargetHome, 'antigravity', 'conversations'));
+    assert.throws(
+      () =>
+        stageAndCommitTrajectoryDb({
+          sourceSlotDir: srcSlot,
+          targetHomeDir: symTargetHome,
+          cascadeId: 'sym-dst',
+        }),
+      (err) => err instanceof LgsvrError && err.code === 'failed_precondition',
+    );
+  } finally {
+    stage.cleanup();
+  }
+});
+
+test('Bug #3: acquireExclusiveOwnerLock preserves fresh empty/corrupt owner.lock and reclaims stale (>= 10s) empty/corrupt owner.lock', () => {
+  const dir = mkdtempSync(join(REAL_TMP, 'pi-agy-lgsvr-bug3-'));
+  try {
+    const lockPath = join(dir, 'owner.lock');
+    const reclaimPath = join(dir, 'owner.lock.reclaim');
+
+    // 1. Fresh empty owner.lock is NOT reclaimed
+    writeFileSync(lockPath, '', 'utf8');
+    assert.equal(acquireExclusiveOwnerLock(dir, process.pid), false);
+    assert.equal(readFileSync(lockPath, 'utf8'), '');
+
+    // 2. Stale (>= 10s) empty owner.lock IS reclaimed
+    const staleDate = new Date(Date.now() - 15_000);
+    utimesSync(lockPath, staleDate, staleDate);
+    assert.equal(acquireExclusiveOwnerLock(dir, process.pid), true);
+    assert.equal(JSON.parse(readFileSync(lockPath, 'utf8')).pid, process.pid);
+    assert.equal(existsSync(reclaimPath), false);
+
+    // 3. Fresh corrupt JSON owner.lock is NOT reclaimed
+    writeFileSync(lockPath, '{not valid json', 'utf8');
+    assert.equal(acquireExclusiveOwnerLock(dir, process.pid), false);
+    assert.equal(readFileSync(lockPath, 'utf8'), '{not valid json');
+
+    // 4. Stale (>= 10s) corrupt JSON owner.lock IS reclaimed
+    utimesSync(lockPath, staleDate, staleDate);
+    assert.equal(acquireExclusiveOwnerLock(dir, process.pid), true);
+    assert.equal(JSON.parse(readFileSync(lockPath, 'utf8')).pid, process.pid);
+    assert.equal(existsSync(reclaimPath), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Bug #4: startLanguageServer sweeps orphaned agy-lgsvr-cfg-* directories on persistent slot while preserving unrelated dirs, symlinks, and new config dir', async () => {
+  const stage = createValidStage();
+  const persistentHome = join(stage.root, 'sweep-home');
+  const dumpPath = join(stage.root, 'sweep-dump.json');
+  let handle;
+  try {
+    mkdirSync(join(persistentHome, 'antigravity'), { recursive: true });
+    const orphan1 = join(persistentHome, 'agy-lgsvr-cfg-old1');
+    const orphan2 = join(persistentHome, 'agy-lgsvr-cfg-old2');
+    const unrelatedDir = join(persistentHome, 'custom-dir');
+    const symCfgDir = join(persistentHome, 'agy-lgsvr-cfg-sym');
+    const symTargetFile = join(stage.dummyDir, 'mcp_config.json');
+
+    mkdirSync(orphan1, { recursive: true });
+    mkdirSync(orphan2, { recursive: true });
+    mkdirSync(unrelatedDir, { recursive: true });
+    writeFileSync(join(orphan1, 'mcp_config.json'), '{"secret":"old-bearer-token"}\n', 'utf8');
+    writeFileSync(join(orphan2, 'mcp_config.json'), '{"secret":"old-bearer-token-2"}\n', 'utf8');
+    writeFileSync(join(unrelatedDir, 'keep.txt'), 'keep-me', 'utf8');
+    writeFileSync(symTargetFile, '{"untouched":true}\n', 'utf8');
+    createDirSymlink(stage.dummyDir, symCfgDir);
+
+    handle = await startLanguageServer({
+      config: {
+        command: stage.commandPath,
+        isolatedHome: persistentHome,
+        startupTimeoutMs: 6_000,
+      },
+      mcpUrl: 'http://127.0.0.1:45678/mcp',
+      mcpToken: 'tok-sweep',
+      env: createIsolatedEnv(stage),
+      pollIntervalMs: 25,
+      spawnImpl: createFakeSpawn(stage.fakeScriptPath, {
+        FAKE_MODS_DIR: stage.modsDir,
+        FAKE_LOG_MODE: 'ok',
+        FAKE_DUMP_PATH: dumpPath,
+      }),
+    });
+
+    const dump = JSON.parse(readFileSync(dumpPath, 'utf8'));
+    assert.equal(existsSync(orphan1), false, 'orphaned agy-lgsvr-cfg-old1 must be removed');
+    assert.equal(existsSync(orphan2), false, 'orphaned agy-lgsvr-cfg-old2 must be removed');
+    assert.equal(existsSync(dump.configDir), true, 'active per-spawn config dir must survive');
+    assert.equal(existsSync(join(persistentHome, 'antigravity')), true);
+    assert.equal(readFileSync(join(unrelatedDir, 'keep.txt'), 'utf8'), 'keep-me');
+    assert.equal(lstatSync(symCfgDir).isSymbolicLink(), true, 'symlinked dir must not be followed/removed');
+    assert.equal(readFileSync(symTargetFile, 'utf8'), '{"untouched":true}\n');
+  } finally {
+    if (handle) {
+      await handle.dispose();
+    }
+    stage.cleanup();
   }
 });

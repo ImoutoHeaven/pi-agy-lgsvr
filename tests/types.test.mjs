@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
   DEFAULT_CONFIG,
   DEFAULT_CONTEXT_WINDOW,
@@ -136,5 +137,14 @@ describe('L0 types & shared helpers', () => {
       resolveConfig({ turnInactivityTimeoutMs: Number.POSITIVE_INFINITY }).turnInactivityTimeoutMs,
       300_000,
     );
+  });
+
+  it('exposes optional readonly rootHomeDir on ServerHandle without adding geminiDir', () => {
+    const source = readFileSync(new URL('../src/types.ts', import.meta.url), 'utf8');
+    const match = source.match(/export interface ServerHandle \{[\s\S]*?\n\}/);
+    assert.ok(match, 'ServerHandle interface must exist in src/types.ts');
+    assert.match(match[0], /\breadonly rootHomeDir\?:\s*string;/);
+    assert.match(match[0], /\breadonly persistentHomeDir\?:\s*string;/);
+    assert.doesNotMatch(match[0], /\bgeminiDir\b/);
   });
 });

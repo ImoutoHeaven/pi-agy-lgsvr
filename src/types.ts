@@ -249,7 +249,9 @@ export function resolveConfig(input?: LgsvrConfigInput): LgsvrConfig {
 export interface ServerHandle {
   baseUrl: string;
   csrfToken: string;
-  /** Resolved --gemini_dir when backed by a persistent locked isolatedHome; undefined when ephemeral or fake. */
+  /** Resolved base isolated home containing `slots/` and `quota-display.json`. */
+  readonly rootHomeDir?: string;
+  /** Resolved --gemini_dir when backed by a persistent locked isolatedHome or slot; undefined when ephemeral or fake. */
   readonly persistentHomeDir?: string;
   onExit(cb: (code: number | null, signal: NodeJS.Signals | null) => void): void;
   dispose(): Promise<void>;
