@@ -1240,3 +1240,23 @@ test('does not drop onExit when child exits in the window before handle exit lis
     stage.cleanup();
   }
 });
+
+test('acquireExclusiveOwnerLock reclaims stale owner.lock when owner.lock.reclaim has a live PID but mtime >= 10_000 ms', () => {
+  const dir = mkdtempSync(join(REAL_TMP, 'pi-agy-lgsvr-reclaim-age-'));
+  try {
+    const lockPath = join(dir, 'owner.lock');
+    const reclaimPath = join(dir, 'owner.lock.reclaim');
+    writeFileSync(lockPath, JSON.stringify({ pid: 999_999_991, createdAt: '2026-01-01T00:00:00Z' }), 'utf8');
+    writeFileSync(reclaimPath, JSON.stringify({ pid: process.pid, createdAt: '2026-01-01T00:00:00Z' }), 'utf8');
+
+    const oldDate = new Date(Date.now() - 15_000);
+    utimesSync(reclaimPath, oldDate, oldDate);
+
+    assert.equal(acquireExclusiveOwnerLock(dir, process.pid), true);
+    assert.equal(existsSync(reclaimPath), false);
+    const owner = JSON.parse(readFileSync(lockPath, 'utf8'));
+    assert.equal(owner.pid, process.pid);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { normalizeContext } from '@earendil-works/pi-ai';
 import { initTheme } from '@earendil-works/pi-coding-agent';
@@ -2366,6 +2368,136 @@ describe('L5 Pi Coding Agent Extension Lifecycle & /agy-lgsvr Suite (100% offlin
       if (fake) {
         await fake.close();
       }
+    }
+  });
+
+  it('persists cold-start /agy-lgsvr quota used to quota-display.json, reads it on subsequent cold-start /agy-lgsvr quota, and guards undefined custom loader outcome', async () => {
+    const tempHome = mkdtempSync(join(realpathSync(tmpdir()), 'pi-agy-lgsvr-quota-cold-'));
+    const prevEnv = process.env.PI_AGY_LGSVR_QUOTA_DISPLAY;
+    delete process.env.PI_AGY_LGSVR_QUOTA_DISPLAY;
+    let fake1;
+    let fake2;
+    let pi1;
+    let pi2;
+
+    try {
+      // Cold-start instance 1: /agy-lgsvr quota used must start server, then persist quota-display.json
+      pi1 = createMockPi();
+      agyLgsvrExtension(pi1.api, {
+        async startServer(mcpUrl, mcpToken) {
+          fake1 = await createFakeLgsvr({ mcpUrl, mcpToken });
+          return { ...fake1.toServerHandle(), persistentHomeDir: tempHome };
+        },
+      });
+
+      const cmd1 = pi1.commands.get('agy-lgsvr');
+      const { ctx: cmdCtx1, notifications: notes1 } = createMockCommandContext();
+      await cmd1.handler('quota used', cmdCtx1);
+
+      const persistedPath = join(tempHome, 'quota-display.json');
+      assert.equal(existsSync(persistedPath), true, 'cold-start /agy-lgsvr quota used must persist quota-display.json');
+      assert.equal(JSON.parse(readFileSync(persistedPath, 'utf8')).mode, 'used');
+      assert.match(notes1.at(-1)?.message ?? '', /15%\s+used/i);
+
+      // Guard: ctx.ui.custom resolving undefined cancels cleanly without throwing
+      const cancelNotes = [];
+      await cmd1.handler('quota', {
+        hasUI: true,
+        ui: {
+          notify(message, type = 'info') {
+            cancelNotes.push({ message, type });
+          },
+          async custom() {
+            return undefined;
+          },
+        },
+      });
+      assert.equal(cancelNotes.length, 0);
+
+      await pi1.emit('session_shutdown', { type: 'session_shutdown', reason: 'quit' }, {});
+      pi1 = undefined;
+
+      // Cold-start instance 2: /agy-lgsvr quota (no arg) must read 'used' from quota-display.json after startup
+      pi2 = createMockPi();
+      agyLgsvrExtension(pi2.api, {
+        async startServer(mcpUrl, mcpToken) {
+          fake2 = await createFakeLgsvr({ mcpUrl, mcpToken });
+          return { ...fake2.toServerHandle(), persistentHomeDir: tempHome };
+        },
+      });
+
+      const cmd2 = pi2.commands.get('agy-lgsvr');
+      const { ctx: cmdCtx2, notifications: notes2 } = createMockCommandContext();
+      await cmd2.handler('quota', cmdCtx2);
+      assert.match(notes2.at(-1)?.message ?? '', /15%\s+used/i);
+
+      await pi2.emit('session_shutdown', { type: 'session_shutdown', reason: 'quit' }, {});
+      pi2 = undefined;
+    } finally {
+      if (pi1) await pi1.emit('session_shutdown', { type: 'session_shutdown', reason: 'quit' }, {});
+      if (pi2) await pi2.emit('session_shutdown', { type: 'session_shutdown', reason: 'quit' }, {});
+      if (prevEnv === undefined) {
+        delete process.env.PI_AGY_LGSVR_QUOTA_DISPLAY;
+      } else {
+        process.env.PI_AGY_LGSVR_QUOTA_DISPLAY = prevEnv;
+      }
+      if (fake1) await fake1.close();
+      if (fake2) await fake2.close();
+      rmSync(tempHome, { recursive: true, force: true });
+    }
+  });
+
+  it('prevents hasUI: false subagents from mutating or clearing the primary UI quota status pill on session_start/model_select', async () => {
+    let fake;
+    let pi;
+    const statusMap = new Map();
+    const sharedUi = {
+      notify() {},
+      setStatus(key, text) {
+        if (text === undefined) {
+          statusMap.delete(key);
+        } else {
+          statusMap.set(key, text);
+        }
+      },
+    };
+    const uiCtx = {
+      hasUI: true,
+      model: { id: 'gemini-3-flash', provider: PROVIDER_ID, api: PROVIDER_API },
+      sessionManager: { getSessionId: () => 'ui-pill-sid' },
+      ui: sharedUi,
+    };
+
+    try {
+      pi = createMockPi();
+      agyLgsvrExtension(pi.api, {
+        async startServer(mcpUrl, mcpToken) {
+          fake = await createFakeLgsvr({ mcpUrl, mcpToken });
+          return fake.toServerHandle();
+        },
+      });
+
+      await pi.commands.get('agy-lgsvr').handler('refresh', uiCtx);
+      assert.equal(statusMap.get('agy-lgsvr-quota'), 'AGY 85%');
+
+      // Non-UI subagent (hasUI: false) on another provider fires session_start and model_select
+      const subCtx = {
+        hasUI: false,
+        model: { id: 'gpt-4o', provider: 'openai', api: 'openai-responses' },
+        sessionManager: { getSessionId: () => 'sub-pill-sid' },
+        ui: sharedUi,
+      };
+      await pi.emit('session_start', { type: 'session_start', reason: 'startup' }, subCtx);
+      await pi.emit('model_select', { type: 'model_select' }, subCtx);
+      assert.equal(
+        statusMap.get('agy-lgsvr-quota'),
+        'AGY 85%',
+        'non-UI subagent must not clear primary UI quota status pill',
+      );
+      await pi.emit('session_shutdown', { type: 'session_shutdown', reason: 'quit' }, subCtx);
+    } finally {
+      if (pi) await pi.emit('session_shutdown', { type: 'session_shutdown', reason: 'quit' }, uiCtx);
+      if (fake) await fake.close();
     }
   });
 });

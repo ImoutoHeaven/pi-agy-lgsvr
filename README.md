@@ -8,7 +8,7 @@ Google Antigravity `language_server.exe` Cascade RPC provider extension (`antigr
 
 ```text
 Pi Coding Agent
-  └── index.ts (L5: provider "antigravity-lgsvr", globalThis singleton, cache_warming_decision, /agy-lgsvr)
+  └── index.ts (L5: provider "antigravity-lgsvr", globalThis singleton, quota status pill & alerts, cache_warming_decision, /agy-lgsvr)
         └── src/pi-adapter.ts (L4: TranscriptContext <-> Runtime, wire-honest thinkingLevelMap, error formatting)
               └── src/runtime.ts (L3: 16 concurrent sessions, __pi_agy_call_tool deltas, sessions.json, 6-step recovery)
                     ├── src/catalog.ts (L2: live GetAvailableModels catalog + 120s TTL quota cache)
@@ -25,7 +25,7 @@ Core capabilities and invariants:
 - **Doorstop-only production runtime**: Production execution requires `dbghelp.dll` and all 17 enabled `lgsvr-mods/*.json` (including `context-1m` for full 1M context retention alongside `no-builtin-tools`, `no-checkpoint`, and truncation/timeout removal mods) next to `language_server.exe`. Missing/disabled mods, symlinks, or `AGY_DOORSTOP_DISABLE=1` fail closed.
 - **Concurrent multi-session & subagent execution**: Supports up to 16 concurrent live sessions and parallel subagents on one shared `language_server.exe` (`globalThis` singleton across `/reload` and subagent lifecycles), routing dynamic mid-turn tool additions and schema updates through `<harness_tool_update>` and `__pi_agy_call_tool` without blocking sibling turns.
 - **Durable trajectory recovery & multimodal replay**: Persists a 256-session LRU index in `<isolatedHome>/sessions.json`, verifies trajectories lazily across restarts via `GetCascadeTrajectorySteps`, supports native `RevertToCascadeStep` and `ForkConversation`, and replays up to 32 historical images (20 MiB cap) on fallback/delta turns.
-- **Loopback & secret hygiene**: Local Connect-RPC and MCP HTTP/SSE servers bind strictly to `127.0.0.1`. `--csrf_token` flags, CSRF headers, MCP bearer tokens, `ya29.*` tokens, and OAuth query parameters are redacted across errors and diagnostics.
+- **Loopback & secret hygiene**: Local Connect-RPC and MCP HTTP/SSE servers bind strictly to `127.0.0.1`. `--csrf_token` flags, CSRF headers, MCP bearer tokens, `ya29.*` tokens, OAuth query parameters, and JSON-quoted credential fields are redacted across errors and diagnostics.
 
 Full technical specification: [`docs/specs/pi-agy-lgsvr-mva.md`](docs/specs/pi-agy-lgsvr-mva.md).
 
@@ -59,7 +59,8 @@ Full technical specification: [`docs/specs/pi-agy-lgsvr-mva.md`](docs/specs/pi-a
 ## Configuration & Environment Variables
 
 - `PI_AGY_LGSVR_COMMAND`: Optional override path to a staged `language_server.exe` (defaults to `vendor/lgsvr/language_server.exe`). Its directory must contain non-symlink `dbghelp.dll` and all 17 enabled `lgsvr-mods/*.json`.
-- `PI_AGY_LGSVR_HOME`: Optional override path for the durable `--gemini_dir` directory holding trajectories, `sessions.json`, and `owner.lock` (defaults to `~/.pi/agent/antigravity-lgsvr`). When a secondary concurrent `pi` process contends on a live `owner.lock`, it falls back automatically to an ephemeral `--gemini_dir` for its process lifetime.
+- `PI_AGY_LGSVR_HOME`: Optional override path for the durable `--gemini_dir` directory holding trajectories, `sessions.json`, `quota-display.json`, and `owner.lock` (defaults to `~/.pi/agent/antigravity-lgsvr`). When a secondary concurrent `pi` process contends on a live `owner.lock`, it falls back automatically to persistent numbered slots (`<home>/slots/slot-1..8`) before using an ephemeral `--gemini_dir`.
+- `PI_AGY_LGSVR_QUOTA_DISPLAY`: Optional override (`remaining` or `used`) for the quota display mode persisted in `quota-display.json`.
 - `AGY_DOORSTOP_LOG`: Managed automatically by `src/server-process.ts` (`AGY_DOORSTOP_LOG=1`) so post-launch preflight verifies incremental per-PID `[OK] <modName>` entries across all 17 mods in `lgsvr-mods/doorstop.log`.
 - `AGY_DOORSTOP_DISABLE`: Setting `AGY_DOORSTOP_DISABLE=1` is rejected and fails closed (`doorstop_misconfigured`).
 
@@ -68,7 +69,7 @@ Full technical specification: [`docs/specs/pi-agy-lgsvr-mva.md`](docs/specs/pi-a
 | Command | Description |
 | --- | --- |
 | `/agy-lgsvr status` | Show runtime status, server/MCP URLs, active turn count, cached model count, and live/parked sessions (default when invoked with no arguments). |
-| `/agy-lgsvr quota [remaining\|used]` | Display model quota percentages and reset times using the 120s TTL catalog cache (or fetching live if unpopulated). |
+| `/agy-lgsvr quota [remaining\|used]` | Force-refresh live model quota (`force: true`) and reset times, persist the display mode to `quota-display.json` (`PI_AGY_LGSVR_QUOTA_DISPLAY` overrides), and update the `AGY XX%` status pill (with proactive `<= 20%` warning and `<= 5%` error alerts). |
 | `/agy-lgsvr refresh` | Force-refresh the live model catalog from `language_server.exe` and update registered Pi models immediately. |
 | `/agy-lgsvr models` | List available models with context windows, max output tokens, and image/reasoning capabilities. |
 | `/agy-lgsvr reset [sessionId]` | Delete and reset a specific Cascade session, or all live/persisted sessions if `sessionId` is omitted. |

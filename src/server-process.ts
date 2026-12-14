@@ -438,11 +438,8 @@ function acquireReclaimGuard(reclaimPath: string, pid: number): boolean {
   const st = assertLockNotSymlinkOrDir(reclaimPath, 'owner.lock.reclaim');
   if (st !== undefined) {
     const reclaimPid = readLockFilePid(reclaimPath);
-    if (reclaimPid !== undefined) {
-      if (isPidAliveSync(reclaimPid)) {
-        return false;
-      }
-    } else if (Date.now() - Number(st.mtimeMs) < RECLAIM_STALE_MS) {
+    const isFresh = Date.now() - Number(st.mtimeMs) < RECLAIM_STALE_MS;
+    if (isFresh && (reclaimPid === undefined || isPidAliveSync(reclaimPid))) {
       return false;
     }
 

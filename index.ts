@@ -635,7 +635,7 @@ async function runWithLoader<T>(
       );
       return loader;
     });
-    if (outcome.status === 'canceled') {
+    if (!outcome || outcome.status === 'canceled') {
       return { canceled: true };
     }
     if (outcome.status === 'error') {
@@ -783,6 +783,9 @@ export default function agyLgsvrExtension(
 
   const updateQuotaStatus = (ctx: Partial<ExtensionContext> | undefined): void => {
     if (!ctx || typeof ctx !== 'object' || isRunnerContextInvalidated(ctx)) {
+      return;
+    }
+    if (readCtxHasUI(ctx) === false) {
       return;
     }
     const ui = ctx.ui;
@@ -1095,15 +1098,14 @@ export default function agyLgsvrExtension(
               );
               return;
             }
-            if (rawMode === 'remaining' || rawMode === 'used') {
-              runtime.setQuotaDisplayMode(rawMode);
-            }
-            const mode = rawMode ?? runtime.getQuotaDisplayMode();
             const outcome = await runWithLoader(ctx, 'Fetching quota…', (signal) =>
-              runtime.getQuota({ force: true, mode, signal }),
+              runtime.getQuota({ force: true, mode: rawMode, signal }),
             );
             if (outcome.canceled) {
               return;
+            }
+            if (rawMode === 'remaining' || rawMode === 'used') {
+              runtime.setQuotaDisplayMode(rawMode);
             }
             notify(ctx, outcome.value.summary, outcome.value.level);
             updateQuotaStatus(ctx);
