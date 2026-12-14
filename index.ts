@@ -1,18 +1,21 @@
 /// <reference types="node" />
 
 /**
- * L5 Pi Coding Agent extension composition root (Spec §2.2, §3.8).
+ * L5 Pi Coding Agent extension composition root (Spec §2.2, §3.8.B).
  *
  * Strictly L5: imports ONLY from L0 (`./src/types.ts`), L3 (`./src/runtime.ts`),
  * L4 (`./src/pi-adapter.ts`), and `@earendil-works/pi-coding-agent`.
  *
- * Guarantees zero I/O at cold startup (`models: []`, no child processes, sockets,
- * or timers until first `refreshModels`, `streamSimple`, or `/agy-lgsvr` command).
+ * Guarantees zero I/O at cold startup (`models: toProviderModelConfigs(runtime.peekCachedModels())`),
+ * shares a single `LgsvrRuntime` across `/reload` and in-process subagents via
+ * `globalThis[Symbol.for('pi-agy-lgsvr.singleton')]` in production, suppresses
+ * redundant cache-warming turns, and provides `/agy-lgsvr` management commands.
  */
 
 import type {
   ExtensionAPI,
   ExtensionCommandContext,
+  ExtensionContext,
   ProviderConfig,
 } from '@earendil-works/pi-coding-agent';
 import {
@@ -22,37 +25,99 @@ import {
   PROVIDER_API_KEY,
   PROVIDER_BASE_URL,
   PROVIDER_ID,
-  redactAdapterSecrets,
   toProviderModelConfigs,
 } from './src/pi-adapter.ts';
 import { LgsvrRuntime } from './src/runtime.ts';
 import type { RuntimeStatus } from './src/runtime.ts';
+import { redactSecrets } from './src/types.ts';
 import type { CatalogModel, TestHostOverrides } from './src/types.ts';
 
 export { PROVIDER_API, PROVIDER_ID };
 
+const SINGLETON_KEY = Symbol.for('pi-agy-lgsvr.singleton');
 const COMMAND_NAME = 'agy-lgsvr';
-
 const SUBCOMMANDS = ['status', 'quota', 'refresh', 'models', 'reset', 'help'] as const;
 
 const COMMAND_USAGE = [
   'Usage: /agy-lgsvr <subcommand>',
   '  status                   Show runtime, server, MCP bridge, and live session status',
-  '  quota [remaining|used]   Fetch and display live model quota (default: remaining)',
-  '  refresh                  Refresh live model catalog from language_server.exe',
+  '  quota [remaining|used]   Display model quota (TTL-cached; default: remaining)',
+  '  refresh                  Force-refresh live model catalog from language_server.exe',
   '  models                   List available models and capabilities',
   '  reset [sessionId]        Reset one session (or all live sessions if omitted)',
   '  help                     Show this help message',
 ].join('\n');
 
+interface LgsvrSingletonState {
+  runtime: LgsvrRuntime;
+  activeSessions: Set<string>;
+  uiSessions: Set<string>;
+  mountedInstances: Set<symbol>;
+  contextTokens: WeakMap<object, string>;
+  nextContextSeq: number;
+}
+
+function createSingletonState(testHost?: TestHostOverrides): LgsvrSingletonState {
+  return {
+    runtime: new LgsvrRuntime(undefined, testHost),
+    activeSessions: new Set<string>(),
+    uiSessions: new Set<string>(),
+    mountedInstances: new Set<symbol>(),
+    contextTokens: new WeakMap<object, string>(),
+    nextContextSeq: 1,
+  };
+}
+
+function acquireExtensionState(testHost?: TestHostOverrides): LgsvrSingletonState {
+  if (testHost !== undefined) {
+    return createSingletonState(testHost);
+  }
+
+  const globalStore = globalThis as unknown as Record<symbol, unknown>;
+  const existing = globalStore[SINGLETON_KEY] as LgsvrSingletonState | undefined;
+  if (existing && typeof existing === 'object' && existing.runtime) {
+    if (!existing.runtime.getStatus().disposed) {
+      return existing;
+    }
+  }
+
+  const created = createSingletonState();
+  globalStore[SINGLETON_KEY] = created;
+  return created;
+}
+
+function resolveSessionKey(
+  state: LgsvrSingletonState,
+  ctx: Partial<ExtensionContext> | undefined,
+  instancePrefix: string,
+): string {
+  const sessionManager = ctx?.sessionManager;
+  if (sessionManager && typeof sessionManager.getSessionId === 'function') {
+    const rawId = sessionManager.getSessionId();
+    if (typeof rawId === 'string' && rawId.trim().length > 0) {
+      return `${instancePrefix}:session:${rawId.trim()}`;
+    }
+  }
+  if (ctx && typeof ctx === 'object') {
+    let token = state.contextTokens.get(ctx);
+    if (token === undefined) {
+      token = `ctx:${state.nextContextSeq}`;
+      state.nextContextSeq += 1;
+      state.contextTokens.set(ctx, token);
+    }
+    return `${instancePrefix}:${token}`;
+  }
+  return `${instancePrefix}:default`;
+}
+
 function formatRuntimeStatus(status: RuntimeStatus): string {
   const lines = [
-    `antigravity-lgsvr status:`,
+    'antigravity-lgsvr status:',
     `- running: ${status.running ? 'yes' : 'no'}${status.disposed ? ' (disposed)' : ''}`,
     `- server: ${status.serverBaseUrl ?? 'not started'}`,
     `- mcpBridge: ${status.mcpUrl ?? 'not started'}`,
     `- liveSessions: ${status.liveSessionCount} (parked: ${status.parkedSessionCount})`,
-    `- activeTurnLocked: ${status.activeTurnLocked ? 'yes' : 'no'}`,
+    `- activeTurns: ${status.activeTurnCount}`,
     `- cachedModels: ${status.cachedModelCount}`,
   ];
 
@@ -60,7 +125,7 @@ function formatRuntimeStatus(status: RuntimeStatus): string {
     lines.push('- sessions:');
     for (const s of status.sessions) {
       lines.push(
-        `  - ${s.sessionId}: cascade=${s.cascadeId}, model=${s.modelId}, steps=${s.lastStepCount}, anchors=${s.anchorCount}, parkedCalls=${s.parkedCallCount}${s.dirty ? ', dirty' : ''}`,
+        `  - ${s.sessionId}: cascade=${s.cascadeId}, model=${s.modelId}, steps=${s.lastStepCount}, anchors=${s.anchorCount}, activeTurn=${s.hasActiveTurn ? 'yes' : 'no'}, parkedCalls=${s.parkedCallCount}${s.dirty ? ', dirty' : ''}`,
       );
     }
   }
@@ -107,7 +172,14 @@ export default function agyLgsvrExtension(
   pi: ExtensionAPI,
   testHost?: TestHostOverrides,
 ): void {
-  const runtime = new LgsvrRuntime(undefined, testHost);
+  const state = acquireExtensionState(testHost);
+  const runtime = state.runtime;
+  const instanceId = Symbol('pi-agy-lgsvr-instance');
+  const instancePrefix = `inst:${state.nextContextSeq}`;
+  state.nextContextSeq += 1;
+  state.mountedInstances.add(instanceId);
+  const instanceOwnedKeys = new Set<string>();
+
   const streamSimple = createStreamSimple(runtime);
   const refreshModels = createRefreshModels(runtime);
 
@@ -116,15 +188,73 @@ export default function agyLgsvrExtension(
     api: PROVIDER_API,
     baseUrl: PROVIDER_BASE_URL,
     apiKey: PROVIDER_API_KEY,
-    models: [],
+    models: toProviderModelConfigs(runtime.peekCachedModels()),
     streamSimple,
     refreshModels,
   };
 
   pi.registerProvider(PROVIDER_ID, baseProviderConfig);
 
-  pi.on('session_shutdown', async () => {
-    await runtime.dispose();
+  pi.on('session_start', (_event, ctx) => {
+    state.mountedInstances.add(instanceId);
+    const key = resolveSessionKey(state, ctx, instancePrefix);
+    instanceOwnedKeys.add(key);
+    state.activeSessions.add(key);
+    if (ctx?.hasUI !== false) {
+      state.uiSessions.add(key);
+    }
+  });
+
+  pi.on('session_shutdown', async (event, ctx) => {
+    const key = resolveSessionKey(state, ctx, instancePrefix);
+    state.activeSessions.delete(key);
+    state.uiSessions.delete(key);
+    for (const ownedKey of instanceOwnedKeys) {
+      state.activeSessions.delete(ownedKey);
+      state.uiSessions.delete(ownedKey);
+    }
+    instanceOwnedKeys.clear();
+    state.mountedInstances.delete(instanceId);
+
+    const reason = event?.reason;
+    const isReplacementOrReload =
+      reason === 'new' || reason === 'resume' || reason === 'fork' || reason === 'reload';
+
+    if (isReplacementOrReload) {
+      return;
+    }
+
+    const status = runtime.getStatus();
+
+    // Non-UI subagent shutdown must never dispose the shared runtime while any UI session,
+    // sibling active session/instance, active turn, or parked session exists (Spec §3.8.B).
+    if (ctx?.hasUI === false) {
+      if (
+        state.uiSessions.size > 0 ||
+        state.activeSessions.size > 0 ||
+        state.mountedInstances.size > 0 ||
+        status.activeTurnCount > 0 ||
+        status.parkedSessionCount > 0
+      ) {
+        return;
+      }
+    }
+
+    if (
+      (reason === 'quit' || reason === undefined) &&
+      state.uiSessions.size === 0 &&
+      state.activeSessions.size === 0
+    ) {
+      state.mountedInstances.clear();
+      await runtime.dispose();
+    }
+  });
+
+  pi.on('cache_warming_decision', (_event, ctx) => {
+    if (ctx?.model?.provider === PROVIDER_ID) {
+      return { action: 'stop' };
+    }
+    return undefined;
   });
 
   pi.registerCommand(COMMAND_NAME, {
@@ -172,7 +302,7 @@ export default function agyLgsvrExtension(
               return;
             }
             const mode = rawMode === 'used' ? 'used' : 'remaining';
-            const quota = await runtime.getQuota({ force: true, mode });
+            const quota = await runtime.getQuota({ force: false, mode });
             notify(ctx, `Model quota (${mode}):\n${quota.summary}`, 'info');
             return;
           }
@@ -224,7 +354,7 @@ export default function agyLgsvrExtension(
         }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        notify(ctx, `agy-lgsvr ${subcommand} failed: ${redactAdapterSecrets(message)}`, 'error');
+        notify(ctx, `agy-lgsvr ${subcommand} failed: ${redactSecrets(message)}`, 'error');
       }
     },
   });

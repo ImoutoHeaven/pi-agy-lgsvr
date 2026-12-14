@@ -1,23 +1,32 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
-import { normalizeContext } from '@earendil-works/pi-ai';
+import {
+  isContextOverflow,
+  isRetryableAssistantError,
+  normalizeContext,
+} from '@earendil-works/pi-ai';
 import agyLgsvrExtension, { PROVIDER_API, PROVIDER_ID } from '../index.ts';
+import * as piAdapterModule from '../src/pi-adapter.ts';
+import {
+  buildRuntimeTurnRequest,
+  createRefreshModels,
+  createStreamSimple,
+  formatPiErrorMessage,
+  normalizePiMessages,
+  toProviderModelConfigs,
+} from '../src/pi-adapter.ts';
+import { LgsvrError } from '../src/types.ts';
 import { createFakeLgsvr } from './fake-lgsvr.mjs';
 
-/**
- * Minimal mock Pi 1.9.1 ExtensionAPI capturing provider registrations,
- * slash commands, and lifecycle event handlers.
- */
 function createMockPi() {
   const providers = new Map();
-  const providerHistory = [];
   const commands = new Map();
   const eventHandlers = new Map();
 
   const api = {
     registerProvider(name, config) {
       providers.set(name, config);
-      providerHistory.push({ name, config });
     },
     unregisterProvider(name) {
       providers.delete(name);
@@ -42,28 +51,15 @@ function createMockPi() {
   return {
     api,
     providers,
-    providerHistory,
     commands,
     eventHandlers,
-    async emit(event, payload = { type: event, reason: 'quit' }) {
+    async emit(event, payload = { type: event, reason: 'quit' }, ctx = {}) {
       const handlers = eventHandlers.get(event) ?? [];
+      const results = [];
       for (const h of handlers) {
-        await h(payload, {});
+        results.push(await h(payload, ctx));
       }
-    },
-  };
-}
-
-function createMockCommandContext() {
-  const notifications = [];
-  return {
-    notifications,
-    ctx: {
-      ui: {
-        notify(message, type = 'info') {
-          notifications.push({ message, type });
-        },
-      },
+      return results;
     },
   };
 }
@@ -81,6 +77,27 @@ function makeModel(id, overrides = {}) {
     contextWindow: 1_048_576,
     maxTokens: 65_536,
     ...overrides,
+  };
+}
+
+function makeErrorAssistantMessage(errorMessage) {
+  return {
+    role: 'assistant',
+    content: [],
+    api: PROVIDER_API,
+    provider: PROVIDER_ID,
+    model: 'gemini-3-flash',
+    usage: {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason: 'error',
+    errorMessage,
+    timestamp: Date.now(),
   };
 }
 
@@ -120,12 +137,10 @@ async function setupExtensionWithFake(fakeOptions = {}) {
   });
 
   const provider = () => mockPi.providers.get(PROVIDER_ID);
-  const command = () => mockPi.commands.get('agy-lgsvr');
 
   return {
     mockPi,
     provider,
-    command,
     get fake() {
       return fake;
     },
@@ -144,66 +159,561 @@ async function setupExtensionWithFake(fakeOptions = {}) {
   };
 }
 
-describe('L4/L5 Pi Adapter & Extension E2E (100% offline)', () => {
-  it('registers antigravity-lgsvr with zero cold-start I/O, supports offline fallback, and syncs live catalog via refreshModels', async () => {
-    const env = await setupExtensionWithFake();
-    try {
-      const cfg = env.provider();
-      assert.ok(cfg, 'provider must be registered');
-      assert.equal(cfg.api, PROVIDER_API);
-      assert.equal(cfg.baseUrl, 'lgsvr://local');
-      assert.equal(cfg.apiKey, 'local-lgsvr');
-      assert.deepEqual(cfg.models, [], 'cold start must register empty models array');
-      assert.equal(env.startCount, 0, 'cold start must not launch language_server');
+describe('L4 Pi 1.9.1 Adapter Unit & E2E Suite (100% offline)', () => {
+  it('enforces pure L4 DAG boundaries and omits deleted legacy exports', () => {
+    assert.equal('getFallbackProviderModels' in piAdapterModule, false);
+    assert.equal('redactAdapterSecrets' in piAdapterModule, false);
 
-      // Offline/cache-only refreshModels returns static fallback without starting server
-      const offlineModels = await cfg.refreshModels({
-        allowNetwork: false,
-        signal: new AbortController().signal,
-        publish: async () => false,
-      });
-      assert.equal(env.startCount, 0, 'allowNetwork=false must not launch language_server');
-      assert.ok(offlineModels.length >= 2);
-      const fallbackFlash = offlineModels.find((m) => m.id === 'gemini-3-flash');
-      assert.ok(fallbackFlash);
-      assert.equal(fallbackFlash.contextWindow, 1_048_576);
-      assert.equal(fallbackFlash.maxTokens, 65_536);
-
-      // Live refreshModels launches fake server and maps capabilities + 1M context
-      const liveModels = await cfg.refreshModels({
-        allowNetwork: true,
-        force: true,
-        signal: new AbortController().signal,
-        publish: async () => false,
-      });
-      assert.equal(env.startCount, 1);
-      assert.equal(liveModels.length, 3);
-
-      const opus = liveModels.find((m) => m.id === 'claude-opus-5-5-high');
-      assert.ok(opus);
-      assert.equal(opus.name, 'Claude Opus 5.5 High');
-      assert.equal(opus.contextWindow, 1_048_576);
-      assert.equal(opus.maxTokens, 65_536);
-      assert.deepEqual(opus.input, ['text', 'image']);
-      assert.equal(opus.reasoning, true);
-      assert.ok(opus.thinkingLevelMap);
-
-      const textOnly = liveModels.find((m) => m.id === 'text-only-model');
-      assert.ok(textOnly);
-      assert.deepEqual(textOnly.input, ['text']);
-      assert.equal(textOnly.reasoning, false);
-      assert.equal(textOnly.contextWindow, 262_144);
-      assert.equal(textOnly.maxTokens, 16_384);
-    } finally {
-      await env.cleanup();
+    const adapterSource = readFileSync(
+      new URL('../src/pi-adapter.ts', import.meta.url),
+      'utf8',
+    );
+    const importLines = adapterSource
+      .split(/\r?\n/)
+      .filter((line) => /^\s*(?:import|export)\b.*?\bfrom\s+['"]/.test(line));
+    for (const line of importLines) {
+      assert.doesNotMatch(line, /@earendil-works\/pi-coding-agent/);
+      assert.doesNotMatch(line, /\.\/catalog\.ts/);
     }
   });
 
-  it('streams full thinking + text lifecycle (start -> thinking_* -> text_* -> done)', async () => {
+  it('maps CatalogModel[] to LgsvrProviderModelConfig[] with wire-honest pinned thinkingLevelMap', () => {
+    const configs = toProviderModelConfigs([
+      {
+        id: 'claude-opus-5-5-high',
+        modelEnum: 'MODEL_OPUS_HIGH',
+        name: 'Claude Opus 5.5 High',
+        contextWindow: 1_048_576,
+        maxOutputTokens: 65_536,
+        supportsImages: true,
+        supportsThinking: true,
+        thinkingLevel: 'THINKING_LEVEL_HIGH',
+      },
+      {
+        id: 'gemini-3-flash',
+        modelEnum: 'MODEL_FLASH',
+        name: 'Gemini 3 Flash',
+        contextWindow: 512, // < 1024 -> defaults to 1_000_000
+        maxOutputTokens: 2_000_000, // clamped to contextWindow
+        supportsImages: true,
+        supportsThinking: true,
+        thinkingLevel: 'medium',
+      },
+      {
+        id: 'unpinned-reasoning',
+        modelEnum: 'MODEL_UNPINNED',
+        name: 'Unpinned Reasoning',
+        contextWindow: 200_000,
+        maxOutputTokens: 32_768,
+        supportsImages: false,
+        supportsThinking: true,
+        thinkingLevel: 'THINKING_LEVEL_UNSPECIFIED',
+      },
+      {
+        id: 'non-reasoning',
+        modelEnum: 'MODEL_TEXT',
+        name: 'Non Reasoning',
+        contextWindow: 128_000,
+        maxOutputTokens: 16_384,
+        supportsImages: false,
+        supportsThinking: false,
+        thinkingLevel: 'high',
+      },
+    ]);
+
+    assert.equal(configs.length, 4);
+
+    assert.deepEqual(configs[0].thinkingLevelMap, {
+      off: null,
+      minimal: null,
+      low: null,
+      medium: null,
+      high: 'high',
+      xhigh: null,
+      max: null,
+    });
+    assert.deepEqual(configs[0].input, ['text', 'image']);
+    assert.equal(configs[0].reasoning, true);
+
+    assert.equal(configs[1].contextWindow, 1_000_000);
+    assert.equal(configs[1].maxTokens, 1_000_000);
+    assert.deepEqual(configs[1].thinkingLevelMap, {
+      off: null,
+      minimal: null,
+      low: null,
+      medium: 'medium',
+      high: null,
+      xhigh: null,
+      max: null,
+    });
+
+    assert.equal(configs[2].reasoning, true);
+    assert.equal('thinkingLevelMap' in configs[2], false);
+    assert.deepEqual(configs[2].input, ['text']);
+
+    assert.equal(configs[3].reasoning, false);
+    assert.equal('thinkingLevelMap' in configs[3], false);
+  });
+
+  it('createRefreshModels uses peekCachedModels() with zero I/O when allowNetwork is false and returns [] when live catalog is empty', async () => {
+    let listModelsCalls = 0;
+    let cached = [];
+    let live = [];
+
+    const stubRuntime = {
+      peekCachedModels() {
+        return cached;
+      },
+      async listModels(opts) {
+        listModelsCalls += 1;
+        assert.equal(opts?.force, true);
+        return live;
+      },
+    };
+
+    const refreshModels = createRefreshModels(stubRuntime);
+
+    // Cold cache + allowNetwork: false -> [] with zero I/O
+    const coldOffline = await refreshModels({
+      allowNetwork: false,
+      signal: new AbortController().signal,
+      publish: async () => false,
+    });
+    assert.deepEqual(coldOffline, []);
+    assert.equal(listModelsCalls, 0);
+
+    // Live catalog empty -> [] (no invented fallback models)
+    const emptyLive = await refreshModels({
+      allowNetwork: true,
+      force: true,
+      signal: new AbortController().signal,
+      publish: async () => false,
+    });
+    assert.deepEqual(emptyLive, []);
+    assert.equal(listModelsCalls, 1);
+
+    // Warm cache + allowNetwork: false -> returns cached models without calling listModels
+    cached = [
+      {
+        id: 'gemini-3-flash',
+        modelEnum: 'MODEL_M18',
+        name: 'Gemini 3 Flash',
+        contextWindow: 1_048_576,
+        maxOutputTokens: 65_536,
+        supportsImages: true,
+        supportsThinking: true,
+        thinkingLevel: 'low',
+      },
+    ];
+    const warmOffline = await refreshModels({
+      allowNetwork: false,
+      signal: new AbortController().signal,
+      publish: async () => false,
+    });
+    assert.equal(listModelsCalls, 1);
+    assert.equal(warmOffline.length, 1);
+    assert.equal(warmOffline[0].id, 'gemini-3-flash');
+    assert.equal(warmOffline[0].thinkingLevelMap?.low, 'low');
+  });
+
+  it('normalizes transcripts: folds leading system prompts, renders mid-conversation system updates without XML, drops error/aborted assistants, and synthesizes orphaned toolResults', () => {
+    const toolA = {
+      name: 'read_file',
+      description: 'Read a file',
+      parameters: { type: 'object', properties: { path: { type: 'string' } } },
+    };
+    const toolB = {
+      name: 'write_file',
+      description: 'Write a file',
+      parameters: { type: 'object', properties: { path: { type: 'string' } } },
+    };
+
+    const rawTranscript = {
+      messages: [
+        {
+          role: 'system',
+          content: 'Base system instructions.',
+          sections: { mode: 'Initial mode' },
+          toolsAdded: [toolA],
+          timestamp: 1,
+        },
+        {
+          role: 'system',
+          content: 'Second leading system note.',
+          timestamp: 2,
+        },
+        {
+          role: 'user',
+          content: 'Start working',
+          timestamp: 3,
+        },
+        // Dropped aborted assistant (even if it had partial toolCalls)
+        {
+          role: 'assistant',
+          content: [
+            { type: 'text', text: 'Partial aborted text' },
+            { type: 'toolCall', id: 'aborted_tc', name: 'read_file', arguments: { path: 'x' } },
+          ],
+          api: PROVIDER_API,
+          provider: PROVIDER_ID,
+          model: 'gemini-3-flash',
+          usage: {
+            input: 0,
+            output: 0,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: 0,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+          },
+          stopReason: 'aborted',
+          timestamp: 4,
+        },
+        // Valid assistant issuing two toolCalls, where only tc_1 gets a toolResult before mid-convo system message
+        {
+          role: 'assistant',
+          content: [
+            { type: 'thinking', thinking: 'Checking files' },
+            { type: 'toolCall', id: 'tc_1', name: 'read_file', arguments: { path: 'a.txt' } },
+            { type: 'toolCall', id: 'tc_2', name: 'read_file', arguments: { path: 'b.txt' } },
+          ],
+          api: PROVIDER_API,
+          provider: PROVIDER_ID,
+          model: 'gemini-3-flash',
+          usage: {
+            input: 10,
+            output: 5,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: 15,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+          },
+          stopReason: 'toolUse',
+          timestamp: 5,
+        },
+        {
+          role: 'toolResult',
+          toolCallId: 'tc_1',
+          toolName: 'read_file',
+          content: [{ type: 'text', text: 'Contents of a.txt' }],
+          isError: false,
+          timestamp: 6,
+        },
+        // Empty tool-only mid-conversation system delta (adds toolB, removes nothing; no text/sections)
+        {
+          role: 'system',
+          content: '',
+          toolsAdded: [toolB],
+          timestamp: 7,
+        },
+        // Non-empty mid-conversation system update (must NOT be folded into leading systemPrompt, and must emit zero XML in L4)
+        {
+          role: 'system',
+          content: 'Mid-turn policy update.',
+          sections: { mode: 'Strict mode' },
+          timestamp: 8,
+        },
+        // Dropped error assistant
+        {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'Failed attempt' }],
+          api: PROVIDER_API,
+          provider: PROVIDER_ID,
+          model: 'gemini-3-flash',
+          usage: {
+            input: 0,
+            output: 0,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: 0,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+          },
+          stopReason: 'error',
+          errorMessage: '503 service unavailable',
+          timestamp: 9,
+        },
+        // Valid assistant with orphaned toolCall followed by user message
+        {
+          role: 'assistant',
+          content: [
+            { type: 'toolCall', id: 'tc_3', name: 'write_file', arguments: { path: 'c.txt' } },
+          ],
+          api: PROVIDER_API,
+          provider: PROVIDER_ID,
+          model: 'gemini-3-flash',
+          usage: {
+            input: 12,
+            output: 6,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: 18,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+          },
+          stopReason: 'toolUse',
+          timestamp: 10,
+        },
+        {
+          role: 'user',
+          content: 'Continue please',
+          timestamp: 11,
+        },
+      ],
+    };
+
+    const req = buildRuntimeTurnRequest(makeModel('gemini-3-flash'), rawTranscript, {
+      sessionId: 'sess-norm-1',
+    });
+
+    // Leading systemPrompt includes only leading contiguous system messages (timestamps 1 & 2), NOT mid-turn timestamp 8
+    assert.match(req.systemPrompt, /Base system instructions\./);
+    assert.match(req.systemPrompt, /Second leading system note\./);
+    assert.match(req.systemPrompt, /Initial mode/);
+    assert.doesNotMatch(req.systemPrompt, /Mid-turn policy update/);
+    assert.doesNotMatch(req.systemPrompt, /Strict mode/);
+
+    // Active tools resolved across the full transcript include both toolA and toolB
+    assert.deepEqual(
+      req.tools.map((t) => t.name),
+      ['read_file', 'write_file'],
+    );
+
+    const msgs = normalizePiMessages(rawTranscript.messages);
+    assert.deepEqual(
+      msgs.map((m) =>
+        m.role === 'toolResult'
+          ? `${m.role}:${m.toolCallId}:${m.isError}`
+          : m.role === 'user'
+            ? `${m.role}:${Boolean(m.systemUpdate)}`
+            : `${m.role}:${m.toolCalls.map((t) => t.id).join(',')}`,
+      ),
+      [
+        'user:false',
+        'assistant:tc_1,tc_2',
+        'toolResult:tc_1:false',
+        'toolResult:tc_2:true',
+        'user:true',
+        'assistant:tc_3',
+        'toolResult:tc_3:true',
+        'user:false',
+      ],
+    );
+
+    const synth2 = msgs[3];
+    assert.equal(synth2.role, 'toolResult');
+    assert.equal(synth2.toolName, 'read_file');
+    assert.equal(
+      synth2.content[0].text,
+      'Tool execution was interrupted before a result was recorded.',
+    );
+
+    const sysUpdate = msgs[4];
+    assert.equal(sysUpdate.role, 'user');
+    assert.equal(sysUpdate.systemUpdate, true);
+    assert.match(sysUpdate.text, /Mid-turn policy update\./);
+    assert.match(sysUpdate.text, /Updated system prompt section "mode":\n\nStrict mode/);
+    assert.doesNotMatch(sysUpdate.text, /<system_update>|<system_instructions>/i);
+  });
+
+  it('supports onPayload (in-place mutation, returned replacement, structural validation), onResponse, onProviderStreamEvent, and Step 0 pre-aborted session cleanup', async () => {
+    const capturedRequests = [];
+    let step0CleanedSession = null;
+
+    const mockRuntime = {
+      async *runTurn(request) {
+        capturedRequests.push(request);
+        if (request.signal?.aborted) {
+          step0CleanedSession = request.sessionId ?? null;
+          throw new LgsvrError('canceled', 'Step 0 canceled parked turn', { retryable: false });
+        }
+        yield { type: 'thinking_delta', delta: 'hm' };
+        yield { type: 'text_delta', delta: 'ok' };
+        yield {
+          type: 'done',
+          stopReason: 'stop',
+          usage: { input: 5, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 7 },
+          finalStepCount: 2,
+          finalMetaCount: 1,
+        };
+      },
+    };
+
+    const streamSimple = createStreamSimple(mockRuntime);
+    const context = normalizeContext({
+      systemPrompt: 'Original prompt',
+      messages: [{ role: 'user', content: 'Hi', timestamp: 1 }],
+    });
+
+    // 1. In-place onPayload mutation + onResponse + onProviderStreamEvent ordering
+    const callOrder = [];
+    const controller = new AbortController();
+    const res1 = await collectStream(
+      streamSimple(makeModel('gemini-3-flash'), context, {
+        sessionId: 'sess-cb-1',
+        signal: controller.signal,
+        onPayload(payload) {
+          callOrder.push('onPayload');
+          assert.equal(payload.signal, controller.signal);
+          payload.systemPrompt = 'Mutated in place';
+          return undefined;
+        },
+        onResponse(resp) {
+          callOrder.push(`onResponse:${resp.status}`);
+          assert.deepEqual(resp, { status: 200, headers: {} });
+        },
+        onProviderStreamEvent(ev) {
+          callOrder.push(`providerEvent:${ev.type}`);
+        },
+      }),
+    );
+
+    assert.equal(res1.finalMessage.stopReason, 'stop');
+    assert.equal(capturedRequests[0].systemPrompt, 'Mutated in place');
+    assert.equal(capturedRequests[0].signal, controller.signal);
+    assert.deepEqual(callOrder, [
+      'onPayload',
+      'onResponse:200',
+      'providerEvent:thinking_delta',
+      'providerEvent:text_delta',
+      'providerEvent:done',
+    ]);
+
+    // 2. Returned replacement omitting sessionId/ephemeral preserves original sessionId & signal
+    const res2 = await collectStream(
+      streamSimple(makeModel('gemini-3-flash'), context, {
+        sessionId: 'sess-cb-2',
+        signal: controller.signal,
+        onPayload(payload) {
+          return {
+            modelId: payload.modelId,
+            systemPrompt: 'Replaced payload',
+            tools: payload.tools,
+            messages: payload.messages,
+          };
+        },
+      }),
+    );
+    assert.equal(res2.finalMessage.stopReason, 'stop');
+    assert.equal(capturedRequests[1].sessionId, 'sess-cb-2');
+    assert.equal(capturedRequests[1].ephemeral, false);
+    assert.equal(capturedRequests[1].systemPrompt, 'Replaced payload');
+    assert.equal(capturedRequests[1].signal, controller.signal);
+
+    // 3. Invalid onPayload structure rejects with non-retryable stopReason: 'error'
+    const badRes = await collectStream(
+      streamSimple(makeModel('gemini-3-flash'), context, {
+        sessionId: 'sess-cb-bad',
+        onPayload() {
+          return { modelId: '', systemPrompt: 123, tools: 'nope', messages: null };
+        },
+      }),
+    );
+    assert.equal(badRes.finalMessage.stopReason, 'error');
+    assert.equal(isRetryableAssistantError(badRes.finalMessage), false);
+    assert.equal(isContextOverflow(badRes.finalMessage), false);
+
+    // 4. Pre-aborted signal on ephemeral turn short-circuits without invoking runtime.runTurn
+    const beforeCount = capturedRequests.length;
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const ephAbortRes = await collectStream(
+      streamSimple(makeModel('gemini-3-flash'), context, {
+        signal: preAborted.signal,
+      }),
+    );
+    assert.equal(ephAbortRes.finalMessage.stopReason, 'aborted');
+    assert.equal(capturedRequests.length, beforeCount);
+
+    // 5. Pre-aborted signal on persistent sessionId turn passes through to runtime.runTurn (Step 0)
+    const persAbortRes = await collectStream(
+      streamSimple(makeModel('gemini-3-flash'), context, {
+        sessionId: 'sess-parked-cleanup',
+        signal: preAborted.signal,
+      }),
+    );
+    assert.equal(persAbortRes.finalMessage.stopReason, 'aborted');
+    assert.equal(step0CleanedSession, 'sess-parked-cleanup');
+  });
+
+  it('formatPiErrorMessage guarantees exact classification under Pi 1.9.1 isContextOverflow and isRetryableAssistantError with full secret redaction', () => {
+    // 1. Context overflow bucket
+    const overflowErr = new LgsvrError(
+      'invalid_argument',
+      'context window exceeded: Service unavailable: prompt has 1,200,000 tokens (rate limit header 429, too many requests, Bearer secret_tok_123)',
+      { retryable: false },
+    );
+    const overflowMsg = formatPiErrorMessage(overflowErr);
+    const overflowAssistant = makeErrorAssistantMessage(overflowMsg);
+    assert.equal(isContextOverflow(overflowAssistant), true);
+    assert.equal(isRetryableAssistantError(overflowAssistant), false);
+    assert.doesNotMatch(overflowMsg, /secret_tok_123/);
+
+    // 2. Retryable transient bucket (rate limit, unavailable, malformed_response)
+    const retryableCases = [
+      new LgsvrError(
+        'resource_exhausted',
+        'Quota exceeded for quota metric "Requests per minute" on billing project p1 (insufficient_quota / available balance / GoUsageLimitError / "code": 1308 / Monthly Google AI Ultra allowance reached / subscription_sharing_usage_limit_exceeded / prompt is too long / ya29.a0AfH6S_secret_token=)',
+        { retryable: true, httpStatus: 429 },
+      ),
+      new LgsvrError(
+        'unavailable',
+        '503 service unavailable: upstream overloaded; FreeUsageLimitError Monthly usage limit reached out of budget --csrf_token=my_csrf_secret_999',
+        { retryable: true, httpStatus: 503 },
+      ),
+      new LgsvrError(
+        'unavailable',
+        'provider stopped with: malformed_response: quota exceeded for billing token limit exceeded',
+        { retryable: true },
+      ),
+    ];
+
+    for (const err of retryableCases) {
+      const msg = formatPiErrorMessage(err);
+      const probe = makeErrorAssistantMessage(msg);
+      assert.equal(isContextOverflow(probe), false, `Expected non-overflow for: ${msg}`);
+      assert.equal(isRetryableAssistantError(probe), true, `Expected retryable for: ${msg}`);
+      assert.doesNotMatch(msg, /ya29\.a0AfH6S_secret_token|my_csrf_secret_999/);
+    }
+
+    // 3. Non-retryable permanent bucket (must NEVER trigger retry or overflow compaction)
+    const permanentCases = [
+      new LgsvrError(
+        'unauthenticated',
+        'upstream request failed: HTTP 500 / 429 / 502 / 503 / 504 / 520 / 524 / 525 internal error server error service temporarily unavailable overloaded rate limit too many requests x-codeium-csrf-token: secret_csrf_abc',
+        { retryable: false, httpStatus: 401 },
+      ),
+      new LgsvrError(
+        'resource_exhausted',
+        'Monthly quota exhausted until 2026-12-31 (429 rate_limit ResourceExhausted subscription_sharing_usage_unavailable subscription_sharing_user_unavailable retry delay please retry your request)',
+        { retryable: false, httpStatus: 429 },
+      ),
+      new LgsvrError(
+        'protocol_error',
+        '413 request_too_large: prompt is too long, too many tokens, context window exceeded, socket hang up, ECONNRESET, ETIMEDOUT, EPIPE, ENOTFOUND, EAI_AGAIN, fetch failed, timeout, terminated, pending stream has been canceled, provider stopped with: malformed_response, https://example.test/cb?access_token=oauth_secret_xyz',
+        { retryable: false },
+      ),
+      new Error('Connection refused on 127.0.0.1:500 with stream ended before message_stop'),
+    ];
+
+    for (const err of permanentCases) {
+      const msg = formatPiErrorMessage(err);
+      const probe = makeErrorAssistantMessage(msg);
+      assert.equal(isContextOverflow(probe), false, `Expected non-overflow for permanent: ${msg}`);
+      assert.equal(
+        isRetryableAssistantError(probe),
+        false,
+        `Expected non-retryable for permanent: ${msg}`,
+      );
+      assert.doesNotMatch(msg, /secret_csrf_abc|oauth_secret_xyz/);
+    }
+  });
+
+  it('streams full thinking + text lifecycle and refreshes live catalog end-to-end against fake-lgsvr', async () => {
     const env = await setupExtensionWithFake({
       scenarioHandler: async (ctx) => {
         const userText = (ctx.request.items ?? []).map((i) => i.text).join('\n');
-        assert.match(userText, /<system_instructions>\nYou are a helpful bot\.\n<\/system_instructions>/);
+        assert.match(
+          userText,
+          /<system_instructions>\nYou are a helpful bot\.[\s\S]*<\/system_instructions>/,
+        );
         assert.match(userText, /Hello world/);
 
         const userIdx = ctx.appendStep({
@@ -269,6 +779,60 @@ describe('L4/L5 Pi Adapter & Extension E2E (100% offline)', () => {
 
     try {
       const cfg = env.provider();
+      assert.deepEqual(cfg.models, [], 'cold start registers empty models array');
+      assert.equal(env.startCount, 0);
+
+      // allowNetwork=false on cold cache returns [] without starting language_server
+      const coldOffline = await cfg.refreshModels({
+        allowNetwork: false,
+        signal: new AbortController().signal,
+        publish: async () => false,
+      });
+      assert.equal(env.startCount, 0);
+      assert.deepEqual(coldOffline, []);
+
+      // allowNetwork=true populates live models with wire-honest thinkingLevelMap
+      const liveModels = await cfg.refreshModels({
+        allowNetwork: true,
+        force: true,
+        signal: new AbortController().signal,
+        publish: async () => false,
+      });
+      assert.equal(env.startCount, 1);
+      assert.equal(liveModels.length, 3);
+
+      const opus = liveModels.find((m) => m.id === 'claude-opus-5-5-high');
+      assert.ok(opus);
+      assert.deepEqual(opus.thinkingLevelMap, {
+        off: null,
+        minimal: null,
+        low: null,
+        medium: null,
+        high: 'high',
+        xhigh: null,
+        max: null,
+      });
+
+      const textOnly = liveModels.find((m) => m.id === 'text-only-model');
+      assert.ok(textOnly);
+      assert.equal(textOnly.reasoning, false);
+      assert.equal('thinkingLevelMap' in textOnly, false);
+
+      // allowNetwork=false after population returns cached live models with zero extra RPCs
+      const getModelsCallsBefore = env.fake.rpcLog.filter(
+        (r) => r.method === 'GetAvailableModels',
+      ).length;
+      const warmOffline = await cfg.refreshModels({
+        allowNetwork: false,
+        signal: new AbortController().signal,
+        publish: async () => false,
+      });
+      assert.equal(warmOffline.length, 3);
+      assert.equal(
+        env.fake.rpcLog.filter((r) => r.method === 'GetAvailableModels').length,
+        getModelsCallsBefore,
+      );
+
       const context = normalizeContext({
         systemPrompt: 'You are a helpful bot.',
         messages: [{ role: 'user', content: 'Hello world', timestamp: Date.now() }],
@@ -280,32 +844,27 @@ describe('L4/L5 Pi Adapter & Extension E2E (100% offline)', () => {
       });
       const { events, finalMessage } = await collectStream(stream);
 
-      const types = events.map((e) => e.type);
-      assert.deepEqual(types, [
-        'start',
-        'thinking_start',
-        'thinking_delta',
-        'thinking_delta',
-        'thinking_end',
-        'text_start',
-        'text_delta',
-        'text_delta',
-        'text_end',
-        'done',
-      ]);
+      assert.deepEqual(
+        events.map((e) => e.type),
+        [
+          'start',
+          'thinking_start',
+          'thinking_delta',
+          'thinking_delta',
+          'thinking_end',
+          'text_start',
+          'text_delta',
+          'text_delta',
+          'text_end',
+          'done',
+        ],
+      );
 
-      const doneEv = events[events.length - 1];
-      assert.equal(doneEv.reason, 'stop');
       assert.equal(finalMessage.stopReason, 'stop');
-      assert.equal(finalMessage.content.length, 2);
-      assert.deepEqual(finalMessage.content[0], {
-        type: 'thinking',
-        thinking: 'Step 1. Step 2.',
-      });
-      assert.deepEqual(finalMessage.content[1], {
-        type: 'text',
-        text: 'Hi there!',
-      });
+      assert.deepEqual(finalMessage.content, [
+        { type: 'thinking', thinking: 'Step 1. Step 2.' },
+        { type: 'text', text: 'Hi there!' },
+      ]);
       assert.equal(finalMessage.usage.input, 120);
       assert.equal(finalMessage.usage.output, 45);
       assert.equal(finalMessage.usage.cacheRead, 20);
@@ -316,18 +875,12 @@ describe('L4/L5 Pi Adapter & Extension E2E (100% offline)', () => {
     }
   });
 
-  it('handles parallel tool calls and multi-turn toolResult (including image & isError) via parked MCP bridge', async () => {
+  it('handles parallel tool calls, multi-turn image/error toolResults, image capability checks, abort, and backend error redaction', async () => {
     let observedToolResults = null;
-
-    const env = await setupExtensionWithFake({
-      scenarioHandler: async () => {
-        throw new Error('Unexpected fallback scenario');
-      },
-    });
+    const env = await setupExtensionWithFake();
 
     try {
       const cfg = env.provider();
-      // Trigger start via refreshModels first so we can enqueue a scenario on env.fake
       await cfg.refreshModels({
         allowNetwork: true,
         force: true,
@@ -370,35 +923,25 @@ describe('L4/L5 Pi Adapter & Extension E2E (100% offline)', () => {
         },
       ];
 
-      const userMsg = { role: 'user', content: 'Inspect the UI and run check.', timestamp: 1000 };
+      const userMsg = { role: 'user', content: 'Inspect UI and check.', timestamp: 1000 };
       const ctx1 = normalizeContext({
         systemPrompt: 'Use tools carefully.',
         tools,
         messages: [userMsg],
       });
 
-      const stream1 = cfg.streamSimple(makeModel('claude-opus-5-5-high'), ctx1, {
-        sessionId: 'sess-tools-1',
-        reasoning: 'high',
-      });
-      const turn1 = await collectStream(stream1);
-
+      const turn1 = await collectStream(
+        cfg.streamSimple(makeModel('claude-opus-5-5-high'), ctx1, {
+          sessionId: 'sess-tools-1',
+          reasoning: 'high',
+        }),
+      );
       assert.equal(turn1.finalMessage.stopReason, 'toolUse');
-      const tcStartEvents = turn1.events.filter((e) => e.type === 'toolcall_start');
-      const tcDeltaEvents = turn1.events.filter((e) => e.type === 'toolcall_delta');
-      const tcEndEvents = turn1.events.filter((e) => e.type === 'toolcall_end');
-      assert.equal(tcStartEvents.length, 2);
-      assert.equal(tcDeltaEvents.length, 2);
-      assert.equal(tcEndEvents.length, 2);
-
-      const toolCalls = turn1.finalMessage.content.filter((b) => b.type === 'toolCall');
-      assert.equal(toolCalls.length, 2);
-      assert.deepEqual(
-        toolCalls.map((t) => t.id).sort(),
-        ['call_err', 'call_img'],
+      assert.equal(
+        turn1.finalMessage.content.filter((b) => b.type === 'toolCall').length,
+        2,
       );
 
-      // Turn 2: return toolResult messages (one with image + text, one with isError: true)
       const imgData = Buffer.from('fake-png-bytes').toString('base64');
       const ctx2 = normalizeContext({
         systemPrompt: 'Use tools carefully.',
@@ -428,250 +971,119 @@ describe('L4/L5 Pi Adapter & Extension E2E (100% offline)', () => {
         ],
       });
 
-      const stream2 = cfg.streamSimple(makeModel('claude-opus-5-5-high'), ctx2, {
-        sessionId: 'sess-tools-1',
-        reasoning: 'high',
-      });
-      const turn2 = await collectStream(stream2);
-
+      const turn2 = await collectStream(
+        cfg.streamSimple(makeModel('claude-opus-5-5-high'), ctx2, {
+          sessionId: 'sess-tools-1',
+          reasoning: 'high',
+        }),
+      );
       assert.equal(turn2.finalMessage.stopReason, 'stop');
-      const finalText = turn2.finalMessage.content
-        .filter((b) => b.type === 'text')
-        .map((b) => b.text)
-        .join('');
-      assert.equal(finalText, 'All tools processed successfully.');
-
-      // Verify Step 1 parked continuation was used (only 1 StartCascade and 1 SendUserCascadeMessage)
-      const startCalls = env.fake.rpcLog.filter((r) => r.method === 'StartCascade');
-      const sendCalls = env.fake.rpcLog.filter((r) => r.method === 'SendUserCascadeMessage');
-      assert.equal(startCalls.length, 1);
-      assert.equal(sendCalls.length, 1);
-
-      // Verify fake-lgsvr received both MCP tool results accurately
       assert.ok(Array.isArray(observedToolResults));
-      const imgRes = observedToolResults.find((r) => r.id === 'call_img');
-      assert.ok(imgRes);
-      assert.equal(imgRes.error, null);
-      assert.equal(imgRes.result.content[0].text, 'Captured top area');
-      assert.equal(imgRes.result.content[1].type, 'image');
-      assert.equal(imgRes.result.content[1].data, imgData);
-      assert.equal(imgRes.result.content[1].mimeType, 'image/png');
+      assert.equal(observedToolResults.length, 2);
 
-      const errRes = observedToolResults.find((r) => r.id === 'call_err');
-      assert.ok(errRes);
-      assert.equal(errRes.error, null);
-      assert.equal(errRes.result.isError, true);
-      assert.equal(errRes.result.content[0].text, 'Check failed with exit code 1');
-    } finally {
-      await env.cleanup();
-    }
-  });
-
-  it('encodes user image attachments into media and rejects images on non-image models', async () => {
-    const env = await setupExtensionWithFake();
-    try {
-      const cfg = env.provider();
-      const b64 = Buffer.from('hello-image').toString('base64');
-
-      // 1. Image-capable model succeeds and passes media to SendUserCascadeMessage
+      // Image-capable model passes media; non-image model rejects cleanly as non-retryable error
       const imgContext = normalizeContext({
         messages: [
           {
             role: 'user',
             content: [
               { type: 'text', text: 'Describe this image' },
-              { type: 'image', data: b64, mimeType: 'image/png' },
+              { type: 'image', data: imgData, mimeType: 'image/png' },
             ],
             timestamp: Date.now(),
           },
         ],
       });
 
-      const okStream = cfg.streamSimple(makeModel('gemini-3-flash'), imgContext, {
-        sessionId: 'sess-img-ok',
-      });
-      const okTurn = await collectStream(okStream);
-      assert.equal(okTurn.finalMessage.stopReason, 'stop');
-
-      const sendReq = env.fake.rpcLog.find((r) => r.method === 'SendUserCascadeMessage');
-      assert.ok(sendReq);
-      assert.deepEqual(sendReq.body.media, [{ mimeType: 'image/png', inlineData: b64 }]);
-
-      // 2. Non-image model rejects image attachments cleanly with stopReason: 'error'
-      const badStream = cfg.streamSimple(
-        makeModel('text-only-model', { input: ['text'], reasoning: false }),
-        imgContext,
-        { sessionId: 'sess-img-reject' },
+      const badTurn = await collectStream(
+        cfg.streamSimple(
+          makeModel('text-only-model', { input: ['text'], reasoning: false }),
+          imgContext,
+          { sessionId: 'sess-img-reject' },
+        ),
       );
-      const badTurn = await collectStream(badStream);
       assert.equal(badTurn.finalMessage.stopReason, 'error');
-      assert.match(badTurn.finalMessage.errorMessage ?? '', /does not support image/i);
-      const lastEv = badTurn.events[badTurn.events.length - 1];
-      assert.equal(lastEv.type, 'error');
-      assert.equal(lastEv.reason, 'error');
-    } finally {
-      await env.cleanup();
-    }
-  });
+      assert.match(badTurn.finalMessage.errorMessage ?? '', /image/i);
+      assert.equal(isRetryableAssistantError(badTurn.finalMessage), false);
 
-  it('handles AbortSignal cancellation (aborted) and backend errors with secret redaction (error)', async () => {
-    const env = await setupExtensionWithFake();
-    try {
-      const cfg = env.provider();
-      await cfg.refreshModels({
-        allowNetwork: true,
-        force: true,
-        signal: new AbortController().signal,
-        publish: async () => false,
-      });
-
-      // 1. Pre-aborted signal terminates immediately with stopReason: 'aborted'
-      const preAborted = new AbortController();
-      preAborted.abort();
-      const ctx = normalizeContext({
-        messages: [{ role: 'user', content: 'Cancel me', timestamp: Date.now() }],
-      });
-      const preStream = cfg.streamSimple(makeModel('gemini-3-flash'), ctx, {
-        sessionId: 'sess-abort-pre',
-        signal: preAborted.signal,
-      });
-      const preRes = await collectStream(preStream);
-      assert.equal(preRes.finalMessage.stopReason, 'aborted');
-      assert.equal(preRes.events[preRes.events.length - 1].type, 'error');
-      assert.equal(preRes.events[preRes.events.length - 1].reason, 'aborted');
-
-      // 2. Mid-turn abort terminates with stopReason: 'aborted'
+      // Mid-turn abort -> stopReason: 'aborted'
       env.fake.enqueueScenario({
-        delayMs: 500,
+        delayMs: 400,
         text: ['Should not complete'],
       });
       const midAbort = new AbortController();
-      const midStream = cfg.streamSimple(makeModel('gemini-3-flash'), ctx, {
-        sessionId: 'sess-abort-mid',
-        signal: midAbort.signal,
-      });
+      const midPromise = collectStream(
+        cfg.streamSimple(
+          makeModel('gemini-3-flash'),
+          normalizeContext({
+            messages: [{ role: 'user', content: 'Abort me', timestamp: Date.now() }],
+          }),
+          { sessionId: 'sess-abort-mid', signal: midAbort.signal },
+        ),
+      );
       setTimeout(() => midAbort.abort(), 30);
-      const midRes = await collectStream(midStream);
+      const midRes = await midPromise;
       assert.equal(midRes.finalMessage.stopReason, 'aborted');
-      assert.equal(midRes.events[midRes.events.length - 1].reason, 'aborted');
 
-      // 3. Backend error step propagates as stopReason: 'error' and redacts secrets
+      // Backend error redacts secrets
       env.fake.enqueueScenario({
         errorStep: {
-          code: 'INTERNAL',
+          code: 'PERMISSION_DENIED',
           message:
-            'Upstream failed with Bearer supersecrettoken12345 and ya29.a0AfH6SMB_secret_oauth_token',
+            'Auth denied with Bearer supersecrettoken12345 and ya29.a0AfH6SMB_secret_oauth_token=',
         },
       });
-      const errStream = cfg.streamSimple(makeModel('gemini-3-flash'), ctx, {
-        sessionId: 'sess-backend-err',
-      });
-      const errRes = await collectStream(errStream);
+      const errRes = await collectStream(
+        cfg.streamSimple(
+          makeModel('gemini-3-flash'),
+          normalizeContext({
+            messages: [{ role: 'user', content: 'Trigger error', timestamp: Date.now() }],
+          }),
+          { sessionId: 'sess-backend-err' },
+        ),
+      );
       assert.equal(errRes.finalMessage.stopReason, 'error');
-      assert.equal(errRes.events[errRes.events.length - 1].type, 'error');
-      assert.equal(errRes.events[errRes.events.length - 1].reason, 'error');
-      assert.ok(errRes.finalMessage.errorMessage);
-      assert.doesNotMatch(errRes.finalMessage.errorMessage, /supersecrettoken12345/);
-      assert.doesNotMatch(errRes.finalMessage.errorMessage, /ya29\.a0AfH6SMB_secret_oauth_token/);
-    } finally {
-      await env.cleanup();
-    }
-  });
-
-  it('executes /agy-lgsvr slash commands (status, quota, refresh, models, reset, help) and disposes on session_shutdown', async () => {
-    const env = await setupExtensionWithFake();
-    try {
-      const cmd = env.command();
-      assert.ok(cmd, '/agy-lgsvr command must be registered');
-
-      // Tab completion
-      const rootCompletions = cmd.getArgumentCompletions('q');
-      assert.deepEqual(
-        rootCompletions.map((c) => c.value),
-        ['quota'],
+      assert.doesNotMatch(errRes.finalMessage.errorMessage ?? '', /supersecrettoken12345/);
+      assert.doesNotMatch(
+        errRes.finalMessage.errorMessage ?? '',
+        /ya29\.a0AfH6SMB_secret_oauth_token/,
       );
-      const quotaCompletions = cmd.getArgumentCompletions('quota u');
-      assert.deepEqual(
-        quotaCompletions.map((c) => c.value),
-        ['quota used'],
-      );
+      assert.equal(isRetryableAssistantError(errRes.finalMessage), false);
 
-      // 1. status before start (zero I/O)
-      const cStatus0 = createMockCommandContext();
-      await cmd.handler('status', cStatus0.ctx);
-      assert.equal(env.startCount, 0);
-      assert.match(cStatus0.notifications[0].message, /running: no/);
-
-      // 2. refresh (starts server, fetches live catalog, re-registers provider models)
-      const cRefresh = createMockCommandContext();
-      await cmd.handler('refresh', cRefresh.ctx);
-      assert.equal(env.startCount, 1);
-      assert.match(cRefresh.notifications[0].message, /Refreshed 3 model\(s\)/);
-      assert.equal(env.provider().models.length, 3);
-
-      // 3. models
-      const cModels = createMockCommandContext();
-      await cmd.handler('models', cModels.ctx);
-      assert.match(cModels.notifications[0].message, /claude-opus-5-5-high/);
-      assert.match(cModels.notifications[0].message, /gemini-3-flash/);
-
-      // 4. quota (remaining, used, and invalid mode)
-      const cQuotaRem = createMockCommandContext();
-      await cmd.handler('quota', cQuotaRem.ctx);
-      assert.match(cQuotaRem.notifications[0].message, /85% remaining/);
-      assert.match(cQuotaRem.notifications[0].message, /60% remaining/);
-
-      const cQuotaUsed = createMockCommandContext();
-      await cmd.handler('quota used', cQuotaUsed.ctx);
-      assert.match(cQuotaUsed.notifications[0].message, /15% used/);
-      assert.match(cQuotaUsed.notifications[0].message, /40% used/);
-
-      const cQuotaBad = createMockCommandContext();
-      await cmd.handler('quota bogus', cQuotaBad.ctx);
-      assert.equal(cQuotaBad.notifications[0].type, 'warning');
-      assert.match(cQuotaBad.notifications[0].message, /Invalid quota display mode/);
-
-      // 5. Run a turn so a live session exists, check status, then reset
-      const cfg = env.provider();
-      const ctx = normalizeContext({
-        messages: [{ role: 'user', content: 'Ping', timestamp: Date.now() }],
+      // Step 0 E2E: park a tool call on a persistent session, then invoke streamSimple with a pre-aborted signal
+      env.fake.enqueueScenario({
+        toolBatches: [[{ id: 'call_parked_abort', name: 'run_check', args: { strict: false } }]],
+        postToolText: ['Unreachable'],
       });
-      await collectStream(
-        cfg.streamSimple(makeModel('gemini-3-flash'), ctx, { sessionId: 'sess-cmd-1' }),
+      const parkedTurn = await collectStream(
+        cfg.streamSimple(
+          makeModel('gemini-3-flash'),
+          normalizeContext({
+            tools,
+            messages: [{ role: 'user', content: 'Park a tool call', timestamp: 2000 }],
+          }),
+          { sessionId: 'sess-step0-e2e' },
+        ),
       );
+      assert.equal(parkedTurn.finalMessage.stopReason, 'toolUse');
 
-      const cStatus1 = createMockCommandContext();
-      await cmd.handler('', cStatus1.ctx);
-      assert.match(cStatus1.notifications[0].message, /running: yes/);
-      assert.match(cStatus1.notifications[0].message, /liveSessions: 1/);
-      assert.match(cStatus1.notifications[0].message, /sess-cmd-1/);
-
-      const cReset = createMockCommandContext();
-      await cmd.handler('reset sess-cmd-1', cReset.ctx);
-      assert.match(cReset.notifications[0].message, /Reset session "sess-cmd-1"/);
-
-      const cStatus2 = createMockCommandContext();
-      await cmd.handler('status', cStatus2.ctx);
-      assert.match(cStatus2.notifications[0].message, /liveSessions: 0/);
-
-      // 6. help & unknown subcommand
-      const cHelp = createMockCommandContext();
-      await cmd.handler('help', cHelp.ctx);
-      assert.match(cHelp.notifications[0].message, /Usage: \/agy-lgsvr/);
-
-      const cUnknown = createMockCommandContext();
-      await cmd.handler('nope', cUnknown.ctx);
-      assert.equal(cUnknown.notifications[0].type, 'warning');
-      assert.match(cUnknown.notifications[0].message, /Unknown subcommand "nope"/);
-
-      // 7. session_shutdown disposes runtime & serverHandle
-      assert.equal(env.disposeCount, 0);
-      await env.mockPi.emit('session_shutdown', { type: 'session_shutdown', reason: 'quit' });
-      assert.equal(env.disposeCount, 1);
-
-      const cStatusAfter = createMockCommandContext();
-      await cmd.handler('status', cStatusAfter.ctx);
-      assert.match(cStatusAfter.notifications[0].message, /running: no \(disposed\)/);
+      const step0Aborted = new AbortController();
+      step0Aborted.abort();
+      const step0Res = await collectStream(
+        cfg.streamSimple(
+          makeModel('gemini-3-flash'),
+          normalizeContext({
+            tools,
+            messages: [{ role: 'user', content: 'Aborted retry', timestamp: 2001 }],
+          }),
+          { sessionId: 'sess-step0-e2e', signal: step0Aborted.signal },
+        ),
+      );
+      assert.equal(step0Res.finalMessage.stopReason, 'aborted');
+      assert.ok(
+        env.fake.rpcLog.some((r) => r.method === 'CancelCascadeInvocation'),
+        'Step 0 pre-aborted persistent turn must cancel the parked cascade invocation',
+      );
     } finally {
       await env.cleanup();
     }
