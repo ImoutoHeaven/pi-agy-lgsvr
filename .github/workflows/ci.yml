@@ -56,7 +56,7 @@ jobs:
               if (!paths.has(req)) throw new Error('Missing required tarball file: ' + req);
             }
             const modCount = [...paths].filter((p) => p.startsWith('lgsvr-mods/') && p.endsWith('.json')).length;
-            if (modCount !== 17) throw new Error('Expected 17 lgsvr-mods/*.json in tarball, got ' + modCount);
+            if (modCount !== 18) throw new Error('Expected 18 lgsvr-mods/*.json in tarball, got ' + modCount);
             for (const p of paths) {
               if (/^(vendor|tests|docs|\\.github|doorstop\\/(build|tests))\\//.test(p)) {
                 throw new Error('Forbidden path leaked into tarball: ' + p);
@@ -153,7 +153,7 @@ jobs:
               if (!paths.has(req)) throw new Error('Missing required tarball file: ' + req);
             }
             const modCount = [...paths].filter((p) => p.startsWith('lgsvr-mods/') && p.endsWith('.json')).length;
-            if (modCount !== 17) throw new Error('Expected 17 lgsvr-mods/*.json in tarball, got ' + modCount);
+            if (modCount !== 18) throw new Error('Expected 18 lgsvr-mods/*.json in tarball, got ' + modCount);
             for (const p of paths) {
               if (/^(vendor|tests|docs|\\.github|doorstop\\/(build|tests))\\//.test(p)) {
                 throw new Error('Forbidden path leaked into tarball: ' + p);

@@ -366,7 +366,7 @@ test('rejects doorstop preflight failure (missing dbghelp.dll, missing context-1
   }
 });
 
-test('isolates mcp_config.json in per-spawn --config_dir, locks default <USERPROFILE>/.cache/antigravity-lgsvr, verifies 17 mods, detaches exit hook, and preserves durable state on dispose', async () => {
+test('isolates mcp_config.json in per-spawn --config_dir, locks default <USERPROFILE>/.cache/antigravity-lgsvr, verifies 18 mods, detaches exit hook, and preserves durable state on dispose', async () => {
   const stage = createValidStage();
   const dumpPath = join(stage.root, 'child-dump.json');
   const spawnedChildren = [];
@@ -884,7 +884,7 @@ test('rejects symlinked isolatedHome, symlinked ancestor directory, symlinked an
   }
 });
 
-test('fails closed and kills child when doorstop.log is missing 17th mod [OK], has wrong PID, or has [ERROR]', async () => {
+test('fails closed and kills child when doorstop.log is missing 18th mod [OK], has wrong PID, or has [ERROR]', async () => {
   for (const mode of ['missing_one', 'old_pid_only', 'error']) {
     const stage = createValidStage();
     const spawnedChildren = [];
