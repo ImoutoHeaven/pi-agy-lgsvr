@@ -89,11 +89,42 @@ jobs:
         with:
           node-version: '22.19.0'
 
-      - name: Configure MSYS2 MinGW-w64 PATH
+      - name: Configure MinGW-w64 PATH
         shell: pwsh
         run: |
-          "C:\msys64\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          & "C:\msys64\mingw64\bin\x86_64-w64-mingw32-gcc.exe" --version
+          $ErrorActionPreference = "Stop"
+          function Find-MinGWGcc {
+            $cmd = Get-Command x86_64-w64-mingw32-gcc.exe -ErrorAction SilentlyContinue
+            if ($cmd -and (Test-Path $cmd.Source)) {
+              return $cmd.Source
+            }
+            $candidates = @(
+              "C:\ProgramData\mingw64\mingw64\bin\x86_64-w64-mingw32-gcc.exe",
+              "C:\msys64\mingw64\bin\x86_64-w64-mingw32-gcc.exe",
+              "C:\msys64\ucrt64\bin\x86_64-w64-mingw32-gcc.exe",
+              "C:\Strawberry\c\bin\x86_64-w64-mingw32-gcc.exe"
+            )
+            foreach ($c in $candidates) {
+              if (Test-Path $c) {
+                return $c
+              }
+            }
+            return $null
+          }
+
+          $gccExe = Find-MinGWGcc
+          if (-not $gccExe) {
+            Write-Host "MinGW-w64 not preinstalled; installing via Chocolatey..."
+            choco install mingw -y --no-progress
+            $gccExe = Find-MinGWGcc
+          }
+          if (-not $gccExe) {
+            throw "Failed to locate x86_64-w64-mingw32-gcc.exe after MinGW-w64 setup"
+          }
+
+          $mingwBin = Split-Path -Parent $gccExe
+          Add-Content -Path $env:GITHUB_PATH -Value $mingwBin -Encoding utf8NoBOM
+          & $gccExe --version
 
       - name: Install dependencies
         run: npm install --no-audit --no-fund

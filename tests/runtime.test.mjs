@@ -2004,26 +2004,28 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
 
       // 10b. Full production runtime (NO testHost) falling back to ephemeral --gemini_dir due to owner.lock contention:
       // Build a tiny offline PE32+ wrapper exe + valid 17-mod doorstop layout delegating Connect-RPC to an in-process fake-lgsvr proxy!
-      const upstreamFake = await createFakeLgsvr({});
-      upstreamFake.enqueueScenario({ text: ['secondary ephemeral reply'] });
+      // Runs on win32 where PE32+ binaries and MinGW-w64 execute natively (including the Windows CI job).
+      if (process.platform === 'win32') {
+        const upstreamFake = await createFakeLgsvr({});
+        upstreamFake.enqueueScenario({ text: ['secondary ephemeral reply'] });
 
-      try {
-        const binDir = join(stageDir, 'bin');
-        const modsDir = join(binDir, 'lgsvr-mods');
-        mkdirSync(modsDir, { recursive: true });
-        writeFileSync(join(binDir, 'dbghelp.dll'), Buffer.from([0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00]));
-        for (const modName of REQUIRED_MOD_NAMES) {
-          copyFileSync(
-            join(REPO_ROOT, 'lgsvr-mods', `${modName}.json`),
-            join(modsDir, `${modName}.json`),
-          );
-        }
+        try {
+          const binDir = join(stageDir, 'bin');
+          const modsDir = join(binDir, 'lgsvr-mods');
+          mkdirSync(modsDir, { recursive: true });
+          writeFileSync(join(binDir, 'dbghelp.dll'), Buffer.from([0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00]));
+          for (const modName of REQUIRED_MOD_NAMES) {
+            copyFileSync(
+              join(REPO_ROOT, 'lgsvr-mods', `${modName}.json`),
+              join(modsDir, `${modName}.json`),
+            );
+          }
 
-        const childNodeScript = join(stageDir, 'ephemeral-child-proxy.mjs');
-        const pidFile = join(stageDir, 'child.pid');
-        writeFileSync(
-          childNodeScript,
-          `
+          const childNodeScript = join(stageDir, 'ephemeral-child-proxy.mjs');
+          const pidFile = join(stageDir, 'child.pid');
+          writeFileSync(
+            childNodeScript,
+            `
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import * as http from 'node:http';
 import { join } from 'node:path';
@@ -2078,18 +2080,17 @@ srv.listen(port, '127.0.0.1', () => {
   appendFileSync(join(MODS_DIR, 'doorstop.log'), lines, 'utf8');
 });
 `,
-          'utf8',
-        );
+            'utf8',
+          );
 
-        // Compile a tiny C11 PE32+ wrapper `language_server.exe` that execs `node ephemeral-child-proxy.mjs <args...>`
-        // (using _spawnv(_P_WAIT, ...) so wrapper PID === logged PID? Wait: child logs its own PID, so wrapper writes its OWN PID via env!)
-        const wrapperC = join(stageDir, 'wrapper.c');
-        const wrapperExe = join(binDir, 'language_server.exe');
-        const escapedNode = process.execPath.replace(/\\/g, '\\\\');
-        const escapedScript = childNodeScript.replace(/\\/g, '\\\\');
-        writeFileSync(
-          wrapperC,
-          `
+          // Compile a tiny C11 PE32+ wrapper `language_server.exe` that execs `node ephemeral-child-proxy.mjs <args...>`
+          const wrapperC = join(stageDir, 'wrapper.c');
+          const wrapperExe = join(binDir, 'language_server.exe');
+          const escapedNode = process.execPath.replace(/\\/g, '\\\\');
+          const escapedScript = childNodeScript.replace(/\\/g, '\\\\');
+          writeFileSync(
+            wrapperC,
+            `
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2130,65 +2131,66 @@ int main(void) {
   return (int)exit_code;
 }
 `,
-          'utf8',
-        );
-        // Update childNodeScript to log WRAPPER_PID in doorstop.log so assertDoorstopLogApplied matches wrapper.exe's PID!
-        writeFileSync(
-          childNodeScript,
-          readFileSync(childNodeScript, 'utf8').replaceAll(
-            '${process.pid}',
-            '${process.env.WRAPPER_PID || process.pid}',
-          ),
-          'utf8',
-        );
-
-        execFileSync('x86_64-w64-mingw32-gcc', ['-O2', wrapperC, '-o', wrapperExe], {
-          stdio: 'pipe',
-        });
-
-        const secondaryProd = new LgsvrRuntime({
-          command: wrapperExe,
-          microSettleMs: 15,
-          sseKeepaliveMs: 5_000,
-        });
-
-        try {
-          const secTurn = await collectTurn(
-            secondaryProd.runTurn({
-              sessionId: 'secondary-ephemeral-session',
-              ephemeral: false,
-              modelId: 'gemini-3-flash',
-              systemPrompt: 'sec',
-              tools: [],
-              messages: [userMsg('hello from secondary')],
-            }),
+            'utf8',
           );
-          assert.equal(secTurn.text, 'secondary ephemeral reply');
-          assert.equal(readFileSync(primarySessionsPath, 'utf8'), goldenJson);
+          // Update childNodeScript to log WRAPPER_PID in doorstop.log so assertDoorstopLogApplied matches wrapper.exe's PID!
+          writeFileSync(
+            childNodeScript,
+            readFileSync(childNodeScript, 'utf8').replaceAll(
+              '${process.pid}',
+              '${process.env.WRAPPER_PID || process.pid}',
+            ),
+            'utf8',
+          );
 
-          // Kill the spawned child proxy unexpectedly to trigger real production #handleServerExit with persistentHomeDir === undefined!
-          const childPid = Number(readFileSync(pidFile, 'utf8').trim());
+          execFileSync('x86_64-w64-mingw32-gcc', ['-O2', wrapperC, '-o', wrapperExe], {
+            stdio: 'pipe',
+          });
+
+          const secondaryProd = new LgsvrRuntime({
+            command: wrapperExe,
+            microSettleMs: 15,
+            sseKeepaliveMs: 5_000,
+          });
+
           try {
-            process.kill(childPid, 'SIGKILL');
-          } catch {
-            // Ignore if already exiting
-          }
-          const deadline = Date.now() + 3_000;
-          while (secondaryProd.getStatus().running && Date.now() < deadline) {
-            await new Promise((r) => setTimeout(r, 25));
-          }
-          assert.equal(secondaryProd.getStatus().running, false);
+            const secTurn = await collectTurn(
+              secondaryProd.runTurn({
+                sessionId: 'secondary-ephemeral-session',
+                ephemeral: false,
+                modelId: 'gemini-3-flash',
+                systemPrompt: 'sec',
+                tools: [],
+                messages: [userMsg('hello from secondary')],
+              }),
+            );
+            assert.equal(secTurn.text, 'secondary ephemeral reply');
+            assert.equal(readFileSync(primarySessionsPath, 'utf8'), goldenJson);
 
-          // Primary's sessions.json MUST remain 100% untouched after unexpected onExit and resetSession()!
-          assert.equal(readFileSync(primarySessionsPath, 'utf8'), goldenJson);
-          await secondaryProd.resetSession();
+            // Kill the spawned child proxy unexpectedly to trigger real production #handleServerExit with persistentHomeDir === undefined!
+            const childPid = Number(readFileSync(pidFile, 'utf8').trim());
+            try {
+              process.kill(childPid, 'SIGKILL');
+            } catch {
+              // Ignore if already exiting
+            }
+            const deadline = Date.now() + 3_000;
+            while (secondaryProd.getStatus().running && Date.now() < deadline) {
+              await new Promise((r) => setTimeout(r, 25));
+            }
+            assert.equal(secondaryProd.getStatus().running, false);
+
+            // Primary's sessions.json MUST remain 100% untouched after unexpected onExit and resetSession()!
+            assert.equal(readFileSync(primarySessionsPath, 'utf8'), goldenJson);
+            await secondaryProd.resetSession();
+            assert.equal(readFileSync(primarySessionsPath, 'utf8'), goldenJson);
+          } finally {
+            await secondaryProd.dispose();
+          }
           assert.equal(readFileSync(primarySessionsPath, 'utf8'), goldenJson);
         } finally {
-          await secondaryProd.dispose();
+          await upstreamFake.close();
         }
-        assert.equal(readFileSync(primarySessionsPath, 'utf8'), goldenJson);
-      } finally {
-        await upstreamFake.close();
       }
     } finally {
       if (prevEnvHome === undefined) {
