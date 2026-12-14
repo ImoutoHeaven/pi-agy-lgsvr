@@ -36,13 +36,25 @@ import {
   assertDoorstopReady,
   assertNoSymlinkAncestors,
 } from './doorstop.ts';
-import { DEFAULT_CONFIG, LgsvrError, redactSecrets } from './types.ts';
+import {
+  getEnvCaseInsensitive,
+  isPlainRecord,
+  LgsvrError,
+  redactSecrets,
+  resolveConfig,
+} from './types.ts';
 import type { LgsvrConfig, LgsvrConfigInput, ServerHandle } from './types.ts';
 
 const DEFAULT_MAX_LAUNCH_ATTEMPTS = 4;
 const DEFAULT_POLL_INTERVAL_MS = 100;
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 2_000;
 const MAX_DIAGNOSTIC_BYTES = 4_096;
+const MAX_PERSISTENT_SLOTS = 8;
+const RECLAIM_STALE_MS = 10_000;
+const RECLAIM_MAX_ATTEMPTS = 3;
+const RECLAIM_RETRY_DELAY_MS = 15;
+const WINDOWS_TRANSIENT_FS_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+const SLEEP_SYNC_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 
 const STRIPPED_ENV_KEYS_UPPER = new Set([
   'GEMINI_API_KEY',
@@ -97,26 +109,6 @@ interface SpawnIsolationSetup {
   readonly ownedLockPath: string | undefined;
   readonly perSpawnConfigDir: string;
   readonly mcpConfigPath: string;
-}
-
-function resolveConfig(input?: LgsvrConfigInput): LgsvrConfig {
-  if (!input) {
-    return DEFAULT_CONFIG;
-  }
-  return {
-    ...DEFAULT_CONFIG,
-    ...input,
-  };
-}
-
-function getEnvCaseInsensitive(env: NodeJS.ProcessEnv, targetKey: string): string | undefined {
-  const upper = targetKey.toUpperCase();
-  for (const [key, value] of Object.entries(env)) {
-    if (key.toUpperCase() === upper) {
-      return value;
-    }
-  }
-  return undefined;
 }
 
 function resolveHomeDir(baseEnv: NodeJS.ProcessEnv, hasCustomEnv: boolean): string {
@@ -241,28 +233,91 @@ function assertSafeExistingDir(dirPath: string, label: string): void {
   }
 }
 
-function assertLockNotSymlinkOrDir(lockPath: string): ReturnType<typeof lstatSync> {
+function assertLockNotSymlinkOrDir(
+  lockPath: string,
+  label = 'owner.lock',
+): ReturnType<typeof lstatSync> {
   const st = lstatSync(lockPath, { throwIfNoEntry: false });
   if (st === undefined) {
     return undefined;
   }
   if (st.isSymbolicLink()) {
-    throw new LgsvrError('failed_precondition', `Refusing symlink for owner.lock: ${lockPath}`, {
+    throw new LgsvrError('failed_precondition', `Refusing symlink for ${label}: ${lockPath}`, {
       retryable: false,
     });
   }
   if (!st.isFile()) {
     throw new LgsvrError(
       'failed_precondition',
-      `Expected regular file for owner.lock: ${lockPath}`,
+      `Expected regular file for ${label}: ${lockPath}`,
       { retryable: false },
     );
   }
   return st;
 }
 
-function tryCreateExclusiveLock(lockPath: string): boolean {
-  assertLockNotSymlinkOrDir(lockPath);
+function isWindowsTransientFsError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  return code !== undefined && WINDOWS_TRANSIENT_FS_CODES.has(code);
+}
+
+function sleepSyncMs(delayMs: number): void {
+  if (delayMs <= 0) {
+    return;
+  }
+  Atomics.wait(SLEEP_SYNC_BUFFER, 0, 0, delayMs);
+}
+
+function isPidAliveSync(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return false;
+  }
+  if (pid === process.pid) {
+    return true;
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException | undefined)?.code !== 'ESRCH';
+  }
+}
+
+function readLockFilePid(lockPath: string): number | undefined {
+  let rawText: string;
+  try {
+    rawText = readFileSync(lockPath, 'utf8');
+  } catch {
+    return undefined;
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return undefined;
+  }
+
+  if (!isPlainRecord(parsed)) {
+    return undefined;
+  }
+
+  const pid = parsed['pid'];
+  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) {
+    return undefined;
+  }
+  return pid;
+}
+
+type LockCreateResult = 'acquired' | 'exists' | 'busy';
+
+function tryCreateExclusiveLockFile(
+  lockPath: string,
+  pid: number,
+  label: string,
+  treatWindowsTransientAsBusy = false,
+): LockCreateResult {
+  assertLockNotSymlinkOrDir(lockPath, label);
 
   let fd: number;
   try {
@@ -270,19 +325,22 @@ function tryCreateExclusiveLock(lockPath: string): boolean {
   } catch (err) {
     const code = (err as NodeJS.ErrnoException | undefined)?.code;
     if (code === 'EEXIST') {
-      assertLockNotSymlinkOrDir(lockPath);
-      return false;
+      assertLockNotSymlinkOrDir(lockPath, label);
+      return 'exists';
+    }
+    if (treatWindowsTransientAsBusy && isWindowsTransientFsError(err)) {
+      return 'busy';
     }
     const message = err instanceof Error ? err.message : String(err);
     throw new LgsvrError(
       'failed_precondition',
-      `Failed to acquire owner.lock at ${lockPath}: ${message}`,
+      `Failed to acquire ${label} at ${lockPath}: ${message}`,
       { retryable: false, cause: err },
     );
   }
 
   try {
-    const payload = `${JSON.stringify({ pid: process.pid, startedAt: Date.now() })}\n`;
+    const payload = `${JSON.stringify({ pid, startedAt: Date.now() })}\n`;
     writeFileSync(fd, payload, { encoding: 'utf8' });
   } catch (err) {
     try {
@@ -298,7 +356,7 @@ function tryCreateExclusiveLock(lockPath: string): boolean {
     const message = err instanceof Error ? err.message : String(err);
     throw new LgsvrError(
       'failed_precondition',
-      `Failed to write owner.lock at ${lockPath}: ${message}`,
+      `Failed to write ${label} at ${lockPath}: ${message}`,
       { retryable: false, cause: err },
     );
   }
@@ -311,44 +369,153 @@ function tryCreateExclusiveLock(lockPath: string): boolean {
       // Best-effort permission tightening.
     }
   }
-  return true;
+  return 'acquired';
+}
+
+function unlinkWithWindowsRetry(filePath: string, label: string): 'ok' | 'busy' {
+  for (let attempt = 1; attempt <= RECLAIM_MAX_ATTEMPTS; attempt++) {
+    try {
+      unlinkSync(filePath);
+      return 'ok';
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'ENOENT') {
+        return 'ok';
+      }
+      if (isWindowsTransientFsError(err)) {
+        if (attempt < RECLAIM_MAX_ATTEMPTS) {
+          sleepSyncMs(RECLAIM_RETRY_DELAY_MS);
+          continue;
+        }
+        return 'busy';
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      throw new LgsvrError(
+        'failed_precondition',
+        `Failed to remove ${label} at ${filePath}: ${message}`,
+        { retryable: false, cause: err },
+      );
+    }
+  }
+  return 'busy';
+}
+
+function safeUnlinkRegularFile(filePath: string): void {
+  try {
+    const st = lstatSync(filePath, { throwIfNoEntry: false });
+    if (st !== undefined && !st.isSymbolicLink() && st.isFile()) {
+      unlinkWithWindowsRetry(filePath, 'owner.lock.reclaim');
+    }
+  } catch {
+    // Best-effort cleanup.
+  }
 }
 
 function isStaleDeadExternalLock(lockPath: string): boolean {
-  const st = assertLockNotSymlinkOrDir(lockPath);
+  const st = assertLockNotSymlinkOrDir(lockPath, 'owner.lock');
   if (st === undefined) {
     return true;
   }
 
-  let rawText: string;
+  const pid = readLockFilePid(lockPath);
+  if (pid === undefined || pid === process.pid) {
+    return false;
+  }
+
+  return !isPidAliveSync(pid);
+}
+
+function acquireReclaimGuard(reclaimPath: string, pid: number): boolean {
+  const firstAttempt = tryCreateExclusiveLockFile(reclaimPath, pid, 'owner.lock.reclaim', true);
+  if (firstAttempt === 'acquired') {
+    return true;
+  }
+  if (firstAttempt === 'busy') {
+    sleepSyncMs(RECLAIM_RETRY_DELAY_MS);
+    return tryCreateExclusiveLockFile(reclaimPath, pid, 'owner.lock.reclaim', true) === 'acquired';
+  }
+
+  const st = assertLockNotSymlinkOrDir(reclaimPath, 'owner.lock.reclaim');
+  if (st !== undefined) {
+    const reclaimPid = readLockFilePid(reclaimPath);
+    if (reclaimPid !== undefined) {
+      if (isPidAliveSync(reclaimPid)) {
+        return false;
+      }
+    } else if (Date.now() - Number(st.mtimeMs) < RECLAIM_STALE_MS) {
+      return false;
+    }
+
+    if (unlinkWithWindowsRetry(reclaimPath, 'owner.lock.reclaim') === 'busy') {
+      return false;
+    }
+  }
+
+  return tryCreateExclusiveLockFile(reclaimPath, pid, 'owner.lock.reclaim', true) === 'acquired';
+}
+
+/**
+ * Atomically acquires `<dir>/owner.lock` for `pid`, reclaiming stale dead-PID locks
+ * behind an exclusive `<dir>/owner.lock.reclaim` guard with Windows NTFS retry handling.
+ */
+export function acquireExclusiveOwnerLock(dir: string, pid: number = process.pid): boolean {
+  const lockPath = join(dir, 'owner.lock');
+  const firstAttempt = tryCreateExclusiveLockFile(lockPath, pid, 'owner.lock', true);
+  if (firstAttempt === 'acquired') {
+    return true;
+  }
+  if (firstAttempt === 'busy' || !isStaleDeadExternalLock(lockPath)) {
+    return false;
+  }
+
+  const reclaimPath = join(dir, 'owner.lock.reclaim');
+  if (!acquireReclaimGuard(reclaimPath, pid)) {
+    return false;
+  }
+
   try {
-    rawText = readFileSync(lockPath, 'utf8');
-  } catch {
-    return false;
-  }
+    for (let attempt = 1; attempt <= RECLAIM_MAX_ATTEMPTS; attempt++) {
+      if (!isStaleDeadExternalLock(lockPath)) {
+        return false;
+      }
 
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(rawText);
-  } catch {
-    return false;
-  }
+      const stBeforeUnlink = assertLockNotSymlinkOrDir(lockPath, 'owner.lock');
+      if (stBeforeUnlink !== undefined) {
+        if (unlinkWithWindowsRetry(lockPath, 'owner.lock') === 'busy') {
+          if (attempt < RECLAIM_MAX_ATTEMPTS) {
+            sleepSyncMs(RECLAIM_RETRY_DELAY_MS);
+            continue;
+          }
+          return false;
+        }
+      }
 
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      const createResult = tryCreateExclusiveLockFile(lockPath, pid, 'owner.lock', true);
+      if (createResult === 'acquired') {
+        return true;
+      }
+      if (createResult === 'exists' && !isStaleDeadExternalLock(lockPath)) {
+        return false;
+      }
+      if (attempt < RECLAIM_MAX_ATTEMPTS) {
+        sleepSyncMs(RECLAIM_RETRY_DELAY_MS);
+      }
+    }
     return false;
+  } finally {
+    safeUnlinkRegularFile(reclaimPath);
   }
+}
 
-  const pid = (parsed as Record<string, unknown>)['pid'];
-  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0 || pid === process.pid) {
-    return false;
-  }
+function ensureHomeWithAntigravity(dirPath: string, label: string): void {
+  assertSafeExistingOrMissingDir(dirPath, label);
+  mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  assertSafeExistingDir(dirPath, label);
 
-  try {
-    process.kill(pid, 0);
-    return false;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException | undefined)?.code === 'ESRCH';
-  }
+  const antigravityDir = join(dirPath, 'antigravity');
+  assertSafeExistingOrMissingDir(antigravityDir, `${label} antigravity directory`);
+  mkdirSync(antigravityDir, { recursive: true, mode: 0o700 });
+  assertSafeExistingDir(antigravityDir, `${label} antigravity directory`);
 }
 
 function acquireOwnerLockOrFallback(params: {
@@ -363,43 +530,14 @@ function acquireOwnerLockOrFallback(params: {
 } {
   const { resolvedHome, explicitIsolatedHome, realTmpRoot } = params;
 
-  assertSafeExistingOrMissingDir(resolvedHome, 'isolatedHome');
-  mkdirSync(resolvedHome, { recursive: true, mode: 0o700 });
-  assertSafeExistingDir(resolvedHome, 'isolatedHome');
+  ensureHomeWithAntigravity(resolvedHome, 'isolatedHome');
 
-  const antigravityDir = join(resolvedHome, 'antigravity');
-  assertSafeExistingOrMissingDir(antigravityDir, 'antigravity directory');
-  mkdirSync(antigravityDir, { recursive: true, mode: 0o700 });
-  assertSafeExistingDir(antigravityDir, 'antigravity directory');
-
-  const lockPath = join(resolvedHome, 'owner.lock');
-  let acquired = tryCreateExclusiveLock(lockPath);
-
-  if (!acquired && isStaleDeadExternalLock(lockPath)) {
-    const stBeforeUnlink = assertLockNotSymlinkOrDir(lockPath);
-    if (stBeforeUnlink !== undefined) {
-      try {
-        unlinkSync(lockPath);
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') {
-          const message = err instanceof Error ? err.message : String(err);
-          throw new LgsvrError(
-            'failed_precondition',
-            `Failed to reclaim stale owner.lock at ${lockPath}: ${message}`,
-            { retryable: false, cause: err },
-          );
-        }
-      }
-    }
-    acquired = tryCreateExclusiveLock(lockPath);
-  }
-
-  if (acquired) {
+  if (acquireExclusiveOwnerLock(resolvedHome, process.pid)) {
     return {
       geminiDir: resolvedHome,
       ownsGeminiDir: false,
       persistentHomeDir: resolvedHome,
-      ownedLockPath: lockPath,
+      ownedLockPath: join(resolvedHome, 'owner.lock'),
     };
   }
 
@@ -409,6 +547,24 @@ function acquireOwnerLockOrFallback(params: {
       `Explicit isolatedHome is already locked by another active runtime: ${resolvedHome}`,
       { retryable: false },
     );
+  }
+
+  const slotsDir = join(resolvedHome, 'slots');
+  assertSafeExistingOrMissingDir(slotsDir, 'slots directory');
+  mkdirSync(slotsDir, { recursive: true, mode: 0o700 });
+  assertSafeExistingDir(slotsDir, 'slots directory');
+
+  for (let slotIndex = 1; slotIndex <= MAX_PERSISTENT_SLOTS; slotIndex++) {
+    const slotDir = join(slotsDir, `slot-${slotIndex}`);
+    ensureHomeWithAntigravity(slotDir, `slot-${slotIndex}`);
+    if (acquireExclusiveOwnerLock(slotDir, process.pid)) {
+      return {
+        geminiDir: slotDir,
+        ownsGeminiDir: false,
+        persistentHomeDir: slotDir,
+        ownedLockPath: join(slotDir, 'owner.lock'),
+      };
+    }
   }
 
   const ephemeralHome = mkdtempSync(join(realTmpRoot, 'pi-agy-lgsvr-home-'));
@@ -1281,14 +1437,17 @@ export async function startLanguageServer(
     unexpectedExit = { code, signal: sig };
     activeChild = null;
     detachProcessExitHook();
-    runIdempotentCleanupSync();
 
-    for (const listener of [...exitListeners]) {
-      try {
-        listener(code, sig);
-      } catch {
-        // Never allow a listener exception to crash the process.
+    try {
+      for (const listener of [...exitListeners]) {
+        try {
+          listener(code, sig);
+        } catch {
+          // Never allow a listener exception to crash the process.
+        }
       }
+    } finally {
+      runIdempotentCleanupSync();
     }
   };
 

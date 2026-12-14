@@ -2090,4 +2090,447 @@ describe('TurnCoordinator (L2)', () => {
     assert.equal(raceEvents[0].delta, 'Recovered after abort');
     assert.equal(raceEvents[1].type, 'done');
   });
+
+  it('fires retryable unavailable stall error + best-effort cancel RPC on inactivity without duplicate canceled event, resets on frames, and clears on settleIdle', async () => {
+    // Subcase A: Watchdog resets on incoming stream frames, then fires when silent
+    const stubStall = createStubClient();
+    const coordStall = new TurnCoordinator({
+      client: stubStall.client,
+      cascadeId: 'cascade-inactivity-stall',
+      baselineStepCount: 0,
+      inactivityTimeoutMs: 60,
+    });
+
+    const stallPromise = collectEvents(
+      coordStall.start({
+        items: [{ text: 'Stall test' }],
+        modelEnum: 'MODEL_PLACEHOLDER_M18',
+      }),
+    );
+    await stubStall.streamStarted;
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Activity at 30ms resets the 60ms watchdog
+    stubStall.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: {
+            indices: [1],
+            steps: [
+              {
+                type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                status: 'CORTEX_STEP_STATUS_GENERATING',
+                plannerResponse: { response: 'Partial' },
+              },
+            ],
+          },
+        },
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 35));
+    // Another delta at 65ms total resets again (would have timed out at 60ms without reset)
+    stubStall.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: {
+            indices: [1],
+            steps: [
+              {
+                type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                status: 'CORTEX_STEP_STATUS_GENERATING',
+                plannerResponse: { response: 'Partial more' },
+              },
+            ],
+          },
+        },
+      },
+    });
+
+    // Now go silent -> watchdog fires ~60ms later
+    const stallEvents = await stallPromise;
+    // Allow microtask for fire-and-forget cancel RPC to register
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.equal(stallEvents.length, 3, 'must emit only 2 deltas + 1 stall error (no duplicate canceled)');
+    assert.deepEqual(stallEvents.slice(0, 2), [
+      { type: 'text_delta', delta: 'Partial' },
+      { type: 'text_delta', delta: ' more' },
+    ]);
+    assert.equal(stallEvents[2].type, 'error');
+    assert.equal(stallEvents[2].error.code, 'unavailable');
+    assert.equal(stallEvents[2].error.message, 'Cascade turn stalled due to inactivity');
+    assert.equal(stallEvents[2].error.retryable, true);
+    assert.equal(stubStall.cancelCalls.length, 1);
+    assert.equal(stubStall.cancelCalls[0].req.cascadeId, 'cascade-inactivity-stall');
+
+    // Subcase B: Watchdog is cleared when #settlingIdle begins (slow unary settle > inactivityTimeoutMs still succeeds)
+    const stubSlowSettle = createStubClient({
+      async getCascadeTrajectorySteps() {
+        await new Promise((r) => setTimeout(r, 90));
+        return {
+          steps: [
+            { type: 'CORTEX_STEP_TYPE_USER_INPUT' },
+            {
+              type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+              status: 'CORTEX_STEP_STATUS_DONE',
+              plannerResponse: { response: 'Settled ok' },
+            },
+          ],
+        };
+      },
+    });
+    const coordSlowSettle = new TurnCoordinator({
+      client: stubSlowSettle.client,
+      cascadeId: 'cascade-settle-clears-watchdog',
+      baselineStepCount: 0,
+      inactivityTimeoutMs: 40,
+    });
+    const slowSettlePromise = collectEvents(
+      coordSlowSettle.start({
+        items: [{ text: 'Slow settle' }],
+        modelEnum: 'MODEL_PLACEHOLDER_M18',
+      }),
+    );
+    await stubSlowSettle.streamStarted;
+    await new Promise((r) => setTimeout(r, 10));
+    stubSlowSettle.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_RUNNING' } });
+    stubSlowSettle.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_IDLE' } });
+
+    const slowSettleEvents = await slowSettlePromise;
+    assert.equal(slowSettleEvents.at(-1)?.type, 'done');
+    assert.equal(stubSlowSettle.cancelCalls.length, 0);
+
+    // Subcase C: inactivityTimeoutMs: 0 disables the watchdog completely
+    const stubDisabled = createStubClient({
+      steps: [
+        { type: 'CORTEX_STEP_TYPE_USER_INPUT' },
+        {
+          type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+          status: 'CORTEX_STEP_STATUS_DONE',
+          plannerResponse: { response: 'No timeout' },
+        },
+      ],
+    });
+    const coordDisabled = new TurnCoordinator({
+      client: stubDisabled.client,
+      cascadeId: 'cascade-inactivity-disabled',
+      baselineStepCount: 0,
+      inactivityTimeoutMs: 0,
+    });
+    const disabledPromise = collectEvents(
+      coordDisabled.start({
+        items: [{ text: 'Disabled' }],
+        modelEnum: 'MODEL_PLACEHOLDER_M18',
+      }),
+    );
+    await stubDisabled.streamStarted;
+    await new Promise((r) => setTimeout(r, 40));
+    stubDisabled.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_RUNNING' } });
+    stubDisabled.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_IDLE' } });
+    const disabledEvents = await disabledPromise;
+    assert.equal(disabledEvents.at(-1)?.type, 'done');
+  });
+
+  it('pauses inactivity watchdog only while #parkedCalls.size > 0, resumes on tool resume, and does not pause on unyielded #arrivedCalls', async () => {
+    // Subcase A: Pauses while parked in Pi (> 2x inactivityTimeoutMs), resumes after resumeWithToolResults and fires if silent
+    const stubParked = createStubClient();
+    const coordParked = new TurnCoordinator({
+      client: stubParked.client,
+      cascadeId: 'cascade-parked-pause',
+      baselineStepCount: 0,
+      inactivityTimeoutMs: 50,
+    });
+
+    const p1 = collectEvents(
+      coordParked.start({
+        items: [{ text: 'Run slow Pi tool' }],
+        modelEnum: 'MODEL_PLACEHOLDER_M18',
+      }),
+    );
+    await stubParked.streamStarted;
+    await new Promise((r) => setTimeout(r, 10));
+
+    stubParked.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: {
+            indices: [1, 2],
+            steps: [
+              {
+                type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                status: 'CORTEX_STEP_STATUS_DONE',
+                plannerResponse: {
+                  toolCalls: [{ id: 'park-1', name: 'slow_pi_tool', argumentsJson: '{}' }],
+                },
+              },
+              { type: 'CORTEX_STEP_TYPE_MCP_TOOL', status: 'CORTEX_STEP_STATUS_RUNNING' },
+            ],
+          },
+        },
+      },
+    });
+    const parkedCallPromise = coordParked.handleToolCall(
+      'slow_pi_tool',
+      {},
+      new AbortController().signal,
+    );
+
+    const ev1 = await p1;
+    assert.equal(ev1[0]?.type, 'tool_use');
+    assert.deepEqual(coordParked.parkedCallIds, ['park-1']);
+
+    // Wait > 2x inactivityTimeoutMs while parked in Pi -> must NOT fire watchdog!
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(stubParked.cancelCalls.length, 0, 'watchdog must stay paused while #parkedCalls.size > 0');
+    assert.deepEqual(coordParked.parkedCallIds, ['park-1']);
+
+    // Resume tool results -> #parkedCalls.size returns to 0 -> watchdog resumes and fires on subsequent silence
+    const p2 = collectEvents(
+      coordParked.resumeWithToolResults(
+        new Map([['park-1', { content: [{ type: 'text', text: 'tool done' }] }]]),
+      ),
+    );
+    await parkedCallPromise;
+
+    const ev2 = await p2;
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(ev2.length, 1);
+    assert.equal(ev2[0].type, 'error');
+    assert.equal(ev2[0].error.code, 'unavailable');
+    assert.equal(ev2[0].error.message, 'Cascade turn stalled due to inactivity');
+    assert.equal(ev2[0].error.retryable, true);
+    assert.equal(stubParked.cancelCalls.length, 1);
+
+    // Subcase B: Uncorrelated call sitting in #arrivedCalls (NOT yet yielded to Pi) must NOT pause watchdog
+    const stubArrived = createStubClient();
+    const coordArrived = new TurnCoordinator({
+      client: stubArrived.client,
+      cascadeId: 'cascade-arrived-not-paused',
+      baselineStepCount: 0,
+      inactivityTimeoutMs: 50,
+    });
+
+    const pArrived = collectEvents(
+      coordArrived.start({
+        items: [{ text: 'Arrived but never yielded' }],
+        modelEnum: 'MODEL_PLACEHOLDER_M18',
+      }),
+    );
+    await stubArrived.streamStarted;
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Call arrives in #arrivedCalls before PLANNER_RESPONSE DONE -> parkedCallIds is still []
+    const arrivedCallErrPromise = coordArrived
+      .handleToolCall('early_tool', {}, new AbortController().signal)
+      .catch((err) => err);
+    assert.equal(coordArrived.parkedCallCount, 1);
+    assert.deepEqual(coordArrived.parkedCallIds, []);
+
+    const arrivedEvents = await pArrived;
+    const arrivedCallErr = await arrivedCallErrPromise;
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.equal(arrivedEvents.length, 1);
+    assert.equal(arrivedEvents[0].type, 'error');
+    assert.equal(arrivedEvents[0].error.code, 'unavailable');
+    assert.equal(arrivedEvents[0].error.message, 'Cascade turn stalled due to inactivity');
+    assert.equal(arrivedEvents[0].error.retryable, true);
+    assert.ok(arrivedCallErr instanceof LgsvrError && arrivedCallErr.code === 'unavailable');
+    assert.equal(stubArrived.cancelCalls.length, 1);
+  });
+
+  it('cancel() during #settleIdle() aborts in-flight GetCascadeTrajectorySteps and GetCascadeTrajectoryGeneratorMetadata immediately', async () => {
+    let stepsSignalAborted = false;
+    let metaSignalAborted = false;
+    let bothStartedResolve;
+    let startedCount = 0;
+    const bothStarted = new Promise((resolve) => {
+      bothStartedResolve = resolve;
+    });
+
+    const stub = createStubClient({
+      getCascadeTrajectorySteps(_req, opts) {
+        startedCount += 1;
+        if (startedCount === 2) bothStartedResolve();
+        return new Promise((_resolve, reject) => {
+          assert.ok(opts?.signal, 'fetchTrajectoryStepsFrom must receive AbortSignal');
+          opts.signal.addEventListener(
+            'abort',
+            () => {
+              stepsSignalAborted = true;
+              reject(new LgsvrError('canceled', 'steps aborted'));
+            },
+            { once: true },
+          );
+        });
+      },
+      getCascadeTrajectoryGeneratorMetadata(_req, opts) {
+        startedCount += 1;
+        if (startedCount === 2) bothStartedResolve();
+        return new Promise((_resolve, reject) => {
+          assert.ok(opts?.signal, 'getCascadeTrajectoryGeneratorMetadata must receive AbortSignal');
+          opts.signal.addEventListener(
+            'abort',
+            () => {
+              metaSignalAborted = true;
+              reject(new LgsvrError('canceled', 'meta aborted'));
+            },
+            { once: true },
+          );
+        });
+      },
+    });
+
+    const coordinator = new TurnCoordinator({
+      client: stub.client,
+      cascadeId: 'cascade-cancel-settle',
+      baselineStepCount: 0,
+    });
+
+    const runPromise = collectEvents(
+      coordinator.start({
+        items: [{ text: 'Cancel during settle' }],
+        modelEnum: 'MODEL_PLACEHOLDER_M18',
+      }),
+    );
+    await stub.streamStarted;
+    await new Promise((r) => setTimeout(r, 10));
+
+    stub.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: {
+            indices: [1],
+            steps: [
+              {
+                type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                status: 'CORTEX_STEP_STATUS_DONE',
+                plannerResponse: { response: 'Done text' },
+              },
+            ],
+          },
+        },
+      },
+    });
+    stub.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_IDLE' } });
+
+    await bothStarted;
+    assert.equal(stepsSignalAborted, false);
+    assert.equal(metaSignalAborted, false);
+
+    const t0 = Date.now();
+    await coordinator.cancel();
+    const events = await runPromise;
+
+    assert.ok(Date.now() - t0 < 1_000, 'cancel() during #settleIdle() must abort immediately');
+    assert.equal(stepsSignalAborted, true, 'GetCascadeTrajectorySteps signal must be aborted');
+    assert.equal(metaSignalAborted, true, 'GetCascadeTrajectoryGeneratorMetadata signal must be aborted');
+    assert.equal(events.at(-1)?.type, 'error');
+    assert.equal(events.at(-1)?.error.code, 'canceled');
+  });
+
+  it('allowEmptyOutput: true settles 0-token turn cleanly with stopReason "stop" and actual watermarks, while default/false still fails with malformed_response', async () => {
+    const emptyTurnSteps = [
+      { type: 'CORTEX_STEP_TYPE_USER_INPUT' },
+      { type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE' },
+      { type: 'CORTEX_STEP_TYPE_USER_INPUT' },
+      {
+        type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+        status: 'CORTEX_STEP_STATUS_DONE',
+        plannerResponse: {
+          response: '   ',
+          stopReason: 'MAX_TOKENS',
+        },
+      },
+    ];
+    const metaResponse = {
+      generatorMetadata: [
+        { chatModel: { usage: { inputTokens: 100, outputTokens: 20 } } },
+        { chatModel: { usage: { inputTokens: 250, outputTokens: 0, cacheReadTokens: 120 } } },
+      ],
+    };
+
+    // Subcase A: allowEmptyOutput: true -> settles cleanly with stopReason: 'stop' and actual counts/usage
+    const stubAllowed = createStubClient({
+      steps: emptyTurnSteps,
+      async getCascadeTrajectoryGeneratorMetadata() {
+        return metaResponse;
+      },
+    });
+    const coordAllowed = new TurnCoordinator({
+      client: stubAllowed.client,
+      cascadeId: 'cascade-allow-empty',
+      baselineStepCount: 2,
+      baselineMetaCount: 1,
+      allowEmptyOutput: true,
+    });
+    const pAllowed = collectEvents(
+      coordAllowed.start({
+        items: [{ text: 'Continue' }],
+        modelEnum: 'MODEL_PLACEHOLDER_M18',
+      }),
+    );
+    await stubAllowed.streamStarted;
+    await new Promise((r) => setTimeout(r, 10));
+    stubAllowed.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_RUNNING' } });
+    stubAllowed.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_IDLE' } });
+
+    const evAllowed = await pAllowed;
+    assert.deepEqual(evAllowed, [
+      {
+        type: 'text_delta',
+        delta: '   ',
+      },
+      {
+        type: 'done',
+        stopReason: 'stop',
+        finalStepCount: 4,
+        finalMetaCount: 2,
+        usage: {
+          input: 250,
+          output: 0,
+          cacheRead: 120,
+          cacheWrite: 0,
+          totalTokens: 370,
+        },
+      },
+    ]);
+
+    // Subcase B: allowEmptyOutput: false (explicit) -> fails with retryable malformed_response
+    const stubDisallowed = createStubClient({
+      steps: emptyTurnSteps,
+      async getCascadeTrajectoryGeneratorMetadata() {
+        return metaResponse;
+      },
+    });
+    const coordDisallowed = new TurnCoordinator({
+      client: stubDisallowed.client,
+      cascadeId: 'cascade-disallow-empty',
+      baselineStepCount: 2,
+      baselineMetaCount: 1,
+      allowEmptyOutput: false,
+    });
+    const pDisallowed = collectEvents(
+      coordDisallowed.start({
+        items: [{ text: 'Continue' }],
+        modelEnum: 'MODEL_PLACEHOLDER_M18',
+      }),
+    );
+    await stubDisallowed.streamStarted;
+    await new Promise((r) => setTimeout(r, 10));
+    stubDisallowed.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_RUNNING' } });
+    stubDisallowed.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_IDLE' } });
+
+    const evDisallowed = await pDisallowed;
+    const errEvent = evDisallowed.at(-1);
+    assert.equal(errEvent?.type, 'error');
+    assert.equal(errEvent?.error.code, 'unavailable');
+    assert.equal(errEvent?.error.message, 'provider stopped with: malformed_response');
+    assert.equal(errEvent?.error.retryable, true);
+  });
 });

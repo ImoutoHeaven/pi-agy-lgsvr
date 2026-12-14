@@ -10,7 +10,11 @@ import {
   DEFAULT_MAX_OUTPUT_TOKENS,
   ModelCatalogCache,
   fetchModelCatalog,
+  formatQuotaReport,
+  formatQuotaStatusPill,
   formatQuotaSummary,
+  formatRelativeReset,
+  normalizeThinkingLevel,
 } from '../src/catalog.ts';
 import {
   ConnectClient,
@@ -43,9 +47,11 @@ async function withStubServer(handler, fn) {
 }
 
 describe('Pure L2 catalog DAG & surface invariants', () => {
-  it('contains zero @earendil-works/* imports and zero static fallback or L4 provider helpers', () => {
+  it('contains zero @earendil-works/*, node:fs, or doorstop.ts imports and zero static fallback or L4 provider helpers', () => {
     const srcText = readFileSync(join(REPO_ROOT, 'src', 'catalog.ts'), 'utf8');
     assert.equal(srcText.includes('@earendil-works/'), false);
+    assert.equal(srcText.includes('node:fs'), false);
+    assert.equal(srcText.includes('doorstop.ts'), false);
 
     assert.equal('FALLBACK_CATALOG_MODELS' in catalogModule, false);
     assert.equal('getFallbackCatalogModels' in catalogModule, false);
@@ -393,6 +399,399 @@ describe('ModelCatalogCache (empty initial state, 120s TTL, force refresh)', () 
     assert.equal(cache.peek(), null);
     assert.equal(cache.isFresh(), false);
     assert.equal(cache.findModel('gemini-3-flash'), undefined);
+  });
+});
+
+describe('normalizeThinkingLevel', () => {
+  it('normalizes optional THINKING_LEVEL_ prefix, case, whitespace, and rejects invalid values', () => {
+    assert.equal(normalizeThinkingLevel('THINKING_LEVEL_MINIMAL'), 'minimal');
+    assert.equal(normalizeThinkingLevel('THINKING_LEVEL_LOW'), 'low');
+    assert.equal(normalizeThinkingLevel('thinking_level_medium'), 'medium');
+    assert.equal(normalizeThinkingLevel('  HIGH  '), 'high');
+    assert.equal(normalizeThinkingLevel('THINKING_LEVEL_XHIGH'), 'xhigh');
+    assert.equal(normalizeThinkingLevel('Max'), 'max');
+
+    assert.equal(normalizeThinkingLevel(undefined), undefined);
+    assert.equal(normalizeThinkingLevel(''), undefined);
+    assert.equal(normalizeThinkingLevel('THINKING_LEVEL_UNSPECIFIED'), undefined);
+    assert.equal(normalizeThinkingLevel('off'), undefined);
+    assert.equal(normalizeThinkingLevel('ultra'), undefined);
+  });
+});
+
+describe('Effort family grouping & ModelCatalogCache.findModel', () => {
+  it('groups 2+ thinking siblings, merges capabilities and worst quota, and resolves raw IDs and effort enums via findModel', async () => {
+    const stubClient = {
+      async getAvailableModels() {
+        return {
+          response: {
+            models: {
+              'claude-opus-5-5-low': {
+                displayName: 'Claude Opus 5.5 (Low)',
+                model: 'MODEL_OPUS_LOW',
+                maxTokens: 200_000,
+                maxOutputTokens: 16_384,
+                supportsImages: false,
+                supportsThinking: true,
+                thinkingLevel: 'THINKING_LEVEL_LOW',
+                quotaInfo: { remainingFraction: 0.4, resetTime: '2026-12-15T12:00:00Z' },
+              },
+              'claude-opus-5-5-high': {
+                displayName: 'Claude Opus 5.5 (High)',
+                model: 'MODEL_OPUS_HIGH',
+                maxTokens: 1_048_576,
+                maxOutputTokens: 65_536,
+                supportsImages: true,
+                supportsThinking: true,
+                thinkingLevel: 'THINKING_LEVEL_HIGH',
+                quotaInfo: { remainingFraction: 0.4, resetTime: '2026-12-15T06:00:00Z' },
+              },
+              'claude-opus-5-5-medium': {
+                displayName: 'Claude Opus 5.5 Medium',
+                model: 'MODEL_OPUS_MED',
+                maxTokens: 512_000,
+                maxOutputTokens: 32_768,
+                supportsImages: false,
+                supportsThinking: true,
+                quotaInfo: { remainingFraction: 0.8, resetTime: '2026-12-15T01:00:00Z' },
+              },
+              'gpt-oss-120b-medium': {
+                displayName: 'GPT OSS 120B Medium',
+                model: 'MODEL_GPT_OSS_MED',
+                maxTokens: 131_072,
+                maxOutputTokens: 16_384,
+                supportsImages: false,
+                supportsThinking: true,
+                thinkingLevel: 'medium',
+              },
+              'fast-lite-low': {
+                displayName: 'Fast Lite Low',
+                model: 'MODEL_FAST_LOW',
+                supportsImages: false,
+                supportsThinking: false,
+              },
+              'fast-lite-high': {
+                displayName: 'Fast Lite High',
+                model: 'MODEL_FAST_HIGH',
+                supportsImages: false,
+                supportsThinking: false,
+              },
+            },
+          },
+        };
+      },
+    };
+
+    const cache = new ModelCatalogCache({ ttlMs: 120_000, now: () => 1_000 });
+    const models = await cache.get(stubClient);
+    assert.equal(models.length, 4);
+
+    // 1. Grouped thinking family
+    const opus = models[0];
+    assert.deepEqual(opus, {
+      id: 'claude-opus-5-5',
+      modelEnum: 'MODEL_OPUS_HIGH',
+      name: 'Claude Opus 5.5',
+      contextWindow: 1_048_576,
+      maxOutputTokens: 65_536,
+      supportsImages: true,
+      supportsThinking: true,
+      thinkingLevel: 'high',
+      defaultEffort: 'high',
+      effortVariants: {
+        low: 'MODEL_OPUS_LOW',
+        medium: 'MODEL_OPUS_MED',
+        high: 'MODEL_OPUS_HIGH',
+      },
+      rawVariantsById: {
+        'claude-opus-5-5-low': { tier: 'low', modelEnum: 'MODEL_OPUS_LOW' },
+        'claude-opus-5-5-medium': { tier: 'medium', modelEnum: 'MODEL_OPUS_MED' },
+        'claude-opus-5-5-high': { tier: 'high', modelEnum: 'MODEL_OPUS_HIGH' },
+      },
+      quota: {
+        remainingFraction: 0.4,
+        resetTime: '2026-12-15T06:00:00Z',
+      },
+    });
+
+    // 2. Single-variant thinking model stays ungrouped
+    assert.equal(models[1]?.id, 'gpt-oss-120b-medium');
+    assert.equal(models[1]?.effortVariants, undefined);
+    assert.equal(models[1]?.rawVariantsById, undefined);
+
+    // 3. Non-thinking siblings stay ungrouped and never forced to supportsThinking: true
+    assert.equal(models[2]?.id, 'fast-lite-low');
+    assert.equal(models[2]?.supportsThinking, false);
+    assert.equal(models[3]?.id, 'fast-lite-high');
+    assert.equal(models[3]?.supportsThinking, false);
+
+    // 4. findModel resolves logical ID, raw suffixed ID, default modelEnum, and non-default effort enum
+    assert.equal(cache.findModel('claude-opus-5-5'), opus);
+    assert.equal(cache.findModel('claude-opus-5-5-low'), opus);
+    assert.equal(cache.findModel('claude-opus-5-5-medium'), opus);
+    assert.equal(cache.findModel('MODEL_OPUS_HIGH'), opus);
+    assert.equal(cache.findModel('MODEL_OPUS_LOW'), opus);
+    assert.equal(cache.findModel('MODEL_OPUS_MED'), opus);
+  });
+
+  it('applies thinkingLevel > ID suffix precedence, keeps first-seen on duplicate tier collision, and selects defaultEffort fallback', async () => {
+    const stubClient = {
+      async getAvailableModels() {
+        return {
+          response: {
+            models: {
+              // Duplicate (baseId, tier) collision: first-seen 'alpha-high' wins over 'alpha' (both tier high)
+              'alpha-high': {
+                displayName: 'Alpha -high',
+                model: 'MODEL_ALPHA_HIGH_FIRST',
+                supportsThinking: true,
+                thinkingLevel: 'THINKING_LEVEL_HIGH',
+                quotaInfo: { remainingFraction: 0.3 },
+              },
+              alpha: {
+                displayName: 'Alpha Base',
+                model: 'MODEL_ALPHA_HIGH_DUP',
+                supportsThinking: true,
+                thinkingLevel: 'THINKING_LEVEL_HIGH',
+                quotaInfo: { remainingFraction: 0.01 },
+              },
+              'alpha-low': {
+                displayName: 'Alpha Low',
+                model: 'MODEL_ALPHA_LOW',
+                supportsThinking: true,
+                // thinkingLevel overrides ID suffix (-low -> medium)
+                thinkingLevel: 'THINKING_LEVEL_MEDIUM',
+                quotaInfo: { remainingFraction: 0.5 },
+              },
+              // No 'high', has 'medium' -> defaultEffort = 'medium'
+              'beta-low': {
+                displayName: 'Beta Low',
+                model: 'MODEL_BETA_LOW',
+                supportsThinking: true,
+              },
+              'beta-medium': {
+                displayName: 'Beta Medium',
+                model: 'MODEL_BETA_MED',
+                supportsThinking: true,
+              },
+              'beta-max': {
+                displayName: 'Beta Max',
+                model: 'MODEL_BETA_MAX',
+                supportsThinking: true,
+              },
+              // Neither 'high' nor 'medium' -> highest-ranked tier ('xhigh')
+              'gamma-minimal': {
+                displayName: 'Gamma Minimal',
+                model: 'MODEL_GAMMA_MIN',
+                supportsThinking: true,
+              },
+              'gamma-xhigh': {
+                displayName: 'Gamma XHigh',
+                model: 'MODEL_GAMMA_XHIGH',
+                supportsThinking: true,
+              },
+              // Same baseId with only 1 distinct tier -> stays ungrouped
+              'delta-low': {
+                displayName: 'Delta Low',
+                model: 'MODEL_DELTA_1',
+                supportsThinking: true,
+                thinkingLevel: 'low',
+              },
+              delta: {
+                displayName: 'Delta',
+                model: 'MODEL_DELTA_2',
+                supportsThinking: true,
+                thinkingLevel: 'low',
+              },
+            },
+          },
+        };
+      },
+    };
+
+    const models = await fetchModelCatalog(stubClient);
+    assert.equal(models.length, 5);
+
+    const alpha = models.find((m) => m.id === 'alpha');
+    assert.ok(alpha);
+    assert.equal(alpha.name, 'Alpha');
+    assert.equal(alpha.defaultEffort, 'high');
+    assert.equal(alpha.modelEnum, 'MODEL_ALPHA_HIGH_FIRST');
+    assert.deepEqual(alpha.effortVariants, {
+      medium: 'MODEL_ALPHA_LOW',
+      high: 'MODEL_ALPHA_HIGH_FIRST',
+    });
+    assert.deepEqual(alpha.rawVariantsById, {
+      'alpha-low': { tier: 'medium', modelEnum: 'MODEL_ALPHA_LOW' },
+      'alpha-high': { tier: 'high', modelEnum: 'MODEL_ALPHA_HIGH_FIRST' },
+    });
+    // Dropped duplicate 'alpha' (0.01 quota) did not pollute the kept family's quota (0.3)
+    assert.equal(alpha.quota?.remainingFraction, 0.3);
+
+    const beta = models.find((m) => m.id === 'beta');
+    assert.ok(beta);
+    assert.equal(beta.defaultEffort, 'medium');
+    assert.equal(beta.modelEnum, 'MODEL_BETA_MED');
+
+    const gamma = models.find((m) => m.id === 'gamma');
+    assert.ok(gamma);
+    assert.equal(gamma.defaultEffort, 'xhigh');
+    assert.equal(gamma.modelEnum, 'MODEL_GAMMA_XHIGH');
+
+    // Delta had only 1 distinct tier ('low') -> both entries remain ungrouped
+    assert.ok(models.some((m) => m.id === 'delta-low' && m.effortVariants === undefined));
+    assert.ok(models.some((m) => m.id === 'delta' && m.effortVariants === undefined));
+  });
+});
+
+describe('formatRelativeReset', () => {
+  const baseMs = Date.parse('2026-12-14T12:00:00Z');
+
+  it('handles unparseable strings, elapsed times, sub-minute, minutes, hours, and days', () => {
+    assert.equal(formatRelativeReset('not-a-timestamp', baseMs), 'not-a-timestamp');
+    assert.equal(formatRelativeReset('2026-12-14T12:00:00Z', baseMs), 'now');
+    assert.equal(formatRelativeReset('2026-12-14T11:55:00Z', baseMs), 'now');
+    assert.equal(formatRelativeReset('2026-12-14T12:00:45Z', baseMs), '<1m');
+    assert.equal(formatRelativeReset('2026-12-14T12:42:30Z', baseMs), '42m');
+    assert.equal(formatRelativeReset('2026-12-14T15:00:00Z', baseMs), '3h');
+    assert.equal(formatRelativeReset('2026-12-14T15:15:00Z', baseMs), '3h 15m');
+    assert.equal(formatRelativeReset('2026-12-16T12:00:00Z', baseMs), '2d');
+    assert.equal(formatRelativeReset('2026-12-16T17:30:00Z', baseMs), '2d 5h');
+  });
+});
+
+describe('formatQuotaStatusPill', () => {
+  const mkModel = (remainingFraction) => ({
+    id: 'gemini-3-flash',
+    modelEnum: 'MODEL_PLACEHOLDER_M18',
+    name: 'Gemini 3 Flash',
+    contextWindow: 1_048_576,
+    maxOutputTokens: 65_536,
+    supportsImages: true,
+    supportsThinking: true,
+    ...(remainingFraction !== undefined ? { quota: { remainingFraction } } : {}),
+  });
+
+  it('returns null when model or quota is missing', () => {
+    assert.equal(formatQuotaStatusPill(undefined, 'remaining'), null);
+    assert.equal(formatQuotaStatusPill(mkModel(undefined), 'remaining'), null);
+  });
+
+  it('formats remaining and used percentages with severity thresholds aligned to remainingPct', () => {
+    assert.deepEqual(formatQuotaStatusPill(mkModel(0.82), 'remaining'), {
+      text: 'AGY 82%',
+      level: 'normal',
+      remainingPct: 82,
+    });
+    assert.deepEqual(formatQuotaStatusPill(mkModel(0.82), 'used'), {
+      text: 'AGY 18%',
+      level: 'normal',
+      remainingPct: 82,
+    });
+    assert.deepEqual(formatQuotaStatusPill(mkModel(0.2), 'remaining'), {
+      text: 'AGY 20%',
+      level: 'warning',
+      remainingPct: 20,
+    });
+    assert.deepEqual(formatQuotaStatusPill(mkModel(0.2), 'used'), {
+      text: 'AGY 80%',
+      level: 'warning',
+      remainingPct: 20,
+    });
+    assert.deepEqual(formatQuotaStatusPill(mkModel(0.05), 'remaining'), {
+      text: 'AGY 5%',
+      level: 'error',
+      remainingPct: 5,
+    });
+    assert.deepEqual(formatQuotaStatusPill(mkModel(-0.1), 'used'), {
+      text: 'AGY 100%',
+      level: 'error',
+      remainingPct: 0,
+    });
+  });
+});
+
+describe('formatQuotaReport', () => {
+  const nowMs = Date.parse('2026-12-14T12:00:00Z');
+
+  it('handles empty model list', () => {
+    assert.deepEqual(formatQuotaReport([], 'remaining', nowMs), {
+      text: 'No models available.',
+      level: 'info',
+    });
+  });
+
+  it('renders 10-cell ASCII bars, relative/raw reset times, and worst-case severity level', () => {
+    const models = [
+      {
+        id: 'claude-opus-5-5',
+        modelEnum: 'MODEL_OPUS_HIGH',
+        name: 'Claude Opus 5.5',
+        contextWindow: 1_048_576,
+        maxOutputTokens: 65_536,
+        supportsImages: true,
+        supportsThinking: true,
+        quota: { remainingFraction: 0.8, resetTime: '2026-12-14T14:30:00Z' },
+      },
+      {
+        id: 'gemini-3-flash',
+        modelEnum: 'MODEL_FLASH',
+        name: 'gemini-3-flash',
+        contextWindow: 1_048_576,
+        maxOutputTokens: 65_536,
+        supportsImages: true,
+        supportsThinking: false,
+        quota: { remainingFraction: 0.15, resetTime: 'tomorrow-ish' },
+      },
+      {
+        id: 'no-quota-model',
+        modelEnum: 'MODEL_NOQ',
+        name: 'No Quota',
+        contextWindow: 1_048_576,
+        maxOutputTokens: 65_536,
+        supportsImages: false,
+        supportsThinking: false,
+      },
+    ];
+
+    const warnReport = formatQuotaReport(models, 'remaining', nowMs);
+    assert.equal(warnReport.level, 'warning');
+    assert.equal(
+      warnReport.text,
+      [
+        '- Claude Opus 5.5 (claude-opus-5-5): [████████░░] 80% remaining (resets in 2h 30m)',
+        '- gemini-3-flash: [██░░░░░░░░] 15% remaining (resets tomorrow-ish)',
+        '- No Quota (no-quota-model): quota unavailable',
+      ].join('\n'),
+    );
+
+    const usedReport = formatQuotaReport(
+      [
+        ...models,
+        {
+          id: 'low-model',
+          modelEnum: 'MODEL_LOW',
+          name: 'low-model',
+          contextWindow: 1_048_576,
+          maxOutputTokens: 65_536,
+          supportsImages: false,
+          supportsThinking: false,
+          quota: { remainingFraction: 0.03, resetTime: '2026-12-14T11:00:00Z' },
+        },
+      ],
+      'used',
+      nowMs,
+    );
+    assert.equal(usedReport.level, 'error');
+    assert.equal(
+      usedReport.text,
+      [
+        '- Claude Opus 5.5 (claude-opus-5-5): [██░░░░░░░░] 20% used (resets in 2h 30m)',
+        '- gemini-3-flash: [█████████░] 85% used (resets tomorrow-ish)',
+        '- No Quota (no-quota-model): quota unavailable',
+        '- low-model: [██████████] 97% used (resets now)',
+      ].join('\n'),
+    );
   });
 });
 

@@ -1,24 +1,36 @@
 /// <reference types="node" />
 
 /**
- * L2 Live Model Catalog & TTL Quota Cache (Spec §2.2, §3.7).
+ * L2 Live Model Catalog & TTL Quota Cache (Spec §2.2, §2.3, §3.7).
  *
  * Exclusive owner of `GetAvailableModels({})`:
  * - Parses live model inventory, 1M context windows, max output tokens, capabilities,
- *   and real-time quota snapshots from `language_server.exe`
+ *   effort family groupings, and real-time quota snapshots from `language_server.exe`
  * - Caches live catalog snapshots with a 120s TTL (`ModelCatalogCache`, starts `null`,
  *   zero static placeholder models)
- * - Formats `/agy-lgsvr quota` summaries
+ * - Pure quota formatting helpers (`formatQuotaSummary`, `formatRelativeReset`,
+ *   `formatQuotaStatusPill`, `formatQuotaReport`)
  *
  * Strictly L2: depends only on `./types.ts` and `./connect-client.ts`.
  */
 
 import type { ConnectClient } from './connect-client.ts';
-import { DEFAULT_CONFIG } from './types.ts';
-import type { CatalogModel, ModelQuotaInfo, WireAvailableModel } from './types.ts';
+import {
+  DEFAULT_CONFIG,
+  DEFAULT_CONTEXT_WINDOW,
+  DEFAULT_MAX_OUTPUT_TOKENS,
+  THINKING_LEVEL_ORDER,
+  isPlainRecord,
+} from './types.ts';
+import type {
+  CatalogModel,
+  ModelQuotaInfo,
+  ThinkingLevelName,
+  WireAvailableModel,
+} from './types.ts';
 
-export const DEFAULT_CONTEXT_WINDOW = 1_000_000;
-export const DEFAULT_MAX_OUTPUT_TOKENS = 65_536;
+export { DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS };
+
 const MIN_VALID_CONTEXT_WINDOW = 1_024;
 
 export type QuotaDisplayMode = 'remaining' | 'used';
@@ -30,8 +42,22 @@ const UNSUPPORTED_MODEL_ENUMS: ReadonlySet<string> = new Set([
   'MODEL_UNKNOWN',
 ]);
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
+const THINKING_LEVEL_SET: ReadonlySet<string> = new Set(THINKING_LEVEL_ORDER);
+const EFFORT_ID_SUFFIX_RE = /^(.+)-(minimal|low|medium|high|xhigh|max)$/i;
+const EFFORT_NAME_SUFFIX_RE =
+  /(?:\s*\(\s*(?:minimal|low|medium|high|xhigh|max)\s*\)|\s*-\s*(?:minimal|low|medium|high|xhigh|max)|\s+(?:minimal|low|medium|high|xhigh|max))$/i;
+
+export function normalizeThinkingLevel(raw?: string): ThinkingLevelName | undefined {
+  if (typeof raw !== 'string') {
+    return undefined;
+  }
+  const normalized = raw.trim().replace(/^THINKING_LEVEL_/i, '').toLowerCase();
+  return THINKING_LEVEL_SET.has(normalized) ? (normalized as ThinkingLevelName) : undefined;
+}
+
+function stripEffortDisplayNameSuffix(name: string): string {
+  const stripped = name.replace(EFFORT_NAME_SUFFIX_RE, '').trim();
+  return stripped.length > 0 ? stripped : name;
 }
 
 function parseNonEmptyString(value: unknown): string | undefined {
@@ -149,6 +175,168 @@ function parseWireModel(rawKey: string, rawValue: unknown): CatalogModel | undef
   return result;
 }
 
+function pickWorstQuota(entries: readonly CatalogModel[]): ModelQuotaInfo | undefined {
+  let worst: ModelQuotaInfo | undefined;
+  let worstResetMs = Number.POSITIVE_INFINITY;
+
+  for (const entry of entries) {
+    const quota = entry.quota;
+    if (quota === undefined) {
+      continue;
+    }
+    const parsedReset = quota.resetTime !== undefined ? Date.parse(quota.resetTime) : Number.NaN;
+    const resetMs = Number.isFinite(parsedReset) ? parsedReset : Number.POSITIVE_INFINITY;
+
+    if (worst === undefined) {
+      worst = quota;
+      worstResetMs = resetMs;
+      continue;
+    }
+    if (quota.remainingFraction < worst.remainingFraction) {
+      worst = quota;
+      worstResetMs = resetMs;
+      continue;
+    }
+    if (quota.remainingFraction === worst.remainingFraction) {
+      if (resetMs < worstResetMs) {
+        worst = quota;
+        worstResetMs = resetMs;
+      } else if (
+        resetMs === worstResetMs &&
+        worst.resetTime === undefined &&
+        quota.resetTime !== undefined
+      ) {
+        worst = quota;
+      }
+    }
+  }
+  return worst;
+}
+
+function selectDefaultEffort(
+  effortVariants: Partial<Record<ThinkingLevelName, string>>,
+): ThinkingLevelName {
+  if (effortVariants.high !== undefined) {
+    return 'high';
+  }
+  if (effortVariants.medium !== undefined) {
+    return 'medium';
+  }
+  for (let i = THINKING_LEVEL_ORDER.length - 1; i >= 0; i -= 1) {
+    const tier = THINKING_LEVEL_ORDER[i];
+    if (tier !== undefined && effortVariants[tier] !== undefined) {
+      return tier;
+    }
+  }
+  return 'medium';
+}
+
+function groupEffortFamilies(entries: readonly CatalogModel[]): CatalogModel[] {
+  interface Candidate {
+    readonly index: number;
+    readonly baseId: string;
+    readonly tier: ThinkingLevelName;
+    readonly entry: CatalogModel;
+  }
+
+  const byBaseId = new Map<string, Candidate[]>();
+  const indexToBaseId = new Map<number, string>();
+
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    if (entry === undefined || !entry.supportsThinking) {
+      continue;
+    }
+    const suffixMatch = EFFORT_ID_SUFFIX_RE.exec(entry.id);
+    const baseId = suffixMatch?.[1] ?? entry.id;
+    const suffixTier = normalizeThinkingLevel(suffixMatch?.[2]);
+    const tier = normalizeThinkingLevel(entry.thinkingLevel) ?? suffixTier;
+    if (tier === undefined) {
+      continue;
+    }
+    let group = byBaseId.get(baseId);
+    if (group === undefined) {
+      group = [];
+      byBaseId.set(baseId, group);
+    }
+    group.push({ index: i, baseId, tier, entry });
+    indexToBaseId.set(i, baseId);
+  }
+
+  const groupedByBaseId = new Map<string, CatalogModel>();
+  for (const [baseId, candidates] of byBaseId.entries()) {
+    if (candidates.length < 2) {
+      continue;
+    }
+    // Keep first-seen entry on duplicate (baseId, tier) collision.
+    const tierToEntry = new Map<ThinkingLevelName, CatalogModel>();
+    for (const candidate of candidates) {
+      if (!tierToEntry.has(candidate.tier)) {
+        tierToEntry.set(candidate.tier, candidate.entry);
+      }
+    }
+    if (tierToEntry.size < 2) {
+      continue;
+    }
+
+    const effortVariants: Partial<Record<ThinkingLevelName, string>> = {};
+    const rawVariantsById: Record<string, { tier: ThinkingLevelName; modelEnum: string }> = {};
+    const keptEntries: CatalogModel[] = [];
+
+    for (const tier of THINKING_LEVEL_ORDER) {
+      const member = tierToEntry.get(tier);
+      if (member !== undefined) {
+        effortVariants[tier] = member.modelEnum;
+        rawVariantsById[member.id] = { tier, modelEnum: member.modelEnum };
+        keptEntries.push(member);
+      }
+    }
+
+    const defaultEffort = selectDefaultEffort(effortVariants);
+    const defaultEntry = tierToEntry.get(defaultEffort) ?? keptEntries[0]!;
+    const modelEnum = effortVariants[defaultEffort] ?? defaultEntry.modelEnum;
+    const quota = pickWorstQuota(keptEntries);
+
+    const grouped: CatalogModel = {
+      id: baseId,
+      modelEnum,
+      name: stripEffortDisplayNameSuffix(defaultEntry.name),
+      contextWindow: Math.max(...keptEntries.map((m) => m.contextWindow)),
+      maxOutputTokens: Math.max(...keptEntries.map((m) => m.maxOutputTokens)),
+      supportsImages: keptEntries.some((m) => m.supportsImages),
+      supportsThinking: true,
+      thinkingLevel: defaultEffort,
+      effortVariants,
+      defaultEffort,
+      rawVariantsById,
+    };
+    if (quota !== undefined) {
+      grouped.quota = quota;
+    }
+    groupedByBaseId.set(baseId, grouped);
+  }
+
+  const result: CatalogModel[] = [];
+  const emittedGroups = new Set<string>();
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    if (entry === undefined) {
+      continue;
+    }
+    const baseId = indexToBaseId.get(i);
+    if (baseId !== undefined && groupedByBaseId.has(baseId)) {
+      if (!emittedGroups.has(baseId)) {
+        emittedGroups.add(baseId);
+        result.push(groupedByBaseId.get(baseId)!);
+      }
+      continue;
+    }
+    result.push(entry);
+  }
+
+  return result;
+}
+
 /**
  * Fetches and normalizes the live model catalog and quota snapshot from
  * `language_server.exe` via `GetAvailableModels({})`.
@@ -163,14 +351,14 @@ export async function fetchModelCatalog(
     return [];
   }
 
-  const catalog: CatalogModel[] = [];
+  const parsedModels: CatalogModel[] = [];
   for (const [rawKey, rawValue] of Object.entries(modelsMap)) {
     const parsed = parseWireModel(rawKey, rawValue);
     if (parsed !== undefined) {
-      catalog.push(parsed);
+      parsedModels.push(parsed);
     }
   }
-  return catalog;
+  return groupEffortFamilies(parsedModels);
 }
 
 /**
@@ -202,6 +390,110 @@ export function formatQuotaSummary(
   }
 
   return lines.join('\n');
+}
+
+/**
+ * Formats an ISO reset timestamp as a compact relative duration (`Xd Yh` / `Xh Ym` / `Xm`),
+ * returning `'now'` when elapsed, `'<1m'` when under 60s, or the raw string when unparseable.
+ */
+export function formatRelativeReset(resetTimeIso: string, nowMs = Date.now()): string {
+  const targetMs = Date.parse(resetTimeIso);
+  if (!Number.isFinite(targetMs)) {
+    return resetTimeIso;
+  }
+  const deltaMs = targetMs - nowMs;
+  if (deltaMs <= 0) {
+    return 'now';
+  }
+  if (deltaMs < 60_000) {
+    return '<1m';
+  }
+  const totalMinutes = Math.floor(deltaMs / 60_000);
+  const days = Math.floor(totalMinutes / (24 * 60));
+  const hours = Math.floor((totalMinutes % (24 * 60)) / 60);
+  const minutes = totalMinutes % 60;
+  if (days > 0) {
+    return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+  }
+  if (hours > 0) {
+    return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
+  }
+  return `${minutes}m`;
+}
+
+/**
+ * Formats a concise status-bar quota pill (`AGY XX%`) and severity level for one model.
+ */
+export function formatQuotaStatusPill(
+  model: CatalogModel | undefined,
+  mode: QuotaDisplayMode = 'remaining',
+): { text: string; level: 'normal' | 'warning' | 'error'; remainingPct: number } | null {
+  if (!model?.quota || !Number.isFinite(model.quota.remainingFraction)) {
+    return null;
+  }
+  const clamped = Math.min(1, Math.max(0, model.quota.remainingFraction));
+  const remainingPct = Math.round(clamped * 100);
+  const displayPct = mode === 'used' ? 100 - remainingPct : remainingPct;
+  const level: 'normal' | 'warning' | 'error' =
+    remainingPct <= 5 ? 'error' : remainingPct <= 20 ? 'warning' : 'normal';
+  return {
+    text: `AGY ${displayPct}%`,
+    level,
+    remainingPct,
+  };
+}
+
+/**
+ * Formats a multi-model quota report with 10-cell ASCII bars, relative reset times,
+ * and worst-case severity level.
+ */
+export function formatQuotaReport(
+  models: readonly CatalogModel[],
+  mode: QuotaDisplayMode = 'remaining',
+  nowMs = Date.now(),
+): { text: string; level: 'info' | 'warning' | 'error' } {
+  if (models.length === 0) {
+    return { text: 'No models available.', level: 'info' };
+  }
+
+  let level: 'info' | 'warning' | 'error' = 'info';
+  const lines: string[] = [];
+
+  for (const model of models) {
+    const label = model.name !== model.id ? `${model.name} (${model.id})` : model.id;
+    if (!model.quota || !Number.isFinite(model.quota.remainingFraction)) {
+      lines.push(`- ${label}: quota unavailable`);
+      continue;
+    }
+
+    const clamped = Math.min(1, Math.max(0, model.quota.remainingFraction));
+    const remainingPct = Math.round(clamped * 100);
+    const displayPct = mode === 'used' ? 100 - remainingPct : remainingPct;
+
+    if (remainingPct <= 5) {
+      level = 'error';
+    } else if (remainingPct <= 20 && level !== 'error') {
+      level = 'warning';
+    }
+
+    const filled = Math.min(10, Math.max(0, Math.round(displayPct / 10)));
+    const bar = `[${'█'.repeat(filled)}${'░'.repeat(10 - filled)}]`;
+
+    let suffix = '';
+    if (model.quota.resetTime !== undefined) {
+      const parsedReset = Date.parse(model.quota.resetTime);
+      if (Number.isFinite(parsedReset)) {
+        const relative = formatRelativeReset(model.quota.resetTime, nowMs);
+        suffix = relative === 'now' ? ' (resets now)' : ` (resets in ${relative})`;
+      } else {
+        suffix = ` (resets ${model.quota.resetTime})`;
+      }
+    }
+
+    lines.push(`- ${label}: ${bar} ${displayPct}% ${mode}${suffix}`);
+  }
+
+  return { text: lines.join('\n'), level };
 }
 
 export interface ModelCatalogCacheOptions {
@@ -257,6 +549,11 @@ export class ModelCatalogCache {
     if (this.#models === null) {
       return undefined;
     }
-    return this.#models.find((m) => m.id === idOrEnum || m.modelEnum === idOrEnum);
+    return (
+      this.#models.find((m) => m.id === idOrEnum) ??
+      this.#models.find((m) => m.rawVariantsById?.[idOrEnum] !== undefined) ??
+      this.#models.find((m) => m.modelEnum === idOrEnum) ??
+      this.#models.find((m) => Object.values(m.effortVariants ?? {}).includes(idOrEnum))
+    );
   }
 }

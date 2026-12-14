@@ -56,6 +56,8 @@ export interface TurnCoordinatorOptions {
   expectedPreToolPrefixKeys?: readonly string[];
   microSettleMs?: number;
   cancelTimeoutMs?: number;
+  inactivityTimeoutMs?: number;
+  allowEmptyOutput?: boolean;
   subscriberId?: string;
 }
 
@@ -646,6 +648,8 @@ export class TurnCoordinator implements ActiveTurnHandle {
   readonly #baselineMetaCount: number;
   readonly #microSettleMs: number;
   readonly #cancelTimeoutMs: number;
+  readonly #inactivityTimeoutMs: number;
+  readonly #allowEmptyOutput: boolean;
   readonly #subscriberId: string;
 
   // Per-step state tables (Spec §3.5)
@@ -670,6 +674,7 @@ export class TurnCoordinator implements ActiveTurnHandle {
   #canceled = false;
   #cancelPromise: Promise<void> | null = null;
   #cancelRpcAbortController: AbortController | null = null;
+  readonly #settleAbortController = new AbortController();
   #streamAbortController: AbortController | null = null;
   #streamGenerator: AsyncGenerator<StreamAgentStateUpdatesResponse, void, undefined> | null = null;
   #resolveStreamOpen: (() => void) | null = null;
@@ -680,6 +685,7 @@ export class TurnCoordinator implements ActiveTurnHandle {
   readonly #arrivedCalls: UncorrelatedCall[] = [];
   readonly #parkedCalls = new Map<string, ParkedCall>();
   #microSettleTimer: ReturnType<typeof setTimeout> | undefined;
+  #inactivityTimer: ReturnType<typeof setTimeout> | undefined;
 
   // Consumer phase event queue
   readonly #pendingEvents: TurnEvent[] = [];
@@ -696,6 +702,12 @@ export class TurnCoordinator implements ActiveTurnHandle {
       : [];
     this.#microSettleMs = options.microSettleMs ?? DEFAULT_CONFIG.microSettleMs;
     this.#cancelTimeoutMs = options.cancelTimeoutMs ?? DEFAULT_CONFIG.cancelTimeoutMs;
+    const rawInactivity = options.inactivityTimeoutMs;
+    this.#inactivityTimeoutMs =
+      typeof rawInactivity === 'number' && Number.isFinite(rawInactivity)
+        ? Math.max(0, Math.trunc(rawInactivity))
+        : DEFAULT_CONFIG.turnInactivityTimeoutMs;
+    this.#allowEmptyOutput = options.allowEmptyOutput === true;
     this.#subscriberId = options.subscriberId ?? `lgsvr-${randomUUID()}`;
   }
 
@@ -730,6 +742,7 @@ export class TurnCoordinator implements ActiveTurnHandle {
 
     this.#sawTurnActivity = true;
     this.#phaseSubstantiveOutput = true;
+    this.#resetInactivityTimer();
     const canonicalArgs = stableCanonicalJson(rawArgs);
 
     if (this.#plannerResponseDone) {
@@ -812,6 +825,7 @@ export class TurnCoordinator implements ActiveTurnHandle {
       // Start pump synchronously so the async generator initiates the HTTP request,
       // then await HTTP 2xx headers (`onOpen`) racing stream error/EOF/abort.
       this.#startStreamPump(stream);
+      this.#resetInactivityTimer();
       await openPromise;
 
       if (this.#terminated) {
@@ -848,9 +862,12 @@ export class TurnCoordinator implements ActiveTurnHandle {
         return;
       }
 
+      this.#resetInactivityTimer();
+
       // 3. Drain events until tool_use yield, IDLE done, or error
       yield* this.#drainPhaseEvents();
     } finally {
+      this.#clearInactivityTimer();
       this.#notifyStreamOpen();
       detachPhaseSignal();
     }
@@ -928,12 +945,16 @@ export class TurnCoordinator implements ActiveTurnHandle {
         }
       }
 
+      // Resume inactivity watchdog now that #parkedCalls is empty
+      this.#resetInactivityTimer();
+
       // Re-evaluate in case IDLE was already observed or additional calls arrived while resuming
       this.#maybeSettlePendingIdle();
       this.#evaluateYield('tool_call');
 
       yield* this.#drainPhaseEvents();
     } finally {
+      this.#clearInactivityTimer();
       detachPhaseSignal();
     }
   }
@@ -952,15 +973,19 @@ export class TurnCoordinator implements ActiveTurnHandle {
     this.#canceled = true;
     this.#terminated = true;
 
-    // 1. Synchronously clear debounce timer & unblock any pending onOpen await
+    // 1. Synchronously clear timers & unblock any pending onOpen await
     this.#clearMicroSettleTimer();
+    this.#clearInactivityTimer();
     this.#notifyStreamOpen();
 
     // 2. Synchronously reject ALL parked and uncorrelated calls & zero parkedCallCount
     const cancelError = new LgsvrError('canceled', 'Turn canceled', { retryable: false });
     this.#rejectAllPendingCallsSync(cancelError);
 
-    // 3. Synchronously abort & destroy StreamAgentStateUpdates stream
+    // 3. Synchronously abort settle RPCs & destroy StreamAgentStateUpdates stream
+    if (!this.#settleAbortController.signal.aborted) {
+      this.#settleAbortController.abort(cancelError);
+    }
     this.#abortStreamSync();
 
     // 4. Signal active phase consumer if not already ended
@@ -972,6 +997,9 @@ export class TurnCoordinator implements ActiveTurnHandle {
 
     // 5. Last: best-effort CancelCascadeInvocation unless skipRpc === true (dead server)
     if (options?.skipRpc === true) {
+      if (this.#cancelRpcAbortController !== null) {
+        this.#cancelRpcAbortController.abort();
+      }
       this.#cancelPromise = Promise.resolve();
       return;
     }
@@ -1084,6 +1112,8 @@ export class TurnCoordinator implements ActiveTurnHandle {
     if (this.#terminated || this.#settlingIdle) {
       return;
     }
+
+    this.#resetInactivityTimer();
 
     const update = frame.update;
     if (!update) {
@@ -1456,6 +1486,45 @@ export class TurnCoordinator implements ActiveTurnHandle {
     }
   }
 
+  #resetInactivityTimer(): void {
+    if (
+      this.#inactivityTimeoutMs <= 0 ||
+      this.#terminated ||
+      this.#canceled ||
+      this.#settlingIdle ||
+      this.#parkedCalls.size > 0
+    ) {
+      this.#clearInactivityTimer();
+      return;
+    }
+    this.#clearInactivityTimer();
+    this.#inactivityTimer = setTimeout(() => {
+      this.#inactivityTimer = undefined;
+      if (
+        this.#terminated ||
+        this.#canceled ||
+        this.#settlingIdle ||
+        this.#parkedCalls.size > 0
+      ) {
+        return;
+      }
+      const stallErr = new LgsvrError(
+        'unavailable',
+        'Cascade turn stalled due to inactivity',
+        { retryable: true },
+      );
+      this.#failTurn(stallErr);
+      void this.#bestEffortCancelRpc();
+    }, this.#inactivityTimeoutMs);
+  }
+
+  #clearInactivityTimer(): void {
+    if (this.#inactivityTimer !== undefined) {
+      clearTimeout(this.#inactivityTimer);
+      this.#inactivityTimer = undefined;
+    }
+  }
+
   #triggerToolBatchYield(): void {
     const batch = this.#arrivedCalls.splice(0, this.#arrivedCalls.length);
     if (batch.length === 0) {
@@ -1495,6 +1564,9 @@ export class TurnCoordinator implements ActiveTurnHandle {
             cause: parked.signal.reason,
           }),
         );
+        if (this.#parkedCalls.size === 0) {
+          this.#resetInactivityTimer();
+        }
         this.#maybeSettlePendingIdle();
       };
       parked.signal.addEventListener('abort', parked.onAbort, { once: true });
@@ -1511,6 +1583,8 @@ export class TurnCoordinator implements ActiveTurnHandle {
       return;
     }
 
+    // Pause inactivity watchdog while tools are parked in Pi (#parkedCalls.size > 0)
+    this.#clearInactivityTimer();
     this.#phaseSubstantiveOutput = true;
     this.#pendingEvents.push({ type: 'tool_use', toolCalls: yieldedCalls });
     this.#phaseDone = true;
@@ -1569,15 +1643,27 @@ export class TurnCoordinator implements ActiveTurnHandle {
     ) {
       this.#settlingIdle = true;
       this.#clearMicroSettleTimer();
+      this.#clearInactivityTimer();
       void this.#settleIdle();
     }
   }
 
   async #settleIdle(): Promise<void> {
     try {
+      const settleOpts: ConnectCallOptions = {
+        signal: this.#settleAbortController.signal,
+      };
       const [newSteps, metaRes] = await Promise.all([
-        fetchTrajectoryStepsFrom(this.#client, this.cascadeId, this.#baselineStepCount),
-        this.#client.getCascadeTrajectoryGeneratorMetadata({ cascadeId: this.cascadeId }),
+        fetchTrajectoryStepsFrom(
+          this.#client,
+          this.cascadeId,
+          this.#baselineStepCount,
+          settleOpts,
+        ),
+        this.#client.getCascadeTrajectoryGeneratorMetadata(
+          { cascadeId: this.cascadeId },
+          settleOpts,
+        ),
       ]);
 
       if (this.#terminated) {
@@ -1601,8 +1687,8 @@ export class TurnCoordinator implements ActiveTurnHandle {
         }
       }
 
-      // Empty-output guard (Spec §3.5 item 4)
-      if (!this.#phaseSubstantiveOutput) {
+      // Empty-output guard (Spec §3.5 item 4; relaxed for continuation segments in §2.4)
+      if (!this.#phaseSubstantiveOutput && !this.#allowEmptyOutput) {
         this.#failTurn(
           new LgsvrError('unavailable', 'provider stopped with: malformed_response', {
             retryable: true,
@@ -1610,6 +1696,11 @@ export class TurnCoordinator implements ActiveTurnHandle {
         );
         return;
       }
+
+      const stopReason: 'stop' | 'length' =
+        !this.#phaseSubstantiveOutput && this.#allowEmptyOutput
+          ? 'stop'
+          : this.#lastStopReason;
 
       // Per-turn watermark & occupancy usage calculation (Spec §3.5 item 4)
       const newMeta = allMeta.slice(this.#baselineMetaCount);
@@ -1635,10 +1726,11 @@ export class TurnCoordinator implements ActiveTurnHandle {
       }
 
       this.#terminated = true;
+      this.#clearInactivityTimer();
       this.#abortStreamSync();
       this.#pendingEvents.push({
         type: 'done',
-        stopReason: this.#lastStopReason,
+        stopReason,
         usage,
         finalStepCount,
         finalMetaCount,
@@ -1659,8 +1751,12 @@ export class TurnCoordinator implements ActiveTurnHandle {
     }
     this.#terminated = true;
     this.#clearMicroSettleTimer();
+    this.#clearInactivityTimer();
     this.#notifyStreamOpen();
     this.#rejectAllPendingCallsSync(error);
+    if (!this.#settleAbortController.signal.aborted) {
+      this.#settleAbortController.abort(error);
+    }
     this.#abortStreamSync();
     this.#pendingEvents.push({ type: 'error', error });
     this.#phaseDone = true;

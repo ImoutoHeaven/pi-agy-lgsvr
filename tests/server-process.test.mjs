@@ -11,6 +11,7 @@ import {
   rmSync,
   symlinkSync,
   unlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import * as net from 'node:net';
@@ -18,7 +19,11 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ConnectClient } from '../src/connect-client.ts';
-import { allocateEphemeralPort, startLanguageServer } from '../src/server-process.ts';
+import {
+  acquireExclusiveOwnerLock,
+  allocateEphemeralPort,
+  startLanguageServer,
+} from '../src/server-process.ts';
 import { LgsvrError, REQUIRED_MOD_NAMES } from '../src/types.ts';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -478,7 +483,7 @@ test('isolates mcp_config.json in per-spawn --config_dir, locks default <USERPRO
   }
 });
 
-test('handles owner.lock contention: falls back to ephemeral --gemini_dir for PI_AGY_LGSVR_HOME/default, fails closed with failed_precondition for explicit config.isolatedHome, and reclaims stale ESRCH locks', async () => {
+test('handles owner.lock contention: allocates persistent slots/slot-1 for PI_AGY_LGSVR_HOME/default, fails closed with failed_precondition for explicit config.isolatedHome, and reclaims stale ESRCH locks', async () => {
   const stage = createValidStage();
   const sharedEnvHome = join(stage.root, 'shared-pi-home');
   const dump1Path = join(stage.root, 'dump1.json');
@@ -529,7 +534,7 @@ test('handles owner.lock contention: falls back to ephemeral --gemini_dir for PI
         err.retryable === false,
     );
 
-    // 3. Non-explicit secondary runtime contending on sharedEnvHome falls back to isolated ephemeral --gemini_dir
+    // 3. Non-explicit secondary runtime contending on sharedEnvHome allocates persistent slots/slot-1
     handle2 = await startLanguageServer({
       config: { command: stage.commandPath, startupTimeoutMs: 6_000 },
       mcpUrl: 'http://127.0.0.1:41003/mcp',
@@ -543,16 +548,23 @@ test('handles owner.lock contention: falls back to ephemeral --gemini_dir for PI
       }),
     });
 
-    assert.equal(handle2.persistentHomeDir, undefined);
+    const expectedSlot1 = resolve(join(sharedEnvHome, 'slots', 'slot-1'));
+    assert.equal(handle2.persistentHomeDir, expectedSlot1);
     const dump2 = JSON.parse(readFileSync(dump2Path, 'utf8'));
-    assert.notEqual(dump2.geminiDir, resolve(sharedEnvHome));
+    assert.equal(dump2.geminiDir, expectedSlot1);
     assert.notEqual(dump2.configDir, dump1.configDir);
-    assert.equal(existsSync(dump2.geminiDir), true);
+    assert.equal(existsSync(join(expectedSlot1, 'antigravity')), true);
+    assert.equal(existsSync(join(expectedSlot1, 'owner.lock')), true);
 
-    // Disposing secondary ephemeral handle removes its ephemeral geminiDir without touching primary owner.lock
+    const slotSessionsPath = join(expectedSlot1, 'sessions.json');
+    writeFileSync(slotSessionsPath, '{"version":1,"sessions":[]}\n', 'utf8');
+
+    // Disposing secondary slot handle releases slot-1/owner.lock and preserves persistent slot-1 data
     await handle2.dispose();
     handle2 = undefined;
-    assert.equal(existsSync(dump2.geminiDir), false);
+    assert.equal(existsSync(expectedSlot1), true);
+    assert.equal(existsSync(slotSessionsPath), true);
+    assert.equal(existsSync(join(expectedSlot1, 'owner.lock')), false);
     assert.equal(existsSync(dump2.configDir), false);
     assert.equal(existsSync(join(sharedEnvHome, 'owner.lock')), true);
     assert.equal(existsSync(dump1.configDir), true);
@@ -593,6 +605,7 @@ test('handles owner.lock contention: falls back to ephemeral --gemini_dir for PI
     });
 
     assert.equal(handle3.persistentHomeDir, resolve(sharedEnvHome));
+    assert.equal(existsSync(join(sharedEnvHome, 'owner.lock.reclaim')), false);
     const reclaimedLock = JSON.parse(readFileSync(staleLockPath, 'utf8'));
     assert.equal(reclaimedLock.pid, process.pid);
 
@@ -603,6 +616,112 @@ test('handles owner.lock contention: falls back to ephemeral --gemini_dir for PI
     if (handle2) await handle2.dispose();
     if (handle1) await handle1.dispose();
     if (handle3) await handle3.dispose();
+    stage.cleanup();
+  }
+});
+
+test('falls back to ephemeral --gemini_dir only when primary home and all 8 persistent slots are occupied by live processes', async () => {
+  const stage = createValidStage();
+  const sharedEnvHome = join(stage.root, 'full-slots-home');
+  const dumpPath = join(stage.root, 'ephemeral-dump.json');
+  let handle;
+
+  try {
+    mkdirSync(join(sharedEnvHome, 'antigravity'), { recursive: true });
+    writeFileSync(
+      join(sharedEnvHome, 'owner.lock'),
+      `${JSON.stringify({ pid: process.pid, startedAt: Date.now() })}\n`,
+      'utf8',
+    );
+
+    for (let i = 1; i <= 8; i++) {
+      const slotDir = join(sharedEnvHome, 'slots', `slot-${i}`);
+      mkdirSync(join(slotDir, 'antigravity'), { recursive: true });
+      writeFileSync(
+        join(slotDir, 'owner.lock'),
+        `${JSON.stringify({ pid: process.pid, startedAt: Date.now() })}\n`,
+        'utf8',
+      );
+    }
+
+    handle = await startLanguageServer({
+      config: { command: stage.commandPath, startupTimeoutMs: 6_000 },
+      mcpUrl: 'http://127.0.0.1:41010/mcp',
+      mcpToken: 'tok-ephemeral-fallback',
+      env: createIsolatedEnv(stage, { PI_AGY_LGSVR_HOME: sharedEnvHome }),
+      pollIntervalMs: 25,
+      spawnImpl: createFakeSpawn(stage.fakeScriptPath, {
+        FAKE_MODS_DIR: stage.modsDir,
+        FAKE_LOG_MODE: 'ok',
+        FAKE_DUMP_PATH: dumpPath,
+      }),
+    });
+
+    assert.equal(handle.persistentHomeDir, undefined);
+    const dump = JSON.parse(readFileSync(dumpPath, 'utf8'));
+    assert.notEqual(dump.geminiDir, resolve(sharedEnvHome));
+    assert.ok(!dump.geminiDir.startsWith(resolve(join(sharedEnvHome, 'slots'))));
+    assert.equal(existsSync(dump.geminiDir), true);
+
+    await handle.dispose();
+    handle = undefined;
+
+    assert.equal(existsSync(dump.geminiDir), false, 'ephemeral --gemini_dir must be removed');
+    assert.equal(existsSync(dump.configDir), false);
+    assert.equal(existsSync(join(sharedEnvHome, 'owner.lock')), true);
+    for (let i = 1; i <= 8; i++) {
+      assert.equal(existsSync(join(sharedEnvHome, 'slots', `slot-${i}`, 'owner.lock')), true);
+    }
+  } finally {
+    if (handle) await handle.dispose();
+    stage.cleanup();
+  }
+});
+
+test('acquireExclusiveOwnerLock serializes stale lock reclamation via owner.lock.reclaim', async () => {
+  const stage = createValidStage();
+  try {
+    const deadPid = Number(
+      execFileSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], {
+        encoding: 'utf8',
+      }).trim(),
+    );
+    assert.equal(await waitUntilPidDead(deadPid), true);
+
+    const lockDir = join(stage.root, 'reclaim-unit');
+    mkdirSync(lockDir, { recursive: true });
+    const lockPath = join(lockDir, 'owner.lock');
+    const reclaimPath = join(lockDir, 'owner.lock.reclaim');
+
+    // 1. Live reclaim guard blocks reclamation
+    writeFileSync(lockPath, `${JSON.stringify({ pid: deadPid, startedAt: 1 })}\n`, 'utf8');
+    writeFileSync(
+      reclaimPath,
+      `${JSON.stringify({ pid: process.pid, startedAt: Date.now() })}\n`,
+      'utf8',
+    );
+    assert.equal(acquireExclusiveOwnerLock(lockDir, process.pid), false);
+    assert.equal(JSON.parse(readFileSync(lockPath, 'utf8')).pid, deadPid);
+
+    // 2. Fresh (< 10_000 ms) unparseable/empty reclaim guard blocks reclamation
+    writeFileSync(reclaimPath, '', 'utf8');
+    assert.equal(acquireExclusiveOwnerLock(lockDir, process.pid), false);
+    assert.equal(JSON.parse(readFileSync(lockPath, 'utf8')).pid, deadPid);
+
+    // 3. Stale (>= 10_000 ms) unparseable reclaim guard is cleared and lock is reclaimed
+    const staleDate = new Date(Date.now() - 15_000);
+    utimesSync(reclaimPath, staleDate, staleDate);
+    assert.equal(acquireExclusiveOwnerLock(lockDir, process.pid), true);
+    assert.equal(JSON.parse(readFileSync(lockPath, 'utf8')).pid, process.pid);
+    assert.equal(existsSync(reclaimPath), false);
+
+    // 4. Dead-PID reclaim guard is cleared and lock is reclaimed
+    writeFileSync(lockPath, `${JSON.stringify({ pid: deadPid, startedAt: 1 })}\n`, 'utf8');
+    writeFileSync(reclaimPath, `${JSON.stringify({ pid: deadPid, startedAt: 1 })}\n`, 'utf8');
+    assert.equal(acquireExclusiveOwnerLock(lockDir, process.pid), true);
+    assert.equal(JSON.parse(readFileSync(lockPath, 'utf8')).pid, process.pid);
+    assert.equal(existsSync(reclaimPath), false);
+  } finally {
     stage.cleanup();
   }
 });
@@ -673,6 +792,80 @@ test('rejects symlinked isolatedHome, symlinked ancestor directory, symlinked an
           mcpUrl: 'http://127.0.0.1:42000/mcp',
           mcpToken: 'tok',
           env: createIsolatedEnv(stage),
+          spawnImpl: countingSpawn,
+        }),
+      (err) => err instanceof LgsvrError && err.code === 'failed_precondition',
+    );
+
+    // 5. Symlinked <isolatedHome>/owner.lock.reclaim during stale lock reclamation
+    const deadPid = Number(
+      execFileSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], {
+        encoding: 'utf8',
+      }).trim(),
+    );
+    assert.equal(await waitUntilPidDead(deadPid), true);
+    const homeWithSymReclaim = join(stage.root, 'home-sym-reclaim');
+    mkdirSync(join(homeWithSymReclaim, 'antigravity'), { recursive: true });
+    writeFileSync(
+      join(homeWithSymReclaim, 'owner.lock'),
+      `${JSON.stringify({ pid: deadPid, startedAt: 1 })}\n`,
+      'utf8',
+    );
+    createSymlinkFileOrJunction(
+      targetLockFile,
+      join(homeWithSymReclaim, 'owner.lock.reclaim'),
+      stage.dummyDir,
+    );
+    await assert.rejects(
+      () =>
+        startLanguageServer({
+          config: { command: stage.commandPath, isolatedHome: homeWithSymReclaim },
+          mcpUrl: 'http://127.0.0.1:42000/mcp',
+          mcpToken: 'tok',
+          env: createIsolatedEnv(stage),
+          spawnImpl: countingSpawn,
+        }),
+      (err) => err instanceof LgsvrError && err.code === 'failed_precondition',
+    );
+
+    // 6. Symlinked <resolvedHome>/slots directory during slot fallback
+    const homeWithSymSlots = join(stage.root, 'home-sym-slots');
+    mkdirSync(join(homeWithSymSlots, 'antigravity'), { recursive: true });
+    writeFileSync(
+      join(homeWithSymSlots, 'owner.lock'),
+      `${JSON.stringify({ pid: process.pid, startedAt: Date.now() })}\n`,
+      'utf8',
+    );
+    createDirSymlink(stage.dummyDir, join(homeWithSymSlots, 'slots'));
+    await assert.rejects(
+      () =>
+        startLanguageServer({
+          config: { command: stage.commandPath },
+          mcpUrl: 'http://127.0.0.1:42000/mcp',
+          mcpToken: 'tok',
+          env: createIsolatedEnv(stage, { PI_AGY_LGSVR_HOME: homeWithSymSlots }),
+          spawnImpl: countingSpawn,
+        }),
+      (err) => err instanceof LgsvrError && err.code === 'failed_precondition',
+    );
+
+    // 7. Symlinked <resolvedHome>/slots/slot-1 directory during slot fallback
+    const homeWithSymSlot1 = join(stage.root, 'home-sym-slot1');
+    mkdirSync(join(homeWithSymSlot1, 'antigravity'), { recursive: true });
+    mkdirSync(join(homeWithSymSlot1, 'slots'), { recursive: true });
+    writeFileSync(
+      join(homeWithSymSlot1, 'owner.lock'),
+      `${JSON.stringify({ pid: process.pid, startedAt: Date.now() })}\n`,
+      'utf8',
+    );
+    createDirSymlink(stage.dummyDir, join(homeWithSymSlot1, 'slots', 'slot-1'));
+    await assert.rejects(
+      () =>
+        startLanguageServer({
+          config: { command: stage.commandPath },
+          mcpUrl: 'http://127.0.0.1:42000/mcp',
+          mcpToken: 'tok',
+          env: createIsolatedEnv(stage, { PI_AGY_LGSVR_HOME: homeWithSymSlot1 }),
           spawnImpl: countingSpawn,
         }),
       (err) => err instanceof LgsvrError && err.code === 'failed_precondition',
@@ -826,11 +1019,14 @@ test('invokes onExit callback and cleans up --config_dir and owner.lock when chi
     });
 
     const dump = JSON.parse(readFileSync(dumpPath, 'utf8'));
+    const lockPath = join(explicitHome, 'owner.lock');
     assert.equal(existsSync(dump.configDir), true);
-    assert.equal(existsSync(join(explicitHome, 'owner.lock')), true);
+    assert.equal(existsSync(lockPath), true);
 
+    let lockHeldDuringOnExit = false;
     const exitPromise = new Promise((resolveExit) => {
       handle.onExit((code, signal) => {
+        lockHeldDuringOnExit = existsSync(lockPath);
         resolveExit({ code, signal });
       });
     });
@@ -841,8 +1037,13 @@ test('invokes onExit callback and cleans up --config_dir and owner.lock when chi
     const exitInfo = await exitPromise;
     assert.equal(exitInfo.code, 42);
     assert.equal(exitInfo.signal, null);
+    assert.equal(
+      lockHeldDuringOnExit,
+      true,
+      'owner.lock must remain held while exitListeners run synchronously',
+    );
     assert.equal(existsSync(dump.configDir), false);
-    assert.equal(existsSync(join(explicitHome, 'owner.lock')), false);
+    assert.equal(existsSync(lockPath), false);
     assert.equal(existsSync(explicitHome), true);
 
     await handle.dispose();
