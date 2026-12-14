@@ -581,7 +581,7 @@ static void test_parse_curated_mods_dir(const char *dir_utf8) {
 
     assert(saw_context_1m);
     assert(saw_no_tool_output_truncation);
-    assert(count == 17);
+    assert(count == 18);
     printf("[PASS] test_parse_curated_mods_dir (%d mods parsed by C11 mod_parse_json)\n", count);
 }
 
