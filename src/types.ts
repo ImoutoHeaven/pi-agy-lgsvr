@@ -74,7 +74,36 @@ export function redactSecrets(input: string, extraSecrets?: readonly string[]): 
     /([?&](?:access_token|refresh_token|id_token|client_secret|code|token|csrf_token|api_key|key)=)([^&\s'"#<>]+)/gi,
     '$1[REDACTED]',
   );
+  out = out.replace(
+    /"(access_token|refresh_token|id_token|client_secret|api_key|private_key|authorization|token|password|secret)"\s*:\s*"[^"]*"/gi,
+    '"$1":"[REDACTED]"',
+  );
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Shared Utilities & Defaults
+// ---------------------------------------------------------------------------
+
+export const DEFAULT_CONTEXT_WINDOW = 1_000_000;
+export const DEFAULT_MAX_OUTPUT_TOKENS = 65_536;
+
+export function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+export function getEnvCaseInsensitive(env: NodeJS.ProcessEnv, key: string): string | undefined {
+  const upper = key.toUpperCase();
+  for (const [entryKey, value] of Object.entries(env)) {
+    if (entryKey.toUpperCase() === upper) {
+      return value;
+    }
+  }
+  return undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -132,6 +161,8 @@ export interface LgsvrConfig {
   readonly sseKeepaliveMs: number;
   readonly maxFrameBytes: number;
   readonly maxMcpBodyBytes: number;
+  readonly longDecodeContinuations: number;
+  readonly turnInactivityTimeoutMs: number;
   readonly cloudCodeEndpoint: string;
   readonly apiServerUrl: string;
   readonly ideVersion: string;
@@ -150,10 +181,34 @@ export const DEFAULT_CONFIG: LgsvrConfig = {
   sseKeepaliveMs: 15_000,
   maxFrameBytes: 16 * 1024 * 1024,
   maxMcpBodyBytes: 8 * 1024 * 1024,
+  longDecodeContinuations: 3,
+  turnInactivityTimeoutMs: 300_000,
   cloudCodeEndpoint: 'https://daily-cloudcode-pa.googleapis.com',
   apiServerUrl: 'https://generativelanguage.googleapis.com',
   ideVersion: '2.40.0',
 };
+
+export function resolveConfig(input?: LgsvrConfigInput): LgsvrConfig {
+  if (!input) {
+    return DEFAULT_CONFIG;
+  }
+  const rawContinuations = input.longDecodeContinuations;
+  const longDecodeContinuations =
+    typeof rawContinuations === 'number' && Number.isFinite(rawContinuations)
+      ? Math.min(10, Math.max(0, Math.trunc(rawContinuations)))
+      : DEFAULT_CONFIG.longDecodeContinuations;
+  const rawInactivity = input.turnInactivityTimeoutMs;
+  const turnInactivityTimeoutMs =
+    typeof rawInactivity === 'number' && Number.isFinite(rawInactivity)
+      ? Math.max(0, Math.trunc(rawInactivity))
+      : DEFAULT_CONFIG.turnInactivityTimeoutMs;
+  return {
+    ...DEFAULT_CONFIG,
+    ...input,
+    longDecodeContinuations,
+    turnInactivityTimeoutMs,
+  };
+}
 
 export interface ServerHandle {
   baseUrl: string;
@@ -408,6 +463,17 @@ export type DeleteCascadeTrajectoryResponse = EmptyObject;
 // Catalog & Quota Domain Types
 // ---------------------------------------------------------------------------
 
+export type ThinkingLevelName = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
+export const THINKING_LEVEL_ORDER: readonly ThinkingLevelName[] = [
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+];
+
 export interface ModelQuotaInfo {
   remainingFraction: number;
   resetTime?: string;
@@ -422,6 +488,9 @@ export interface CatalogModel {
   supportsImages: boolean;
   supportsThinking: boolean;
   thinkingLevel?: string;
+  effortVariants?: Partial<Record<ThinkingLevelName, string>>;
+  defaultEffort?: ThinkingLevelName;
+  rawVariantsById?: Readonly<Record<string, { tier: ThinkingLevelName; modelEnum: string }>>;
   quota?: ModelQuotaInfo;
 }
 

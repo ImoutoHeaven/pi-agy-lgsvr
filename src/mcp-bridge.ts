@@ -5,6 +5,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net';
 import {
   DEFAULT_CONFIG,
+  isPlainRecord,
   LgsvrError,
   redactSecrets,
   type McpBridge,
@@ -52,10 +53,6 @@ class BodyTooLargeError extends Error {
     super(`Request body exceeded ${limit} bytes`);
     this.name = 'BodyTooLargeError';
   }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function isValidJsonRpcId(value: unknown): value is JsonRpcId {
@@ -227,7 +224,7 @@ export async function createMcpBridge(options?: McpBridgeOptions): Promise<McpBr
     id: JsonRpcId,
     params: unknown,
   ): Promise<void> => {
-    if (!isRecord(params) || typeof params['name'] !== 'string' || params['name'].length === 0) {
+    if (!isPlainRecord(params) || typeof params['name'] !== 'string' || params['name'].length === 0) {
       sendJson(res, 200, {
         jsonrpc: '2.0',
         id,
@@ -237,7 +234,7 @@ export async function createMcpBridge(options?: McpBridgeOptions): Promise<McpBr
     }
 
     const rawArgs = params['arguments'];
-    if (rawArgs !== undefined && !isRecord(rawArgs)) {
+    if (rawArgs !== undefined && !isPlainRecord(rawArgs)) {
       sendJson(res, 200, {
         jsonrpc: '2.0',
         id,
@@ -257,7 +254,7 @@ export async function createMcpBridge(options?: McpBridgeOptions): Promise<McpBr
 
     const toolName = params['name'];
     const toolArgs: Record<string, unknown> = rawArgs ?? {};
-    const meta = isRecord(params['_meta']) ? params['_meta'] : undefined;
+    const meta = isPlainRecord(params['_meta']) ? params['_meta'] : undefined;
     const conversationId = meta?.[CONVERSATION_ID_META_KEY];
 
     if (typeof conversationId !== 'string' || conversationId.length === 0) {
@@ -452,12 +449,12 @@ export async function createMcpBridge(options?: McpBridgeOptions): Promise<McpBr
     }
 
     if (
-      !isRecord(parsed) ||
+      !isPlainRecord(parsed) ||
       parsed['jsonrpc'] !== '2.0' ||
       typeof parsed['method'] !== 'string' ||
       parsed['method'].length === 0
     ) {
-      const id = isRecord(parsed) && isValidJsonRpcId(parsed['id']) ? parsed['id'] : null;
+      const id = isPlainRecord(parsed) && isValidJsonRpcId(parsed['id']) ? parsed['id'] : null;
       sendJson(res, 400, {
         jsonrpc: '2.0',
         id,
@@ -494,7 +491,7 @@ export async function createMcpBridge(options?: McpBridgeOptions): Promise<McpBr
       }
 
       case 'initialize': {
-        const paramsObj = isRecord(rpc.params) ? rpc.params : undefined;
+        const paramsObj = isPlainRecord(rpc.params) ? rpc.params : undefined;
         const requestedVersion = paramsObj?.['protocolVersion'];
         const protocolVersion =
           typeof requestedVersion === 'string' && requestedVersion.length > 0

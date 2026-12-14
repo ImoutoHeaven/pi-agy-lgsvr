@@ -1,0 +1,120 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  DEFAULT_CONFIG,
+  DEFAULT_CONTEXT_WINDOW,
+  DEFAULT_MAX_OUTPUT_TOKENS,
+  THINKING_LEVEL_ORDER,
+  getEnvCaseInsensitive,
+  isPlainRecord,
+  redactSecrets,
+  resolveConfig,
+} from '../src/types.ts';
+
+describe('L0 types & shared helpers', () => {
+  it('exports default model limits, thinking level order, and config defaults', () => {
+    assert.equal(DEFAULT_CONTEXT_WINDOW, 1_000_000);
+    assert.equal(DEFAULT_MAX_OUTPUT_TOKENS, 65_536);
+    assert.deepEqual(THINKING_LEVEL_ORDER, ['minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+    assert.equal(DEFAULT_CONFIG.longDecodeContinuations, 3);
+    assert.equal(DEFAULT_CONFIG.turnInactivityTimeoutMs, 300_000);
+  });
+
+  it('redacts all 10 JSON-quoted secret fields case-insensitively without altering non-secret fields', () => {
+    const secretKeys = [
+      'access_token',
+      'refresh_token',
+      'id_token',
+      'client_secret',
+      'api_key',
+      'private_key',
+      'authorization',
+      'token',
+      'password',
+      'secret',
+    ];
+
+    for (const key of secretKeys) {
+      const payload = `{"${key}": "fake-${key}-value-123", "model": "gemini-2.5-pro"}`;
+      const redacted = redactSecrets(payload);
+      assert.equal(redacted, `{"${key}":"[REDACTED]", "model": "gemini-2.5-pro"}`);
+
+      const upperKey = key.toUpperCase();
+      const upperPayload = `{"${upperKey}" : "upper-fake-value"}`;
+      assert.equal(redactSecrets(upperPayload), `{"${upperKey}":"[REDACTED]"}`);
+    }
+  });
+
+  it('strictly validates plain records via prototype check', () => {
+    assert.equal(isPlainRecord({}), true);
+    assert.equal(isPlainRecord({ a: 1 }), true);
+    assert.equal(isPlainRecord(Object.create(null)), true);
+
+    class CustomBox {}
+    const rejected = [
+      null,
+      undefined,
+      'str',
+      42,
+      true,
+      [],
+      [1, 2],
+      new Date(),
+      new Map(),
+      new Set(),
+      /abc/,
+      new CustomBox(),
+      () => {},
+    ];
+    for (const value of rejected) {
+      assert.equal(isPlainRecord(value), false);
+    }
+  });
+
+  it('looks up environment variables case-insensitively', () => {
+    const env = {
+      Pi_Agy_Lgsvr_Home: 'C:/fake/home',
+      EMPTY_VAL: '',
+    };
+    assert.equal(getEnvCaseInsensitive(env, 'PI_AGY_LGSVR_HOME'), 'C:/fake/home');
+    assert.equal(getEnvCaseInsensitive(env, 'pi_agy_lgsvr_home'), 'C:/fake/home');
+    assert.equal(getEnvCaseInsensitive(env, 'empty_val'), '');
+    assert.equal(getEnvCaseInsensitive(env, 'MISSING_KEY'), undefined);
+  });
+
+  it('resolves config and clamps longDecodeContinuations and turnInactivityTimeoutMs', () => {
+    assert.equal(resolveConfig(), DEFAULT_CONFIG);
+
+    const custom = resolveConfig({
+      startupTimeoutMs: 25_000,
+      longDecodeContinuations: 5,
+      turnInactivityTimeoutMs: 60_000,
+    });
+    assert.equal(custom.startupTimeoutMs, 25_000);
+    assert.equal(custom.longDecodeContinuations, 5);
+    assert.equal(custom.turnInactivityTimeoutMs, 60_000);
+
+    // Clamping bounds and integer truncation
+    assert.equal(resolveConfig({ longDecodeContinuations: -3 }).longDecodeContinuations, 0);
+    assert.equal(resolveConfig({ longDecodeContinuations: 0 }).longDecodeContinuations, 0);
+    assert.equal(resolveConfig({ longDecodeContinuations: 4.9 }).longDecodeContinuations, 4);
+    assert.equal(resolveConfig({ longDecodeContinuations: 99 }).longDecodeContinuations, 10);
+    assert.equal(resolveConfig({ longDecodeContinuations: Number.NaN }).longDecodeContinuations, 3);
+    assert.equal(
+      resolveConfig({ longDecodeContinuations: Number.POSITIVE_INFINITY }).longDecodeContinuations,
+      3,
+    );
+
+    assert.equal(resolveConfig({ turnInactivityTimeoutMs: -500 }).turnInactivityTimeoutMs, 0);
+    assert.equal(resolveConfig({ turnInactivityTimeoutMs: 0 }).turnInactivityTimeoutMs, 0);
+    assert.equal(resolveConfig({ turnInactivityTimeoutMs: 1234.7 }).turnInactivityTimeoutMs, 1234);
+    assert.equal(
+      resolveConfig({ turnInactivityTimeoutMs: Number.NaN }).turnInactivityTimeoutMs,
+      300_000,
+    );
+    assert.equal(
+      resolveConfig({ turnInactivityTimeoutMs: Number.POSITIVE_INFINITY }).turnInactivityTimeoutMs,
+      300_000,
+    );
+  });
+});

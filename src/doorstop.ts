@@ -1,7 +1,7 @@
 import { closeSync, lstatSync, openSync, readdirSync, readFileSync, readSync } from 'node:fs';
 import { dirname, join, parse, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { LgsvrError, REQUIRED_MOD_NAMES } from './types.ts';
+import { getEnvCaseInsensitive, LgsvrError, REQUIRED_MOD_NAMES } from './types.ts';
 import type { DoorstopPreflightResult, LgsvrConfigInput, RequiredModName } from './types.ts';
 
 const DEFAULT_PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -52,16 +52,6 @@ function misconfigured(message: string, cause?: unknown): LgsvrError {
     message,
     cause !== undefined ? { cause } : undefined,
   );
-}
-
-function getEnvCaseInsensitive(env: NodeJS.ProcessEnv, targetKey: string): string | undefined {
-  const upper = targetKey.toUpperCase();
-  for (const [key, value] of Object.entries(env)) {
-    if (key.toUpperCase() === upper) {
-      return value;
-    }
-  }
-  return undefined;
 }
 
 /**
