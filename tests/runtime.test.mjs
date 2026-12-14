@@ -2482,4 +2482,372 @@ int main(void) {
       rmSync(isolatedHome, { recursive: true, force: true });
     }
   });
+
+  it('13. scopes turn leases by hostGeneration across onExit and enforces initial RefreshMcpServers on respawned server even while prior generator has not unwound', async () => {
+    const { runtime, fakes } = createTestRuntime();
+    try {
+      await runtime.listModels();
+      const fake1 = fakes[0];
+
+      // Session A starts streaming on Server 1 and consumer pauses after pulling first delta (generator still suspended!)
+      let resolveAStreaming;
+      const aStreaming = new Promise((r) => {
+        resolveAStreaming = r;
+      });
+      fake1.enqueueScenario(async (ctx) => {
+        ctx.appendStep({
+          type: 'CORTEX_STEP_TYPE_USER_INPUT',
+          status: 'CORTEX_STEP_STATUS_DONE',
+        });
+        const pIdx = ctx.appendStep({
+          type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+          status: 'CORTEX_STEP_STATUS_RUNNING',
+          plannerResponse: { response: 'A-gen0-chunk1' },
+        });
+        ctx.pushUpdate({
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          mainTrajectoryUpdate: {
+            stepsUpdate: { indices: [pIdx], steps: [ctx.cascade.steps[pIdx]] },
+          },
+        });
+        resolveAStreaming();
+        await new Promise((r) => ctx.signal.addEventListener('abort', r, { once: true }));
+      });
+
+      const genA = runtime.runTurn({
+        sessionId: 'sess-gen0-a',
+        ephemeral: false,
+        modelId: 'gemini-3-flash',
+        systemPrompt: 'sys',
+        tools: [TOOL_READ],
+        messages: [userMsg('stream on server 1')],
+      });
+      const firstChunkAPromise = genA.next();
+      await aStreaming;
+      const firstChunkA = await firstChunkAPromise;
+      assert.equal(firstChunkA.value?.type, 'text_delta');
+      assert.equal(runtime.getStatus().activeTurnCount, 1);
+
+      // Server 1 crashes WHILE genA is still suspended (not yet unwound!)
+      await fake1.simulateExit(1, null);
+      assert.equal(runtime.getStatus().activeTurnCount, 0);
+
+      // Immediately start Session B on Server 2 BEFORE genA unwinds
+      const turnBPromise = collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-gen1-b',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys',
+          tools: [TOOL_READ, TOOL_WRITE],
+          messages: [userMsg('stream on server 2')],
+        }),
+      );
+
+      while (fakes.length < 2) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      const fake2 = fakes[1];
+      const waitRefreshDeadline = Date.now() + 2_000;
+      while (fake2.refreshCalls.length === 0 && Date.now() < waitRefreshDeadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.equal(fake2.refreshCalls.length, 1);
+      assert.equal(fake2.refreshCalls[0].shallow, true);
+      assert.deepEqual(
+        fake2.mcpTools.map((t) => t.name),
+        ['read_file', 'write_file', '__pi_agy_call_tool'],
+      );
+
+      // Let Session B complete and unwind genA — stale gen0 lease must not corrupt activeTurnCount!
+      const [resB] = await Promise.all([
+        turnBPromise,
+        (async () => {
+          for await (const _ev of genA) {
+            // drain remaining cancellation events from gen0
+          }
+        })(),
+      ]);
+      assert.ok(resB.doneEvent);
+      assert.equal(runtime.getStatus().activeTurnCount, 0);
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it('14. snapshots (knownTools, routedViaCallTool) per TurnAnchor so Step 4 rollback and Step 5 non-tip fork re-emit post-anchor dynamic tools', async () => {
+    const { runtime, fakes } = createTestRuntime();
+    try {
+      await runtime.listModels();
+      const fake = fakes[0];
+
+      // Turn 1 on sess-anchor-src with [TOOL_READ] -> Anchor 1 knows ONLY read_file
+      fake.enqueueScenario({ text: ['Anchor1-reply'] });
+      await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-anchor-src',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys',
+          tools: [TOOL_READ],
+          messages: [userMsg('U1')],
+        }),
+      );
+
+      // Park a blocker session so runtime stays busy/parked (dynamic tools use <harness_tool_update>)
+      fake.enqueueScenario({
+        toolBatches: [[{ id: 'tc-blk', name: 'read_file', args: { path: 'blk.txt' } }]],
+      });
+      await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-anchor-blocker',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys',
+          tools: [TOOL_READ],
+          messages: [userMsg('block refresh')],
+        }),
+      );
+
+      // Turn 2 on sess-anchor-src adds TOOL_GREP dynamically -> Anchor 2 knows { read_file, grep_search }
+      fake.enqueueScenario({ text: ['Anchor2-reply'] });
+      await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-anchor-src',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys',
+          tools: [TOOL_READ, TOOL_GREP],
+          messages: [userMsg('U1'), assistantMsg('Anchor1-reply'), userMsg('U2')],
+        }),
+      );
+
+      // Step 5 non-tip fork from Anchor 1 with [TOOL_READ, TOOL_GREP] MUST re-emit grep_search in <harness_tool_update>!
+      fake.enqueueScenario({ text: ['Fork-from-anchor1-reply'] });
+      const forkRes = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-fork-nontip',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys',
+          tools: [TOOL_READ, TOOL_GREP],
+          messages: [userMsg('U1'), assistantMsg('Anchor1-reply'), userMsg('U2-fork')],
+        }),
+      );
+      assert.equal(forkRes.text, 'Fork-from-anchor1-reply');
+      const forkSend = fake.rpcLog
+        .filter((r) => r.method === 'SendUserCascadeMessage')
+        .at(-1);
+      assert.match(
+        forkSend.body.items[0].text,
+        /<harness_tool_update>[\s\S]*?"name":"grep_search"[\s\S]*?<\/harness_tool_update>/,
+      );
+
+      // Step 4 rollback on sess-anchor-src back to Anchor 1 with [TOOL_READ, TOOL_GREP] MUST ALSO re-emit grep_search!
+      fake.enqueueScenario({ text: ['Revert-to-anchor1-reply'] });
+      const revRes = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-anchor-src',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys',
+          tools: [TOOL_READ, TOOL_GREP],
+          messages: [userMsg('U1'), assistantMsg('Anchor1-reply'), userMsg('U2-reverted')],
+        }),
+      );
+      assert.equal(revRes.text, 'Revert-to-anchor1-reply');
+      const revSend = fake.rpcLog
+        .filter((r) => r.method === 'SendUserCascadeMessage')
+        .at(-1);
+      assert.match(
+        revSend.body.items[0].text,
+        /<harness_tool_update>[\s\S]*?"name":"grep_search"[\s\S]*?<\/harness_tool_update>/,
+      );
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it('15. supports teardownSessionTurn and serializes resetSession(id) & global resetSession() (#resetEpoch) against in-flight StartCascade turns', async () => {
+    const isolatedHome = makeTempDir('pi-agy-reset-epoch-home-');
+    let proxySrv = null;
+
+    try {
+      let gateStartCascade = false;
+      let releaseStartCascade = null;
+      let startCascadeGate = null;
+      let enteredStartCascadeResolve = null;
+      let enteredStartCascade = null;
+
+      const armStartCascadeGate = () => {
+        gateStartCascade = true;
+        startCascadeGate = new Promise((r) => {
+          releaseStartCascade = r;
+        });
+        enteredStartCascade = new Promise((r) => {
+          enteredStartCascadeResolve = r;
+        });
+      };
+
+      const fakes = [];
+      const runtime = new LgsvrRuntime(
+        { isolatedHome, microSettleMs: 15, sseKeepaliveMs: 5_000 },
+        {
+          async startServer(mcpUrl, mcpToken) {
+            const fake = await createFakeLgsvr({ mcpUrl, mcpToken });
+            fakes.push(fake);
+            const upUrl = new URL(fake.baseUrl);
+
+            const srv = createHttpServer(async (req, res) => {
+              if (gateStartCascade && (req.url ?? '').endsWith('/StartCascade')) {
+                gateStartCascade = false;
+                enteredStartCascadeResolve();
+                await startCascadeGate;
+              }
+              const proxyReq = httpRequest(
+                {
+                  hostname: upUrl.hostname,
+                  port: Number(upUrl.port),
+                  path: req.url,
+                  method: req.method,
+                  headers: req.headers,
+                },
+                (upRes) => {
+                  res.writeHead(upRes.statusCode ?? 500, upRes.headers);
+                  upRes.pipe(res);
+                },
+              );
+              req.pipe(proxyReq);
+            });
+
+            await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+            proxySrv = srv;
+            const baseHandle = fake.toServerHandle({ persistentHomeDir: isolatedHome });
+            return {
+              ...baseHandle,
+              baseUrl: `http://127.0.0.1:${srv.address().port}`,
+              async dispose() {
+                await new Promise((r) => srv.close(() => r()));
+                proxySrv = null;
+                await baseHandle.dispose();
+              },
+            };
+          },
+        },
+      );
+
+      try {
+        await runtime.listModels();
+        const fake = fakes[0];
+
+        // 15a. teardownSessionTurn cancels parked turn while preserving session & settled anchors
+        fake.enqueueScenario({ text: ['Base1'] });
+        await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-teardown',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys',
+            tools: [TOOL_READ],
+            messages: [userMsg('U1')],
+          }),
+        );
+        fake.enqueueScenario({
+          toolBatches: [[{ id: 'tc-td', name: 'read_file', args: { path: 'td.txt' } }]],
+        });
+        await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-teardown',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys',
+            tools: [TOOL_READ],
+            messages: [userMsg('U1'), assistantMsg('Base1'), userMsg('U2-park')],
+          }),
+        );
+        assert.equal(runtime.getStatus().parkedSessionCount, 1);
+
+        await runtime.teardownSessionTurn('sess-teardown');
+        assert.equal(runtime.getStatus().parkedSessionCount, 0);
+        const tdStatus = runtime
+          .getStatus()
+          .sessions.find((s) => s.sessionId === 'sess-teardown');
+        assert.ok(tdStatus);
+        assert.equal(tdStatus.anchorCount, 1);
+        assert.equal(tdStatus.dirty, true);
+
+        // 15b. Concurrent resetSession('sess-single-reset') while runTurn is mid-StartCascade
+        armStartCascadeGate();
+        fake.enqueueScenario({ text: ['single-reset-reply'] });
+        const singleTurnP = collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-single-reset',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-single',
+            tools: [],
+            messages: [userMsg('mid start single')],
+          }),
+        );
+        await enteredStartCascade;
+
+        const singleResetP = runtime.resetSession('sess-single-reset');
+        releaseStartCascade();
+        await Promise.all([singleTurnP, singleResetP]);
+
+        assert.equal(
+          runtime.getStatus().sessions.some((s) => s.sessionId === 'sess-single-reset'),
+          false,
+        );
+        const diskAfterSingle = JSON.parse(
+          readFileSync(join(isolatedHome, 'sessions.json'), 'utf8'),
+        );
+        assert.equal(
+          diskAfterSingle.sessions.some((s) => s.sessionId === 'sess-single-reset'),
+          false,
+        );
+
+        // 15c. Concurrent global resetSession() (#resetEpoch) while runTurn is mid-StartCascade
+        armStartCascadeGate();
+        fake.enqueueScenario({ text: ['global-reset-reply'] });
+        const globalTurnP = collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-global-epoch',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-global',
+            tools: [],
+            messages: [userMsg('mid start global')],
+          }),
+        );
+        await enteredStartCascade;
+
+        // Global reset completes BEFORE StartCascade even returns!
+        await runtime.resetSession();
+        assert.equal(runtime.getStatus().liveSessionCount, 0);
+
+        releaseStartCascade();
+        await globalTurnP;
+
+        // 'sess-global-epoch' must NEVER be resurrected in memory or sessions.json, and orphaned trajectory is deleted!
+        assert.equal(runtime.getStatus().liveSessionCount, 0);
+        const diskAfterGlobal = JSON.parse(
+          readFileSync(join(isolatedHome, 'sessions.json'), 'utf8'),
+        );
+        assert.equal(diskAfterGlobal.sessions.length, 0);
+        assert.ok(
+          fake.rpcLog.some((r) => r.method === 'DeleteCascadeTrajectory'),
+          'Expected DeleteCascadeTrajectory for orphaned post-reset cascade',
+        );
+      } finally {
+        releaseStartCascade?.();
+        await runtime.dispose();
+        if (proxySrv) {
+          await new Promise((r) => proxySrv.close(() => r()));
+        }
+      }
+    } finally {
+      rmSync(isolatedHome, { recursive: true, force: true });
+    }
+  });
 });

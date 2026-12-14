@@ -561,4 +561,148 @@ describe('L5 Pi Coding Agent Extension Lifecycle & /agy-lgsvr Suite (100% offlin
       }
     }
   });
+
+  it('isolates shared-sessionId subagent streamSimple calls from live UI sessions and tears down parked turns on /new or subagent quit', async () => {
+    await cleanupGlobalSingleton();
+    let fake = null;
+
+    try {
+      const prodMainPi = createMockPi();
+      agyLgsvrExtension(prodMainPi.api);
+      const sharedState = globalThis[SINGLETON_KEY];
+      await sharedState.runtime.dispose();
+
+      // Re-create offline-backed LgsvrRuntime inside globalThis[SINGLETON_KEY] so subsequent production mounts share it!
+      const { LgsvrRuntime } = await import('../src/runtime.ts');
+      sharedState.runtime = new LgsvrRuntime(
+        { microSettleMs: 15, sseKeepaliveMs: 5_000 },
+        {
+          async startServer(mcpUrl, mcpToken) {
+            fake = await createFakeLgsvr({ mcpUrl, mcpToken });
+            return fake.toServerHandle();
+          },
+        },
+      );
+
+      const uiPi = createMockPi();
+      agyLgsvrExtension(uiPi.api);
+      const uiCtx = createSessionCtx('shared-ui-sid', true);
+      await uiPi.emit('session_start', { type: 'session_start', reason: 'startup' }, uiCtx);
+
+      const subPi = createMockPi();
+      agyLgsvrExtension(subPi.api);
+      const subCtx = createSessionCtx('shared-ui-sid', false); // Subagent borrows parent's 'shared-ui-sid'!
+      await subPi.emit('session_start', { type: 'session_start', reason: 'startup' }, subCtx);
+
+      const model = {
+        id: 'gemini-3-flash',
+        name: 'Gemini 3 Flash',
+        api: PROVIDER_API,
+        provider: PROVIDER_ID,
+        baseUrl: 'lgsvr://local',
+        input: ['text', 'image'],
+        reasoning: true,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: 1_048_576,
+        maxTokens: 65_536,
+      };
+      const toolDef = {
+        name: 'read_file',
+        description: 'Read file',
+        parameters: { type: 'object', properties: { path: { type: 'string' } } },
+      };
+
+      // 1. Parent UI parks a tool call on 'shared-ui-sid'
+      await sharedState.runtime.listModels();
+      fake.enqueueScenario({
+        toolBatches: [[{ id: 'tc-ui-park', name: 'read_file', args: { path: 'ui.txt' } }]],
+      });
+      const uiParkedRes = await uiPi.providers
+        .get(PROVIDER_ID)
+        .streamSimple(
+          model,
+          normalizeContext({
+            tools: [toolDef],
+            messages: [{ role: 'user', content: 'Park UI', timestamp: 10 }],
+          }),
+          { sessionId: 'shared-ui-sid' },
+        )
+        .result();
+      assert.equal(uiParkedRes.stopReason, 'toolUse');
+      assert.equal(sharedState.runtime.getStatus().parkedSessionCount, 1);
+
+      // 2. Subagent calls streamSimple WITH THE EXACT SAME `{ sessionId: 'shared-ui-sid' }`!
+      // Because `index.ts` namespaces it to `inst:<N>:shared-ui-sid`, it does NOT clobber UI's parked turn!
+      fake.enqueueScenario({ text: ['Subagent isolated reply'] });
+      const subRes = await subPi.providers
+        .get(PROVIDER_ID)
+        .streamSimple(
+          model,
+          normalizeContext({
+            tools: [toolDef],
+            messages: [{ role: 'user', content: 'Subagent work', timestamp: 11 }],
+          }),
+          { sessionId: 'shared-ui-sid' },
+        )
+        .result();
+      assert.equal(subRes.stopReason, 'stop');
+      assert.equal(sharedState.runtime.getStatus().liveSessionCount, 2);
+      assert.equal(sharedState.runtime.getStatus().parkedSessionCount, 1);
+
+      // 3. Subagent shuts down -> resets its namespaced session while UI's parked turn remains intact!
+      await subPi.emit('session_shutdown', { type: 'session_shutdown', reason: 'quit' }, subCtx);
+      assert.equal(sharedState.runtime.getStatus().liveSessionCount, 1);
+      assert.equal(sharedState.runtime.getStatus().parkedSessionCount, 1);
+      assert.equal(sharedState.runtime.getStatus().sessions[0].sessionId, 'shared-ui-sid');
+
+      // 4. Parent UI runs `/new` (`session_shutdown` with `reason: 'new'`) while 'shared-ui-sid' is STILL parked!
+      // `index.ts` MUST invoke `teardownSessionTurn('shared-ui-sid')` so `parkedSessionCount` drops to 0 immediately!
+      await uiPi.emit('session_shutdown', { type: 'session_shutdown', reason: 'new' }, uiCtx);
+      assert.equal(sharedState.runtime.getStatus().disposed, false);
+      assert.equal(sharedState.runtime.getStatus().parkedSessionCount, 0);
+
+      // 5. Standalone subagent with its own sessionId parks a turn and quits while a UI session is active -> tears down its parked turn too!
+      const uiCtx2 = createSessionCtx('ui-sid-2', true);
+      await uiPi.emit('session_start', { type: 'session_start', reason: 'new' }, uiCtx2);
+
+      const subOwnPi = createMockPi();
+      agyLgsvrExtension(subOwnPi.api);
+      const subOwnCtx = createSessionCtx('sub-own-sid', false);
+      await subOwnPi.emit('session_start', { type: 'session_start', reason: 'startup' }, subOwnCtx);
+
+      fake.enqueueScenario({
+        toolBatches: [[{ id: 'tc-sub-own', name: 'read_file', args: { path: 'sub.txt' } }]],
+      });
+      const subParked = await subOwnPi.providers
+        .get(PROVIDER_ID)
+        .streamSimple(
+          model,
+          normalizeContext({
+            tools: [toolDef],
+            messages: [{ role: 'user', content: 'Subagent own parked', timestamp: 20 }],
+          }),
+          { sessionId: 'sub-own-sid' },
+        )
+        .result();
+      assert.equal(subParked.stopReason, 'toolUse');
+      assert.equal(sharedState.runtime.getStatus().parkedSessionCount, 1);
+
+      await subOwnPi.emit(
+        'session_shutdown',
+        { type: 'session_shutdown', reason: 'quit' },
+        subOwnCtx,
+      );
+      assert.equal(sharedState.runtime.getStatus().disposed, false);
+      assert.equal(sharedState.runtime.getStatus().parkedSessionCount, 0);
+    } finally {
+      await seedCleanup();
+    }
+
+    async function seedCleanup() {
+      await cleanupGlobalSingleton();
+      if (fake) {
+        await fake.close();
+      }
+    }
+  });
 });

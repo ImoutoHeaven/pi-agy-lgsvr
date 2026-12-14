@@ -48,6 +48,7 @@ import type {
   NormalizedUserMessage,
   PiToolDef,
   RuntimeTurnRequest,
+  TurnEvent,
   TurnToolCall,
   TurnUsage,
 } from './types.ts';
@@ -1014,6 +1015,41 @@ export function createStreamSimple(
       let activeThinkingIndex: number | null = null;
       let activeTextIndex: number | null = null;
       let terminated = false;
+      let currentTurnRequest: RuntimeTurnRequest | null = null;
+      let iterator: AsyncIterator<TurnEvent, void, undefined> | null = null;
+      let iteratorClosed = false;
+      let sawPersistentToolUse = false;
+      let handedOffToolUse = false;
+
+      const closeIterator = async (): Promise<void> => {
+        if (iteratorClosed || iterator === null) {
+          return;
+        }
+        iteratorClosed = true;
+        const it = iterator;
+        iterator = null;
+        if (typeof it.return === 'function') {
+          try {
+            await it.return();
+          } catch {
+            // Ignore cleanup errors when closing an already-unwinding iterator.
+          }
+        }
+      };
+
+      const cleanupAbandonedParkedTurnIfNeeded = async (): Promise<void> => {
+        if (
+          sawPersistentToolUse &&
+          !handedOffToolUse &&
+          currentTurnRequest !== null &&
+          !currentTurnRequest.ephemeral &&
+          typeof currentTurnRequest.sessionId === 'string' &&
+          currentTurnRequest.sessionId.length > 0
+        ) {
+          sawPersistentToolUse = false;
+          await runtime.teardownSessionTurn(currentTurnRequest.sessionId).catch(() => undefined);
+        }
+      };
 
       const closeActiveThinking = (): void => {
         if (activeThinkingIndex === null) {
@@ -1066,6 +1102,7 @@ export function createStreamSimple(
 
       try {
         let turnRequest = buildRuntimeTurnRequest(model, context, options);
+        currentTurnRequest = turnRequest;
 
         // Only short-circuit pre-aborted signals for ephemeral / sessionless turns.
         // Persistent sessions pass through to `runtime.runTurn(turnRequest)` so Step 0
@@ -1094,6 +1131,7 @@ export function createStreamSimple(
           const replacement = await options.onPayload(clonedPayload, model);
           const candidate = replacement !== undefined ? replacement : clonedPayload;
           turnRequest = validateAndRebindTurnRequest(candidate, turnRequest, options.signal);
+          currentTurnRequest = turnRequest;
 
           if (
             options.signal?.aborted &&
@@ -1112,13 +1150,33 @@ export function createStreamSimple(
         }
 
         let emittedStart = !options?.signal?.aborted;
+        iterator = runtime.runTurn(turnRequest)[Symbol.asyncIterator]();
 
-        for await (const event of runtime.runTurn(turnRequest)) {
+        while (true) {
+          const step = await iterator.next();
+          if (step.done) {
+            iteratorClosed = true;
+            iterator = null;
+            break;
+          }
+
+          const event = step.value;
+          if (
+            event.type === 'tool_use' &&
+            !turnRequest.ephemeral &&
+            typeof turnRequest.sessionId === 'string' &&
+            turnRequest.sessionId.length > 0
+          ) {
+            sawPersistentToolUse = true;
+          }
+
           if (options?.onProviderStreamEvent) {
             await options.onProviderStreamEvent(event, model);
           }
 
           if (event.type === 'error') {
+            await closeIterator();
+            await cleanupAbandonedParkedTurnIfNeeded();
             const isAborted =
               event.error.code === 'canceled' || options?.signal?.aborted === true;
             const formatted = isAborted
@@ -1130,6 +1188,8 @@ export function createStreamSimple(
 
           if (!emittedStart) {
             if (options?.signal?.aborted) {
+              await closeIterator();
+              await cleanupAbandonedParkedTurnIfNeeded();
               terminateWithError('aborted', 'Request aborted');
               return;
             }
@@ -1236,6 +1296,8 @@ export function createStreamSimple(
                 });
               }
 
+              await closeIterator();
+              handedOffToolUse = true;
               partial.stopReason = 'toolUse';
               terminated = true;
               stream.push({
@@ -1248,6 +1310,7 @@ export function createStreamSimple(
             }
 
             case 'done': {
+              await closeIterator();
               closeActiveThinking();
               closeActiveText();
               partial.usage = toPiUsage(event.usage);
@@ -1266,6 +1329,8 @@ export function createStreamSimple(
         }
 
         if (!terminated) {
+          await closeIterator();
+          await cleanupAbandonedParkedTurnIfNeeded();
           const isAborted = options?.signal?.aborted === true;
           const formatted = isAborted
             ? 'Turn aborted'
@@ -1277,6 +1342,8 @@ export function createStreamSimple(
           terminateWithError(isAborted ? 'aborted' : 'error', formatted);
         }
       } catch (err) {
+        await closeIterator();
+        await cleanupAbandonedParkedTurnIfNeeded();
         const isAborted =
           options?.signal?.aborted === true ||
           (err instanceof LgsvrError && err.code === 'canceled');

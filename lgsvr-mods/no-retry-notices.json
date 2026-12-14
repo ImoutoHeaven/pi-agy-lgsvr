@@ -12,7 +12,7 @@
     {
       "symbol": "google3/third_party/oneharness/internal/core/core.(*Machine).finishModelOutput",
       "match_mode": "pattern",
-      "pattern": "48 8b 50 08 48 8b 4a 48 0f b6 7a 50 8b 72 54 48 8d 44 24 48 e8 ?? ?? ?? ??",
+      "pattern": "48 8b 50 08 48 8b 4a 48 0f b6 7a 50 48 8d 44 24 48 e8 ?? ?? ?? ??",
       "patch_offset": 4,
       "patch": "31 c9 90 90"
     }

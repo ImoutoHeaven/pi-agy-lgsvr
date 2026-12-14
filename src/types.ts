@@ -497,6 +497,8 @@ export interface TurnAnchor {
   stepCount: number;
   /** Exclusive generatorMetadata count (`allMeta.length` after IDLE settle). */
   metaCount: number;
+  readonly knownTools?: Readonly<Record<string, string>>;
+  readonly routedViaCallTool?: readonly string[];
 }
 
 export interface ActiveTurnHandle {

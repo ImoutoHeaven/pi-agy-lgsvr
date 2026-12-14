@@ -16,6 +16,7 @@ import {
   normalizePiMessages,
   toProviderModelConfigs,
 } from '../src/pi-adapter.ts';
+import { LgsvrRuntime } from '../src/runtime.ts';
 import { LgsvrError } from '../src/types.ts';
 import { createFakeLgsvr } from './fake-lgsvr.mjs';
 
@@ -1086,6 +1087,80 @@ describe('L4 Pi 1.9.1 Adapter Unit & E2E Suite (100% offline)', () => {
       );
     } finally {
       await env.cleanup();
+    }
+  });
+
+  it('closes runTurn iterator before stream.result() resolves and tears down parked turn when onProviderStreamEvent throws on tool_use', async () => {
+    let fake = null;
+    const runtime = new LgsvrRuntime(
+      { microSettleMs: 15, sseKeepaliveMs: 5_000 },
+      {
+        async startServer(mcpUrl, mcpToken) {
+          fake = await createFakeLgsvr({ mcpUrl, mcpToken });
+          return fake.toServerHandle();
+        },
+      },
+    );
+
+    try {
+      await runtime.listModels();
+      const streamSimple = createStreamSimple(runtime);
+
+      // 1. activeTurnCount MUST already be 0 synchronously when `await stream.result()` resolves!
+      fake.enqueueScenario({ text: ['Immediate drain check'] });
+      const s1 = streamSimple(
+        makeModel('gemini-3-flash'),
+        normalizeContext({
+          messages: [{ role: 'user', content: 'Check drain', timestamp: 3000 }],
+        }),
+        { sessionId: 'sess-drain-check' },
+      );
+      const msg1 = await s1.result();
+      assert.equal(msg1.stopReason, 'stop');
+      assert.equal(runtime.getStatus().activeTurnCount, 0);
+
+      // 2. If onProviderStreamEvent throws right after runTurn yields `tool_use` on a persistent session,
+      // createStreamSimple MUST tear down the abandoned parked turn before resolving stream.result()!
+      const toolDef = {
+        name: 'run_check',
+        description: 'Run check',
+        parameters: { type: 'object', properties: {} },
+      };
+      fake.enqueueScenario({
+        toolBatches: [[{ id: 'tc-throw-handoff', name: 'run_check', args: {} }]],
+      });
+      const cancelsBefore = fake.rpcLog.filter(
+        (r) => r.method === 'CancelCascadeInvocation',
+      ).length;
+
+      const s2 = streamSimple(
+        makeModel('gemini-3-flash'),
+        normalizeContext({
+          tools: [toolDef],
+          messages: [{ role: 'user', content: 'Trigger tool_use throw', timestamp: 3001 }],
+        }),
+        {
+          sessionId: 'sess-abandoned-tooluse',
+          onProviderStreamEvent(ev) {
+            if (ev.type === 'tool_use') {
+              throw new Error('observer callback blew up before toolUse handoff');
+            }
+          },
+        },
+      );
+      const msg2 = await s2.result();
+      assert.equal(msg2.stopReason, 'error');
+      assert.equal(runtime.getStatus().parkedSessionCount, 0);
+      assert.equal(runtime.getStatus().activeTurnCount, 0);
+      assert.equal(
+        fake.rpcLog.filter((r) => r.method === 'CancelCascadeInvocation').length,
+        cancelsBefore + 1,
+      );
+    } finally {
+      await runtime.dispose();
+      if (fake) {
+        await fake.close();
+      }
     }
   });
 });

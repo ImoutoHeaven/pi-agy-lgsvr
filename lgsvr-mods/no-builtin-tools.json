@@ -12,9 +12,9 @@
     {
       "symbol": "google3/third_party/jetski/cortex/core/tools/tools.GetDiscoveredMcpTools",
       "match_mode": "pattern",
-      "pattern": "e8 ?? ?? ?? ?? 84 c0 0f 84 ?? ?? ?? ??",
+      "pattern": "e8 ?? ?? ?? ?? 84 c0 75 1d",
       "patch_offset": 7,
-      "patch": "90 e9"
+      "patch": "90 90"
     }
   ]
 }

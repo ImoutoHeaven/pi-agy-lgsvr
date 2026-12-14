@@ -1050,6 +1050,40 @@ function assertSafePersistencePath(targetPath: string, label: string): void {
   }
 }
 
+function cloneTurnAnchor(anchor: TurnAnchor, maxMetaCount?: number): TurnAnchor {
+  return {
+    prefixKeys: [...anchor.prefixKeys],
+    stepCount: anchor.stepCount,
+    metaCount:
+      maxMetaCount !== undefined ? Math.min(anchor.metaCount, maxMetaCount) : anchor.metaCount,
+    ...(anchor.knownTools !== undefined ? { knownTools: { ...anchor.knownTools } } : {}),
+    ...(anchor.routedViaCallTool !== undefined
+      ? { routedViaCallTool: [...anchor.routedViaCallTool] }
+      : {}),
+  };
+}
+
+function buildAnchorToolBaseline(
+  session: Pick<CascadeSession, 'advertisedToolDigests' | 'advertisedToolSchemaDigests'>,
+  anchor: TurnAnchor,
+): Pick<
+  CascadeSession,
+  'advertisedToolDigests' | 'advertisedToolSchemaDigests' | 'knownTools' | 'routedViaCallTool'
+> {
+  return {
+    advertisedToolDigests: session.advertisedToolDigests,
+    advertisedToolSchemaDigests: session.advertisedToolSchemaDigests,
+    knownTools:
+      anchor.knownTools !== undefined
+        ? new Map(Object.entries(anchor.knownTools))
+        : new Map(session.advertisedToolDigests),
+    routedViaCallTool:
+      anchor.routedViaCallTool !== undefined
+        ? new Set(anchor.routedViaCallTool)
+        : new Set<string>(),
+  };
+}
+
 function serializeSessionForDisk(session: CascadeSession): PersistedCascadeSession {
   return {
     sessionId: session.sessionId,
@@ -1059,11 +1093,7 @@ function serializeSessionForDisk(session: CascadeSession): PersistedCascadeSessi
     dirty: session.dirty,
     lastStepCount: session.lastStepCount,
     lastMetaCount: session.lastMetaCount,
-    turnAnchors: session.turnAnchors.map((a) => ({
-      prefixKeys: [...a.prefixKeys],
-      stepCount: a.stepCount,
-      metaCount: a.metaCount,
-    })),
+    turnAnchors: session.turnAnchors.map((a) => cloneTurnAnchor(a)),
     advertisedToolDigests: Object.fromEntries(session.advertisedToolDigests),
     advertisedToolSchemaDigests: Object.fromEntries(session.advertisedToolSchemaDigests),
     knownTools: Object.fromEntries(session.knownTools),
@@ -1091,14 +1121,33 @@ function hydrateSessionFromDisk(persisted: PersistedCascadeSession): CascadeSess
               typeof a['stepCount'] === 'number' &&
               Number.isInteger(a['stepCount']),
           )
-          .map((a) => ({
-            prefixKeys: (a.prefixKeys as unknown[]).map((k) => String(k)),
-            stepCount: a.stepCount,
-            metaCount:
-              typeof a.metaCount === 'number' && Number.isInteger(a.metaCount) && a.metaCount >= 0
-                ? a.metaCount
-                : 0,
-          }))
+          .map((a): TurnAnchor => {
+            const rawRecord = a as unknown as Record<string, unknown>;
+            const rawKnown = rawRecord['knownTools'];
+            const knownTools = isPlainRecord(rawKnown)
+              ? Object.fromEntries(
+                  Object.entries(rawKnown).filter(
+                    (e): e is [string, string] => typeof e[1] === 'string',
+                  ),
+                )
+              : undefined;
+            const rawRouted = rawRecord['routedViaCallTool'];
+            const routedViaCallTool = Array.isArray(rawRouted)
+              ? rawRouted.filter((name): name is string => typeof name === 'string')
+              : undefined;
+            return {
+              prefixKeys: (a.prefixKeys as unknown[]).map((k) => String(k)),
+              stepCount: a.stepCount,
+              metaCount:
+                typeof a.metaCount === 'number' &&
+                Number.isInteger(a.metaCount) &&
+                a.metaCount >= 0
+                  ? a.metaCount
+                  : 0,
+              ...(knownTools !== undefined ? { knownTools } : {}),
+              ...(routedViaCallTool !== undefined ? { routedViaCallTool } : {}),
+            };
+          })
       : [],
     advertisedToolDigests: isPlainRecord(persisted.advertisedToolDigests)
       ? new Map(
@@ -1172,6 +1221,8 @@ export class LgsvrRuntime {
   #disposePromise: Promise<void> | null = null;
 
   // Server-wide MCP tool sync state & turn lease counters (protected by #toolRefreshMutex)
+  #hostGeneration = 0;
+  #resetEpoch = 0;
   #serverSyncedOnce = false;
   #serverToolsDigest: string | null = null;
   readonly #serverTools = new Map<string, PiToolDef>();
@@ -1257,33 +1308,76 @@ export class LgsvrRuntime {
     };
   }
 
+  async teardownSessionTurn(sessionId: string): Promise<void> {
+    if (this.#disposed || sessionId.length === 0) {
+      return;
+    }
+    let release: () => void;
+    try {
+      release = await this.#acquireSessionLock(sessionId);
+    } catch {
+      return;
+    }
+    try {
+      const session = this.#sessions.get(sessionId);
+      if (session !== undefined && session.activeTurn !== null) {
+        await this.#teardownParkedTurn(session);
+      }
+    } finally {
+      release();
+    }
+  }
+
   async resetSession(sessionId?: string): Promise<void> {
-    this.#ensurePersistedLoaded();
-    const overflowOrDeletedCascades: string[] = [];
-
-    if (sessionId !== undefined) {
-      const resident = this.#sessions.get(sessionId);
-      const persisted = this.#persistedSessions.get(sessionId);
-      if (!resident && !persisted) {
-        return;
-      }
-      this.#sessions.delete(sessionId);
-      this.#persistedSessions.delete(sessionId);
-
-      if (resident) {
-        const cid = await this.#cancelResidentSessionTurn(resident);
-        if (cid) {
-          overflowOrDeletedCascades.push(cid);
-        }
-      } else if (persisted && persisted.cascadeId.length > 0) {
-        overflowOrDeletedCascades.push(persisted.cascadeId);
-      }
-
-      this.#persistSessionsSync();
-      await this.#deleteServerCascadesBestEffort(overflowOrDeletedCascades);
+    if (this.#disposed) {
       return;
     }
 
+    if (sessionId !== undefined) {
+      // Pre-cancel any currently streaming turn on this sessionId so an active SSE consumer wakes up and releases the session lock
+      const inFlight = this.#sessions.get(sessionId);
+      if (inFlight?.activeTurn !== null && inFlight?.activeTurn !== undefined) {
+        void inFlight.activeTurn.cancel().catch(() => undefined);
+      }
+
+      let release: () => void;
+      try {
+        release = await this.#acquireSessionLock(sessionId);
+      } catch {
+        return;
+      }
+
+      try {
+        this.#ensurePersistedLoaded();
+        const overflowOrDeletedCascades: string[] = [];
+        const resident = this.#sessions.get(sessionId);
+        const persisted = this.#persistedSessions.get(sessionId);
+        if (!resident && !persisted) {
+          return;
+        }
+        this.#sessions.delete(sessionId);
+        this.#persistedSessions.delete(sessionId);
+
+        if (resident) {
+          const cid = await this.#cancelResidentSessionTurn(resident);
+          if (cid) {
+            overflowOrDeletedCascades.push(cid);
+          }
+        } else if (persisted && persisted.cascadeId.length > 0) {
+          overflowOrDeletedCascades.push(persisted.cascadeId);
+        }
+
+        this.#persistSessionsSync();
+        await this.#deleteServerCascadesBestEffort(overflowOrDeletedCascades);
+      } finally {
+        release();
+      }
+      return;
+    }
+
+    this.#resetEpoch += 1;
+    this.#ensurePersistedLoaded();
+    const overflowOrDeletedCascades: string[] = [];
     const allResident = Array.from(this.#sessions.values());
     for (const p of this.#persistedSessions.values()) {
       if (!this.#sessions.has(p.sessionId) && p.cascadeId.length > 0) {
@@ -1292,6 +1386,7 @@ export class LgsvrRuntime {
     }
     this.#sessions.clear();
     this.#persistedSessions.clear();
+    this.#parkedSessions.clear();
 
     const residentCascades = await Promise.all(
       allResident.map((s) => this.#cancelResidentSessionTurn(s)),
@@ -1337,6 +1432,14 @@ export class LgsvrRuntime {
       });
     }
 
+    const turnResetEpoch = this.#resetEpoch;
+    const isEpochCurrent = (): boolean => this.#resetEpoch === turnResetEpoch;
+    const saveResidentIfCurrent = (session: CascadeSession): void => {
+      if (isEpochCurrent() && this.#sessions.get(session.sessionId) === session) {
+        this.#syncResidentToPersistedAndSave(session);
+      }
+    };
+
     const clonedTools = validateAndCloneTools(request.tools);
 
     const isPersistent = !request.ephemeral && Boolean(request.sessionId);
@@ -1351,7 +1454,9 @@ export class LgsvrRuntime {
 
     try {
       const existingSession =
-        sessionKey !== undefined ? this.#sessions.get(sessionKey) : undefined;
+        sessionKey !== undefined && isEpochCurrent()
+          ? this.#sessions.get(sessionKey)
+          : undefined;
 
       let incomingPrefixKeys: string[];
       let step1HandedOff = false;
@@ -1437,14 +1542,14 @@ export class LgsvrRuntime {
                 existingSession.knownTools = toolDelta.nextKnown;
                 existingSession.routedViaCallTool = toolDelta.nextRouted;
                 expectedTurn.expectedPreToolPrefixKeys = [...incomingPrefixKeys];
-                this.#syncResidentToPersistedAndSave(existingSession);
+                saveResidentIfCurrent(existingSession);
 
                 for await (const rawEvent of expectedTurn.resumeWithToolResults(
                   embeddedResults,
                   request.signal,
                 )) {
                   if (rawEvent.type === 'tool_use') {
-                    if (!this.#canParkSession(existingSession, expectedTurn)) {
+                    if (!this.#canParkSession(existingSession, expectedTurn, turnResetEpoch)) {
                       yield {
                         type: 'error',
                         error: new LgsvrError(
@@ -1469,6 +1574,7 @@ export class LgsvrRuntime {
                   if (rawEvent.type === 'done') {
                     if (
                       !this.#disposed &&
+                      isEpochCurrent() &&
                       this.#sessions.get(existingSession.sessionId) === existingSession &&
                       existingSession.activeTurn === expectedTurn
                     ) {
@@ -1480,7 +1586,7 @@ export class LgsvrRuntime {
                     }
                     this.#parkedSessions.delete(existingSession.sessionId);
                     existingSession.dirty = true;
-                    this.#syncResidentToPersistedAndSave(existingSession);
+                    saveResidentIfCurrent(existingSession);
                   }
                   yield rawEvent;
                 }
@@ -1495,7 +1601,7 @@ export class LgsvrRuntime {
                   }
                   if (!outcome.settledDone) {
                     existingSession.dirty = true;
-                    this.#syncResidentToPersistedAndSave(existingSession);
+                    saveResidentIfCurrent(existingSession);
                     await expectedTurn.cancel();
                   }
                 }
@@ -1538,6 +1644,8 @@ export class LgsvrRuntime {
       );
 
       let ephemeralCascadeId: string | null = null;
+      let orphanedResetCascadeId: string | null = null;
+      let targetCascadeId: string | null = null;
       let activeTurn: TurnCoordinator | null = null;
       let sessionForTurn: CascadeSession | null = null;
       let parkedForContinuation = false;
@@ -1559,8 +1667,8 @@ export class LgsvrRuntime {
         );
 
         let currentSession =
-          sessionKey !== undefined
-            ? await this.#getOrReloadResidentSession(sessionKey)
+          sessionKey !== undefined && isEpochCurrent()
+            ? await this.#getOrReloadResidentSession(sessionKey, turnResetEpoch)
             : undefined;
 
         if (currentSession !== undefined && !currentSession.verified) {
@@ -1568,14 +1676,16 @@ export class LgsvrRuntime {
             host,
             currentSession,
             request.signal,
+            turnResetEpoch,
           );
           if (!verifiedOk) {
-            this.#sessions.delete(currentSession.sessionId);
+            if (isEpochCurrent() && this.#sessions.get(currentSession.sessionId) === currentSession) {
+              this.#sessions.delete(currentSession.sessionId);
+            }
             currentSession = undefined;
           }
         }
 
-        let targetCascadeId: string | null = null;
         let baselineStepCount = 0;
         let baselineMetaCount = 0;
         let payload: { text: string; media: CascadeMediaItem[] } | null = null;
@@ -1632,7 +1742,8 @@ export class LgsvrRuntime {
           );
           if (match !== null) {
             const deltaMessages = request.messages.slice(match.anchor.prefixKeys.length - 1);
-            const toolDelta = consumeToolDelta(currentSession, clonedTools);
+            const anchorBaseline = buildAnchorToolBaseline(currentSession, match.anchor);
+            const toolDelta = consumeToolDelta(anchorBaseline, clonedTools);
             const candidatePayload = buildOutgoingTurnPayload({
               includeSystemInstructions: false,
               systemPrompt: request.systemPrompt,
@@ -1665,7 +1776,9 @@ export class LgsvrRuntime {
               currentSession.lastStepCount = match.anchor.stepCount;
               currentSession.lastMetaCount = match.anchor.metaCount;
               currentSession.turnAnchors = currentSession.turnAnchors.slice(0, match.index + 1);
-              this.#syncResidentToPersistedAndSave(currentSession);
+              currentSession.knownTools = new Map(anchorBaseline.knownTools);
+              currentSession.routedViaCallTool = new Set(anchorBaseline.routedViaCallTool);
+              saveResidentIfCurrent(currentSession);
 
               targetCascadeId = currentSession.cascadeId;
               baselineStepCount = currentSession.lastStepCount;
@@ -1691,19 +1804,29 @@ export class LgsvrRuntime {
         // -------------------------------------------------------------------
         // Step 5: Branch fork (ForkConversation across resident & persisted peers)
         // -------------------------------------------------------------------
-        if (targetCascadeId === null && isPersistent && !step4AttemptedAndFailed) {
+        if (
+          targetCascadeId === null &&
+          isPersistent &&
+          !step4AttemptedAndFailed &&
+          isEpochCurrent()
+        ) {
           const bestFork = await this.#findBestVerifiedForkPeer(
             host,
             sessionKey!,
             incomingPrefixKeys,
             request.signal,
+            turnResetEpoch,
           );
 
-          if (bestFork !== null) {
+          if (bestFork !== null && isEpochCurrent()) {
             const deltaMessages = request.messages.slice(
               bestFork.anchor.prefixKeys.length - 1,
             );
-            const toolDelta = consumeToolDelta(bestFork.sourceSession, clonedTools);
+            const anchorBaseline = buildAnchorToolBaseline(
+              bestFork.sourceSession,
+              bestFork.anchor,
+            );
+            const toolDelta = consumeToolDelta(anchorBaseline, clonedTools);
             const candidatePayload = buildOutgoingTurnPayload({
               includeSystemInstructions: false,
               systemPrompt: request.systemPrompt,
@@ -1731,9 +1854,12 @@ export class LgsvrRuntime {
                 );
               }
 
-              await this.#ensureSessionCapacity(sessionKey!);
+              if (isEpochCurrent()) {
+                await this.#ensureSessionCapacity(sessionKey!);
+              }
 
               const supersededCascadeId =
+                isEpochCurrent() &&
                 currentSession !== undefined &&
                 currentSession.cascadeId.length > 0 &&
                 currentSession.cascadeId !== forkRes.newCascadeId
@@ -1742,11 +1868,7 @@ export class LgsvrRuntime {
 
               const copiedAnchors = bestFork.sourceSession.turnAnchors
                 .slice(0, bestFork.index + 1)
-                .map((a) => ({
-                  prefixKeys: [...a.prefixKeys],
-                  stepCount: a.stepCount,
-                  metaCount: a.metaCount,
-                }));
+                .map((a) => cloneTurnAnchor(a));
 
               const forkedSession: CascadeSession = {
                 sessionId: sessionKey!,
@@ -1762,16 +1884,20 @@ export class LgsvrRuntime {
                 advertisedToolSchemaDigests: new Map(
                   bestFork.sourceSession.advertisedToolSchemaDigests,
                 ),
-                knownTools: new Map(bestFork.sourceSession.knownTools),
-                routedViaCallTool: new Set(bestFork.sourceSession.routedViaCallTool),
+                knownTools: new Map(anchorBaseline.knownTools),
+                routedViaCallTool: new Set(anchorBaseline.routedViaCallTool),
                 allowedTools: buildAllowedToolsMap(clonedTools),
                 activeTurn: null,
                 lastUsedAt: Date.now(),
               };
 
-              this.#sessions.set(sessionKey!, forkedSession);
-              currentSession = forkedSession;
-              this.#syncResidentToPersistedAndSave(forkedSession);
+              if (isEpochCurrent()) {
+                this.#sessions.set(sessionKey!, forkedSession);
+                currentSession = forkedSession;
+                this.#syncResidentToPersistedAndSave(forkedSession);
+              } else {
+                orphanedResetCascadeId = forkRes.newCascadeId;
+              }
 
               if (supersededCascadeId !== null) {
                 void host.client
@@ -1819,7 +1945,7 @@ export class LgsvrRuntime {
             resolvedModel,
           });
 
-          if (isPersistent && sessionKey !== undefined) {
+          if (isPersistent && sessionKey !== undefined && isEpochCurrent()) {
             await this.#ensureSessionCapacity(sessionKey);
           }
 
@@ -1839,6 +1965,7 @@ export class LgsvrRuntime {
 
           if (isPersistent && sessionKey !== undefined) {
             const supersededCascadeId =
+              isEpochCurrent() &&
               currentSession !== undefined &&
               currentSession.cascadeId.length > 0 &&
               currentSession.cascadeId !== targetCascadeId
@@ -1864,7 +1991,11 @@ export class LgsvrRuntime {
               lastUsedAt: Date.now(),
             };
 
-            this.#sessions.set(sessionKey, freshSession);
+            if (isEpochCurrent()) {
+              this.#sessions.set(sessionKey, freshSession);
+            } else {
+              orphanedResetCascadeId = targetCascadeId;
+            }
             sessionForTurn = freshSession;
 
             if (supersededCascadeId !== null) {
@@ -1903,7 +2034,7 @@ export class LgsvrRuntime {
 
         if (isPersistent) {
           boundSession.dirty = true;
-          this.#syncResidentToPersistedAndSave(boundSession);
+          saveResidentIfCurrent(boundSession);
         }
 
         const committedDelta = pendingToolDelta;
@@ -1913,7 +2044,7 @@ export class LgsvrRuntime {
             boundSession.knownTools = committedDelta.nextKnown;
             boundSession.routedViaCallTool = committedDelta.nextRouted;
             if (isPersistent) {
-              this.#syncResidentToPersistedAndSave(boundSession);
+              saveResidentIfCurrent(boundSession);
             }
             return res;
           },
@@ -1937,7 +2068,7 @@ export class LgsvrRuntime {
           cancelTimeoutMs: this.#config.cancelTimeoutMs,
         });
 
-        if (isPersistent) {
+        if (isPersistent && isEpochCurrent()) {
           boundSession.activeTurn = activeTurn;
         } else {
           this.#activeEphemeralTurns.add(activeTurn);
@@ -1957,7 +2088,7 @@ export class LgsvrRuntime {
           if (rawEvent.type === 'tool_use') {
             const unwrappedCalls = unwrapYieldedToolCalls(rawEvent.toolCalls);
             if (isPersistent) {
-              if (!this.#canParkSession(boundSession, activeTurn)) {
+              if (!this.#canParkSession(boundSession, activeTurn, turnResetEpoch)) {
                 yield {
                   type: 'error',
                   error: new LgsvrError(
@@ -1984,6 +2115,7 @@ export class LgsvrRuntime {
             if (
               isPersistent &&
               !this.#disposed &&
+              isEpochCurrent() &&
               this.#sessions.get(boundSession.sessionId) === boundSession &&
               boundSession.activeTurn === activeTurn
             ) {
@@ -1996,7 +2128,7 @@ export class LgsvrRuntime {
               }
               this.#parkedSessions.delete(boundSession.sessionId);
               boundSession.dirty = true;
-              this.#syncResidentToPersistedAndSave(boundSession);
+              saveResidentIfCurrent(boundSession);
             }
           }
           yield rawEvent;
@@ -2017,7 +2149,7 @@ export class LgsvrRuntime {
             }
             if (!outcome.settledDone && sessionForTurn.cascadeId.length > 0) {
               sessionForTurn.dirty = true;
-              this.#syncResidentToPersistedAndSave(sessionForTurn);
+              saveResidentIfCurrent(sessionForTurn);
             }
           }
 
@@ -2025,9 +2157,13 @@ export class LgsvrRuntime {
             await activeTurn.cancel();
           }
 
-          if (ephemeralCascadeId !== null && this.#client !== null) {
+          const deleteCid =
+            ephemeralCascadeId ??
+            (orphanedResetCascadeId ??
+              (isPersistent && !isEpochCurrent() ? targetCascadeId : null));
+          if (deleteCid !== null && this.#client !== null) {
             await this.#client
-              .deleteCascadeTrajectory({ cascadeId: ephemeralCascadeId })
+              .deleteCascadeTrajectory({ cascadeId: deleteCid })
               .catch(() => undefined);
           }
         }
@@ -2043,6 +2179,8 @@ export class LgsvrRuntime {
     }
 
     this.#disposed = true;
+    this.#hostGeneration += 1;
+    this.#activeCascadeTurns = 0;
     this.#disposePromise = this.#performDispose();
     return this.#disposePromise;
   }
@@ -2210,6 +2348,8 @@ export class LgsvrRuntime {
 
     const exitedHomeDir = this.#serverHandle?.persistentHomeDir;
 
+    this.#hostGeneration += 1;
+    this.#activeCascadeTurns = 0;
     this.#serverHandle = null;
     this.#client = null;
     this.#serverSyncedOnce = false;
@@ -2525,17 +2665,20 @@ export class LgsvrRuntime {
   }
 
   #createActiveTurnLease(): TurnLease {
+    const leaseGen = this.#hostGeneration;
     let holdsActive = true;
     return {
       releaseActive: () => {
-        if (!holdsActive) {
+        if (!holdsActive || this.#hostGeneration !== leaseGen) {
+          holdsActive = false;
           return;
         }
         holdsActive = false;
         this.#activeCascadeTurns = Math.max(0, this.#activeCascadeTurns - 1);
       },
       transferToParked: (sessionId: string) => {
-        if (!holdsActive) {
+        if (!holdsActive || this.#hostGeneration !== leaseGen) {
+          holdsActive = false;
           return;
         }
         // Transfer to #parkedSessions BEFORE decrementing #activeCascadeTurns
@@ -2617,8 +2760,12 @@ export class LgsvrRuntime {
           continue;
         }
 
-        // Branch 1 — Idle Fast-Sync (#activeCascadeTurns === 0 && #parkedSessions.size === 0)
-        if (this.#activeCascadeTurns === 0 && this.#parkedSessions.size === 0) {
+        // Branch 1 — Mandatory Initial Sync (!#serverSyncedOnce) or Idle Fast-Sync (#activeCascadeTurns === 0 && #parkedSessions.size === 0)
+        if (
+          !this.#serverSyncedOnce ||
+          (this.#activeCascadeTurns === 0 && this.#parkedSessions.size === 0)
+        ) {
+          const genBeforeSync = this.#hostGeneration;
           this.#activeCascadeTurns += 1;
           const needsSync = !this.#serverSyncedOnce || nextDigest !== this.#serverToolsDigest;
 
@@ -2630,13 +2777,23 @@ export class LgsvrRuntime {
                 { signal },
               );
             } catch (err) {
-              host.mcpBridge.setTools(
-                this.#serverSyncedOnce
-                  ? [...this.#serverTools.values(), SYNTHETIC_CALL_TOOL_DEF]
-                  : [],
-              );
-              this.#activeCascadeTurns = Math.max(0, this.#activeCascadeTurns - 1);
+              if (this.#hostGeneration === genBeforeSync) {
+                host.mcpBridge.setTools(
+                  this.#serverSyncedOnce
+                    ? [...this.#serverTools.values(), SYNTHETIC_CALL_TOOL_DEF]
+                    : [],
+                );
+                this.#activeCascadeTurns = Math.max(0, this.#activeCascadeTurns - 1);
+              }
               throw toLgsvrError(err);
+            }
+
+            if (
+              this.#hostGeneration !== genBeforeSync ||
+              this.#serverHandle !== host.serverHandle ||
+              this.#client !== host.client
+            ) {
+              continue;
             }
 
             this.#serverTools.clear();
@@ -2973,7 +3130,13 @@ export class LgsvrRuntime {
     }
   }
 
-  async #getOrReloadResidentSession(sessionId: string): Promise<CascadeSession | undefined> {
+  async #getOrReloadResidentSession(
+    sessionId: string,
+    expectedEpoch: number,
+  ): Promise<CascadeSession | undefined> {
+    if (this.#resetEpoch !== expectedEpoch) {
+      return undefined;
+    }
     const existing = this.#sessions.get(sessionId);
     if (existing !== undefined) {
       return existing;
@@ -2986,6 +3149,9 @@ export class LgsvrRuntime {
     }
 
     await this.#ensureSessionCapacity(sessionId);
+    if (this.#resetEpoch !== expectedEpoch) {
+      return undefined;
+    }
     const hydrated = hydrateSessionFromDisk(persisted);
     this.#sessions.set(sessionId, hydrated);
     return hydrated;
@@ -3056,11 +3222,7 @@ export class LgsvrRuntime {
     }
     const validAnchors = prunedAnchors
       .filter((a) => isValidVerifiedAnchor(a, serverSteps))
-      .map((a) => ({
-        prefixKeys: [...a.prefixKeys],
-        stepCount: a.stepCount,
-        metaCount: Math.min(a.metaCount, metaCount),
-      }));
+      .map((a) => cloneTurnAnchor(a, metaCount));
 
     if (validAnchors.length === 0) {
       const staleCascadeId = working.cascadeId;
@@ -3097,8 +3259,10 @@ export class LgsvrRuntime {
     host: StartedHost,
     session: CascadeSession,
     signal?: AbortSignal,
+    expectedEpoch?: number,
   ): Promise<boolean> {
     const res = await this.#computeTrajectoryVerification(host, session, signal);
+    const epochCurrent = expectedEpoch === undefined || this.#resetEpoch === expectedEpoch;
     if (!res.ok) {
       session.cascadeId = '';
       session.turnAnchors = [];
@@ -3106,8 +3270,10 @@ export class LgsvrRuntime {
       session.lastMetaCount = 0;
       session.dirty = false;
       session.verified = true;
-      this.#persistedSessions.delete(session.sessionId);
-      this.#persistSessionsSync();
+      if (epochCurrent) {
+        this.#persistedSessions.delete(session.sessionId);
+        this.#persistSessionsSync();
+      }
       if (res.staleCascadeIdToDelete !== null) {
         void host.client
           .deleteCascadeTrajectory({ cascadeId: res.staleCascadeIdToDelete })
@@ -3123,7 +3289,9 @@ export class LgsvrRuntime {
     session.dirty = res.verifiedSnapshot.dirty;
     session.advertisedToolDigests = res.verifiedSnapshot.advertisedToolDigests;
     session.advertisedToolSchemaDigests = res.verifiedSnapshot.advertisedToolSchemaDigests;
-    this.#syncResidentToPersistedAndSave(session);
+    if (epochCurrent && this.#sessions.get(session.sessionId) === session) {
+      this.#syncResidentToPersistedAndSave(session);
+    }
     return true;
   }
 
@@ -3140,7 +3308,11 @@ export class LgsvrRuntime {
     targetSessionKey: string,
     incomingPrefixKeys: readonly string[],
     signal?: AbortSignal,
+    expectedEpoch?: number,
   ): Promise<{ sourceSession: CascadeSession; anchor: TurnAnchor; index: number } | null> {
+    if (expectedEpoch !== undefined && this.#resetEpoch !== expectedEpoch) {
+      return null;
+    }
     this.#ensurePersistedLoaded();
 
     interface ForkCandidate {
@@ -3211,7 +3383,10 @@ export class LgsvrRuntime {
         const res = await this.#computeTrajectoryVerification(host, verifiedSource, signal);
         const currentResident = this.#sessions.get(candidate.peerId);
         const currentPersisted = this.#persistedSessions.get(candidate.peerId);
+        const epochStillCurrent =
+          expectedEpoch === undefined || this.#resetEpoch === expectedEpoch;
         const canWriteBack =
+          epochStillCurrent &&
           candidate.wasIdleBefore &&
           this.#isPeerUnlockedAndIdle(candidate.peerId, currentResident) &&
           (candidate.isResident
@@ -3314,9 +3489,14 @@ export class LgsvrRuntime {
     );
   }
 
-  #canParkSession(session: CascadeSession, turn: ActiveTurnHandle): boolean {
+  #canParkSession(
+    session: CascadeSession,
+    turn: ActiveTurnHandle,
+    expectedEpoch: number,
+  ): boolean {
     return (
       !this.#disposed &&
+      this.#resetEpoch === expectedEpoch &&
       this.#sessions.get(session.sessionId) === session &&
       session.activeTurn === turn &&
       turn.parkedCallCount > 0
@@ -3372,6 +3552,8 @@ export class LgsvrRuntime {
       prefixKeys: anchorPrefixKeys,
       stepCount: outcome.finalStepCount,
       metaCount: outcome.finalMetaCount,
+      knownTools: Object.fromEntries(session.knownTools),
+      routedViaCallTool: Array.from(session.routedViaCallTool),
     });
 
     this.#syncResidentToPersistedAndSave(session);
