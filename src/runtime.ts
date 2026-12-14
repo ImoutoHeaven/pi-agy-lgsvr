@@ -23,7 +23,12 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { formatQuotaSummary, ModelCatalogCache } from './catalog.ts';
+import {
+  formatQuotaReport,
+  formatQuotaStatusPill,
+  ModelCatalogCache,
+  normalizeThinkingLevel,
+} from './catalog.ts';
 import type { QuotaDisplayMode } from './catalog.ts';
 import {
   ConnectClient,
@@ -35,7 +40,14 @@ import { createMcpBridge } from './mcp-bridge.ts';
 import { startLanguageServer } from './server-process.ts';
 import { stableCanonicalJson, TurnCoordinator } from './turn-coordinator.ts';
 import type { TurnCoordinatorClient } from './turn-coordinator.ts';
-import { DEFAULT_CONFIG, LgsvrError, redactSecrets } from './types.ts';
+import {
+  getEnvCaseInsensitive,
+  isPlainRecord,
+  LgsvrError,
+  redactSecrets,
+  resolveConfig,
+  THINKING_LEVEL_ORDER,
+} from './types.ts';
 import type {
   ActiveTurnHandle,
   CascadeMediaItem,
@@ -56,10 +68,14 @@ import type {
   RuntimeTurnRequest,
   ServerHandle,
   TestHostOverrides,
+  ThinkingLevelName,
   TurnAnchor,
   TurnEvent,
   TurnToolCall,
+  TurnUsage,
 } from './types.ts';
+
+export type { QuotaDisplayMode };
 
 const IDLE_SWEEP_MIN_INTERVAL_MS = 10_000;
 const IDLE_SWEEP_MAX_INTERVAL_MS = 60_000;
@@ -88,11 +104,17 @@ const SYNTHETIC_CALL_TOOL_DEF: PiToolDef = {
   },
 };
 
+const CONTINUE_PROMPT =
+  'Continue exactly where your previous output stopped. Do not repeat any earlier text.';
+
 const CALL_TOOL_ROUTING_INSTRUCTION =
-  'If a tool listed in <harness_tool_update> is absent from your direct tool declarations or marked stale, invoke it via __pi_agy_call_tool with {"name": "<tool_name>", "arguments": { ... }}.';
+  'If a tool listed in <harness_tool_update> is absent from your direct tool declarations or marked stale, invoke it via __pi_agy_call_tool with {"name": "<tool_name>", "arguments": { ... }}. Entries inside the conversation_history block are past records only; never imitate their bracketed syntax—use __pi_agy_call_tool for any new tool call.';
 
 const BOUNDARY_TAG_RE =
-  /<(\/?(?:conversation_history|system_instructions|system_update|harness_tool_update)\b)/gi;
+  /<(\/?(?:conversation_history|system_instructions|system_update|harness_tool_update|user_steer)\b)/gi;
+
+const HISTORY_PROSE_MARKER_RE =
+  /^(?=\[(?:Prior action |Outcome of prior action |End of outcome |Tool calls:))/gm;
 
 export interface RuntimeSessionStatus {
   sessionId: string;
@@ -121,6 +143,7 @@ export interface RuntimeStatus {
 export interface RuntimeQuotaResult {
   models: CatalogModel[];
   summary: string;
+  level: 'info' | 'warning' | 'error';
 }
 
 interface MutexWaiter {
@@ -182,32 +205,48 @@ interface PersistedSessionsFile {
   sessions: PersistedCascadeSession[];
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 function sha256Hex(input: string): string {
   return createHash('sha256').update(input, 'utf8').digest('hex');
 }
 
-function resolveConfig(input?: LgsvrConfigInput): LgsvrConfig {
-  if (!input) {
-    return DEFAULT_CONFIG;
-  }
-  return {
-    ...DEFAULT_CONFIG,
-    ...input,
-  };
-}
-
-function getEnvCaseInsensitive(env: NodeJS.ProcessEnv, targetKey: string): string | undefined {
-  const upper = targetKey.toUpperCase();
-  for (const [key, value] of Object.entries(env)) {
-    if (key.toUpperCase() === upper) {
-      return value;
+function resolveModelEnumForRequest(
+  model: CatalogModel,
+  requestedModelId: string,
+  reasoningEffort?: ThinkingLevelName,
+): string {
+  if (reasoningEffort !== undefined && model.effortVariants !== undefined) {
+    const exact = model.effortVariants[reasoningEffort];
+    if (exact !== undefined) {
+      return exact;
+    }
+    const requestedRank = THINKING_LEVEL_ORDER.indexOf(reasoningEffort);
+    if (requestedRank !== -1) {
+      let bestEnum: string | undefined;
+      let bestDist = Number.POSITIVE_INFINITY;
+      let bestRank = -1;
+      for (let rank = 0; rank < THINKING_LEVEL_ORDER.length; rank++) {
+        const tier = THINKING_LEVEL_ORDER[rank]!;
+        const candidateEnum = model.effortVariants[tier];
+        if (candidateEnum === undefined) {
+          continue;
+        }
+        const dist = Math.abs(rank - requestedRank);
+        if (dist < bestDist || (dist === bestDist && rank > bestRank)) {
+          bestDist = dist;
+          bestRank = rank;
+          bestEnum = candidateEnum;
+        }
+      }
+      if (bestEnum !== undefined) {
+        return bestEnum;
+      }
     }
   }
-  return undefined;
+  const rawVariant = model.rawVariantsById?.[requestedModelId];
+  if (reasoningEffort === undefined && rawVariant !== undefined) {
+    return rawVariant.modelEnum;
+  }
+  return model.modelEnum;
 }
 
 function computeSingleToolDigest(tool: PiToolDef): string {
@@ -238,10 +277,14 @@ export function computeToolsDigest(tools: readonly PiToolDef[]): string {
 
 /**
  * Escapes L3 Cascade XML boundary tags (`<conversation_history>`, `<system_instructions>`,
- * `<system_update>`, `<harness_tool_update>`) case-insensitively (`<` -> `&lt;`).
+ * `<system_update>`, `<harness_tool_update>`, `<user_steer>`) case-insensitively (`<` -> `&lt;`).
  */
 export function escapeHarnessBoundaryTags(text: string): string {
   return text.replace(BOUNDARY_TAG_RE, '&lt;$1');
+}
+
+function escapeHistoryProseText(text: string): string {
+  return escapeHarnessBoundaryTags(text).replace(HISTORY_PROSE_MARKER_RE, '\u200B');
 }
 
 function validateAndCloneTools(tools: readonly PiToolDef[]): PiToolDef[] {
@@ -531,13 +574,11 @@ function hashNormalizedMessage(message: NormalizedMessage): string {
 
 function computePrefixKeys(params: {
   systemPrompt: string;
-  modelId: string;
   messages: readonly NormalizedMessage[];
 }): string[] {
   const entry0 = sha256Hex(
     stableCanonicalJson({
       systemPrompt: params.systemPrompt,
-      model: params.modelId,
     }),
   );
   const keys: string[] = [entry0];
@@ -667,11 +708,13 @@ function renderConversationHistoryWithImages(
   let occCursor = 0;
   const nextImageTag = (): string => tagByOccurrence[occCursor++] ?? '[image omitted]';
 
+  const actionNumberByToolCallId = new Map<string, number>();
+  let nextActionNumber = 1;
   const sections: string[] = [];
   for (const msg of priorMessages) {
     switch (msg.role) {
       case 'user': {
-        const escaped = escapeHarnessBoundaryTags(msg.text);
+        const escaped = escapeHistoryProseText(msg.text);
         const imgTags = msg.images.map(() => nextImageTag()).join(' ');
         if (msg.systemUpdate) {
           if (escaped.trim().length > 0) {
@@ -679,23 +722,23 @@ function renderConversationHistoryWithImages(
           }
         } else {
           const combined = [escaped, imgTags].filter((part) => part.length > 0).join(' ');
-          sections.push(`User: ${combined}`.trim());
+          if (combined.trim().length > 0) {
+            sections.push(`User: ${combined}`.trim());
+          }
         }
         break;
       }
       case 'assistant': {
         const parts: string[] = [];
         if (msg.text.length > 0) {
-          parts.push(escapeHarnessBoundaryTags(msg.text));
+          parts.push(escapeHistoryProseText(msg.text));
         }
-        if (msg.toolCalls.length > 0) {
-          const calls = msg.toolCalls
-            .map(
-              (tc) =>
-                `${escapeHarnessBoundaryTags(tc.name)}(${escapeHarnessBoundaryTags(stableCanonicalJson(tc.arguments))})`,
-            )
-            .join(', ');
-          parts.push(`[Tool calls: ${calls}]`);
+        for (const tc of msg.toolCalls) {
+          const actionNum = nextActionNumber++;
+          actionNumberByToolCallId.set(tc.id, actionNum);
+          const safeName = escapeHarnessBoundaryTags(tc.name);
+          const safeArgs = escapeHarnessBoundaryTags(stableCanonicalJson(tc.arguments));
+          parts.push(`[Prior action #${actionNum}: called ${safeName} with ${safeArgs}]`);
         }
         if (parts.length > 0) {
           sections.push(`Assistant: ${parts.join('\n')}`);
@@ -706,22 +749,34 @@ function renderConversationHistoryWithImages(
         const contentParts: string[] = [];
         for (const item of msg.content) {
           if (item.type === 'text') {
-            contentParts.push(escapeHarnessBoundaryTags(item.text));
+            contentParts.push(escapeHistoryProseText(item.text));
           } else {
             contentParts.push(nextImageTag());
           }
         }
-        const status = msg.isError ? ' (error)' : '';
-        sections.push(
-          `ToolResult[${escapeHarnessBoundaryTags(msg.toolName)}#${escapeHarnessBoundaryTags(msg.toolCallId)}]${status}: ${contentParts.join('\n')}`,
-        );
+        const statusWord = msg.isError ? 'failed' : 'succeeded';
+        const safeName = escapeHarnessBoundaryTags(msg.toolName);
+        const body = contentParts.join('\n');
+        const actionNum = actionNumberByToolCallId.get(msg.toolCallId);
+        if (actionNum !== undefined) {
+          sections.push(
+            `[Outcome of prior action #${actionNum} (${safeName}, ${statusWord}):]\n${body}\n[End of outcome #${actionNum}]`,
+          );
+        } else {
+          sections.push(
+            `[Outcome of prior action (${safeName}, ${statusWord}):]\n${body}\n[End of outcome]`,
+          );
+        }
         break;
       }
     }
   }
 
   return {
-    historyXml: `<conversation_history>\n${sections.join('\n\n')}\n</conversation_history>`,
+    historyXml:
+      sections.length > 0
+        ? `<conversation_history>\n${sections.join('\n\n')}\n</conversation_history>`
+        : '',
     historicalMedia,
   };
 }
@@ -789,19 +844,23 @@ function buildOutgoingTurnPayload(params: {
   }
 
   let historicalMedia: CascadeMediaItem[] = [];
+  let hasHistoryXml = false;
   if (priorMessages.length > 0) {
     const rendered = renderConversationHistoryWithImages(
       priorMessages,
       params.resolvedModel.supportsImages,
     );
-    chunks.push(rendered.historyXml);
+    if (rendered.historyXml.length > 0) {
+      chunks.push(rendered.historyXml);
+      hasHistoryXml = true;
+    }
     historicalMedia = rendered.historicalMedia;
   }
 
   let finalTrailingText = rawTrailingText;
   if (finalTrailingText.length === 0 && trailingMedia.length > 0) {
     finalTrailingText = '[Attached image(s)]';
-  } else if (finalTrailingText.length === 0 && priorMessages.length > 0) {
+  } else if (finalTrailingText.length === 0 && hasHistoryXml) {
     finalTrailingText = 'Continue the conversation from the history above.';
   }
 
@@ -825,16 +884,23 @@ function buildOutgoingTurnPayload(params: {
 
 interface MatchedParkedContinuation {
   resultsById: Map<string, McpToolResult>;
-  systemUpdates: string[];
+  trailingUsers: NormalizedUserMessage[];
 }
 
 function matchParkedContinuation(
   session: CascadeSession,
+  requestedModelId: string,
+  resolvedModel: CatalogModel,
+  resolvedModelEnum: string,
   incomingPrefixKeys: readonly string[],
   messages: readonly NormalizedMessage[],
 ): MatchedParkedContinuation | null {
   const activeTurn = session.activeTurn;
   if (activeTurn === null || activeTurn.parkedCallCount === 0) {
+    return null;
+  }
+
+  if (session.modelId !== requestedModelId || session.modelEnum !== resolvedModelEnum) {
     return null;
   }
 
@@ -867,8 +933,8 @@ function matchParkedContinuation(
   }
 
   const resultsById = new Map<string, McpToolResult>();
-  const systemUpdates: string[] = [];
-  let sawSystemUpdate = false;
+  const trailingUsers: NormalizedUserMessage[] = [];
+  let sawTrailingUser = false;
 
   for (let i = startMsgIndex + 1; i < messages.length; i++) {
     const msg = messages[i];
@@ -879,17 +945,19 @@ function matchParkedContinuation(
       return null;
     }
     if (msg.role === 'user') {
-      if (!msg.systemUpdate || msg.images.length > 0) {
-        return null;
+      sawTrailingUser = true;
+      if (!msg.systemUpdate && msg.images.length > 0 && !resolvedModel.supportsImages) {
+        throw new LgsvrError(
+          'invalid_argument',
+          `Model "${resolvedModel.id}" does not support image inputs`,
+          { retryable: false },
+        );
       }
-      sawSystemUpdate = true;
-      if (msg.text.trim().length > 0) {
-        systemUpdates.push(msg.text);
-      }
+      trailingUsers.push(msg);
       continue;
     }
-    // Tool results must appear before any trailing systemUpdate notices, match parkedCallIds, and be unique
-    if (sawSystemUpdate) {
+    // Tool results must appear before any trailing user/systemUpdate messages, match parkedCallIds, and be unique
+    if (sawTrailingUser) {
       return null;
     }
     const tr = msg as NormalizedToolResultMessage;
@@ -897,11 +965,15 @@ function matchParkedContinuation(
       return null;
     }
     resultsById.set(tr.toolCallId, {
-      content: tr.content.map((item): McpToolContentItem =>
-        item.type === 'text'
-          ? { type: 'text', text: item.text }
-          : { type: 'image', data: item.data, mimeType: item.mimeType },
-      ),
+      content: tr.content.map((item): McpToolContentItem => {
+        if (item.type === 'text') {
+          return { type: 'text', text: item.text };
+        }
+        if (!resolvedModel.supportsImages) {
+          return { type: 'text', text: '[image omitted: model does not support images]' };
+        }
+        return { type: 'image', data: item.data, mimeType: item.mimeType };
+      }),
       ...(tr.isError ? { isError: true } : {}),
     });
   }
@@ -921,26 +993,51 @@ function matchParkedContinuation(
 
   return {
     resultsById: ordered,
-    systemUpdates,
+    trailingUsers,
   };
 }
 
 function embedUpdatesIntoParkedResults(
   parkedIds: readonly string[],
   baseResults: ReadonlyMap<string, McpToolResult>,
-  systemUpdates: readonly string[],
+  trailingUsers: readonly NormalizedUserMessage[],
   toolDeltaText: string,
 ): Map<string, McpToolResult> {
-  const blocks: string[] = [];
-  for (const sysText of systemUpdates) {
-    if (sysText.trim().length > 0) {
-      blocks.push(`<system_update>\n${escapeHarnessBoundaryTags(sysText)}\n</system_update>`);
+  const extraItems: McpToolContentItem[] = [];
+  for (const msg of trailingUsers) {
+    if (msg.systemUpdate) {
+      if (msg.text.trim().length > 0) {
+        extraItems.push({
+          type: 'text',
+          text: `<system_update>\n${escapeHarnessBoundaryTags(msg.text)}\n</system_update>`,
+        });
+      }
+    } else {
+      if (msg.text.trim().length > 0) {
+        extraItems.push({
+          type: 'text',
+          text: `<user_steer>\n${escapeHarnessBoundaryTags(msg.text)}\n</user_steer>`,
+        });
+      } else if (msg.images.length > 0) {
+        extraItems.push({
+          type: 'text',
+          text: '<user_steer>\n[User attached image(s)]\n</user_steer>',
+        });
+      }
+      for (const img of msg.images) {
+        extraItems.push({
+          type: 'image',
+          data: img.inlineData,
+          mimeType: img.mimeType,
+        });
+      }
     }
   }
   if (toolDeltaText.length > 0) {
-    blocks.push(
-      `<harness_tool_update>\n${escapeHarnessBoundaryTags(toolDeltaText)}\n</harness_tool_update>`,
-    );
+    extraItems.push({
+      type: 'text',
+      text: `<harness_tool_update>\n${escapeHarnessBoundaryTags(toolDeltaText)}\n</harness_tool_update>`,
+    });
   }
 
   const out = new Map<string, McpToolResult>();
@@ -956,40 +1053,52 @@ function embedUpdatesIntoParkedResults(
     });
   }
 
-  if (blocks.length === 0 || parkedIds.length === 0) {
+  if (extraItems.length === 0 || parkedIds.length === 0) {
     return out;
   }
 
-  const suffix = blocks.join('\n\n');
-
-  // Prefer the last non-error, non-image-only parked McpToolResult's final text item
-  for (let i = parkedIds.length - 1; i >= 0; i--) {
-    const id = parkedIds[i]!;
-    const res = out.get(id)!;
-    if (res.isError) {
-      continue;
-    }
-    let lastTextIdx = -1;
-    for (let j = res.content.length - 1; j >= 0; j--) {
-      if (res.content[j]?.type === 'text') {
-        lastTextIdx = j;
-        break;
-      }
-    }
-    if (lastTextIdx !== -1) {
-      const prev = res.content[lastTextIdx] as { type: 'text'; text: string };
-      res.content[lastTextIdx] = {
+  // Coalesce consecutive text items in extraItems while preserving chronological order around images
+  const mergedExtra: McpToolContentItem[] = [];
+  for (const item of extraItems) {
+    const prev = mergedExtra[mergedExtra.length - 1];
+    if (item.type === 'text' && prev !== undefined && prev.type === 'text') {
+      mergedExtra[mergedExtra.length - 1] = {
         type: 'text',
-        text: prev.text.length > 0 ? `${prev.text}\n\n${suffix}` : suffix,
+        text: prev.text.length > 0 ? `${prev.text}\n\n${item.text}` : item.text,
       };
-      return out;
+    } else {
+      mergedExtra.push(item);
     }
   }
 
-  // Fallback when all results are isError: true or image-only: append text item to last parked result
-  const lastId = parkedIds[parkedIds.length - 1]!;
-  const lastRes = out.get(lastId)!;
-  lastRes.content.push({ type: 'text', text: suffix });
+  // Select one target parked McpToolResult: last non-error result, falling back to last result
+  let targetId = parkedIds[parkedIds.length - 1]!;
+  for (let i = parkedIds.length - 1; i >= 0; i--) {
+    const id = parkedIds[i]!;
+    if (!out.get(id)!.isError) {
+      targetId = id;
+      break;
+    }
+  }
+  const targetRes = out.get(targetId)!;
+
+  let startIdx = 0;
+  if (!targetRes.isError && mergedExtra[0]?.type === 'text') {
+    const last = targetRes.content[targetRes.content.length - 1];
+    if (last !== undefined && last.type === 'text') {
+      targetRes.content[targetRes.content.length - 1] = {
+        type: 'text',
+        text:
+          last.text.length > 0 ? `${last.text}\n\n${mergedExtra[0].text}` : mergedExtra[0].text,
+      };
+      startIdx = 1;
+    }
+  }
+
+  for (let i = startIdx; i < mergedExtra.length; i++) {
+    targetRes.content.push(mergedExtra[i]!);
+  }
+
   return out;
 }
 
@@ -1239,8 +1348,14 @@ export class LgsvrRuntime {
   readonly #persistedSessions = new Map<string, PersistedCascadeSession>();
   readonly #activeEphemeralTurns = new Set<ActiveTurnHandle>();
   #loadedSessionsHomeDir: string | null = null;
+  #sessionsLoadCorruptedHomeDir: string | null = null;
   #persistSeq = 0;
   #idleSweepTimer: ReturnType<typeof setInterval> | null = null;
+
+  // Model change subscribers & quota display mode preference
+  readonly #modelsChangedListeners = new Set<(models: readonly CatalogModel[]) => void>();
+  #quotaDisplayMode: QuotaDisplayMode | null = null;
+  #loadedQuotaModeHomeDir: string | null = null;
 
   constructor(configInput?: LgsvrConfigInput, testHost?: TestHostOverrides) {
     this.#config = resolveConfig(configInput);
@@ -1285,12 +1400,19 @@ export class LgsvrRuntime {
     return cached !== null ? [...cached] : [];
   }
 
+  onModelsChanged(listener: (models: readonly CatalogModel[]) => void): () => void {
+    this.#modelsChangedListeners.add(listener);
+    return () => {
+      this.#modelsChangedListeners.delete(listener);
+    };
+  }
+
   async listModels(options?: {
     force?: boolean;
     signal?: AbortSignal;
   }): Promise<CatalogModel[]> {
     const { client } = await this.#ensureStarted(options?.signal);
-    return this.#catalogCache.get(client, options);
+    return this.#fetchCatalog(client, options);
   }
 
   async getQuota(options?: {
@@ -1302,10 +1424,130 @@ export class LgsvrRuntime {
       force: options?.force ?? false,
       signal: options?.signal,
     });
+    const mode = options?.mode ?? this.getQuotaDisplayMode();
+    const report = formatQuotaReport(models, mode);
     return {
       models,
-      summary: formatQuotaSummary(models, options?.mode ?? 'remaining'),
+      summary: report.text,
+      level: report.level,
     };
+  }
+
+  getQuotaStatusPill(
+    modelId: string,
+    mode?: QuotaDisplayMode,
+  ): { text: string; level: 'normal' | 'warning' | 'error'; remainingPct: number } | null {
+    const model = this.#catalogCache.findModel(modelId);
+    return formatQuotaStatusPill(model, mode ?? this.getQuotaDisplayMode());
+  }
+
+  getQuotaDisplayMode(): QuotaDisplayMode {
+    const envRaw = getEnvCaseInsensitive(process.env, 'PI_AGY_LGSVR_QUOTA_DISPLAY')
+      ?.trim()
+      .toLowerCase();
+    if (envRaw === 'remaining' || envRaw === 'used') {
+      return envRaw;
+    }
+    if (this.#quotaDisplayMode !== null) {
+      return this.#quotaDisplayMode;
+    }
+    const homeDir = this.#serverHandle !== null ? this.#resolveSessionsHomeDir() : undefined;
+    if (homeDir !== undefined && this.#loadedQuotaModeHomeDir !== homeDir) {
+      this.#loadedQuotaModeHomeDir = homeDir;
+      try {
+        assertSafePersistencePath(homeDir, 'quota display home directory');
+        const prefPath = join(homeDir, 'quota-display.json');
+        assertSafePersistencePath(prefPath, 'quota-display.json');
+        const st = lstatSync(prefPath, { throwIfNoEntry: false });
+        if (st !== undefined && !st.isSymbolicLink() && st.isFile()) {
+          const raw = readFileSync(prefPath, 'utf8').replace(/^\uFEFF/, '');
+          const parsed: unknown = JSON.parse(raw);
+          if (isPlainRecord(parsed)) {
+            const m = parsed['mode'];
+            if (m === 'remaining' || m === 'used') {
+              this.#quotaDisplayMode = m;
+            }
+          }
+        }
+      } catch {
+        // Ignore unreadable/corrupt preference file; fall back to default.
+      }
+    }
+    return this.#quotaDisplayMode ?? 'remaining';
+  }
+
+  setQuotaDisplayMode(mode: QuotaDisplayMode): void {
+    this.#quotaDisplayMode = mode;
+    const homeDir = this.#serverHandle !== null ? this.#resolveSessionsHomeDir() : undefined;
+    if (homeDir === undefined) {
+      return;
+    }
+    this.#loadedQuotaModeHomeDir = homeDir;
+    assertSafePersistencePath(homeDir, 'quota display home directory');
+    mkdirSync(homeDir, { recursive: true, mode: 0o700 });
+    const homeSt = lstatSync(homeDir, { throwIfNoEntry: false });
+    if (homeSt === undefined || homeSt.isSymbolicLink() || !homeSt.isDirectory()) {
+      throw new LgsvrError(
+        'failed_precondition',
+        `Invalid quota display home directory: ${homeDir}`,
+        { retryable: false },
+      );
+    }
+    const prefPath = join(homeDir, 'quota-display.json');
+    assertSafePersistencePath(prefPath, 'quota-display.json');
+    const existingSt = lstatSync(prefPath, { throwIfNoEntry: false });
+    if (existingSt !== undefined && (existingSt.isSymbolicLink() || !existingSt.isFile())) {
+      throw new LgsvrError(
+        'failed_precondition',
+        `Refusing to overwrite symlink or non-file quota-display.json: ${prefPath}`,
+        { retryable: false },
+      );
+    }
+
+    this.#persistSeq += 1;
+    const tmpPath = join(homeDir, `quota-display.json.${process.pid}.${this.#persistSeq}.tmp`);
+    try {
+      writeFileSync(tmpPath, `${JSON.stringify({ mode }, null, 2)}\n`, {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+      if (process.platform !== 'win32') {
+        try {
+          chmodSync(tmpPath, 0o600);
+        } catch {
+          // Best-effort permission tightening.
+        }
+      }
+      for (let retry = 0; ; retry++) {
+        const preRenameSt = lstatSync(prefPath, { throwIfNoEntry: false });
+        if (preRenameSt !== undefined && (preRenameSt.isSymbolicLink() || !preRenameSt.isFile())) {
+          throw new LgsvrError(
+            'failed_precondition',
+            `Refusing to overwrite symlink or non-file quota-display.json: ${prefPath}`,
+            { retryable: false },
+          );
+        }
+        try {
+          renameSync(tmpPath, prefPath);
+          break;
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException | undefined)?.code;
+          if ((code === 'EPERM' || code === 'EACCES') && retry < RENAME_MAX_RETRIES) {
+            sleepSyncBrief(10 * (retry + 1));
+            continue;
+          }
+          throw err;
+        }
+      }
+    } finally {
+      if (existsSync(tmpPath)) {
+        try {
+          unlinkSync(tmpPath);
+        } catch {
+          // Best-effort temp file cleanup.
+        }
+      }
+    }
   }
 
   async teardownSessionTurn(sessionId: string): Promise<void> {
@@ -1486,21 +1728,36 @@ export class LgsvrRuntime {
 
         incomingPrefixKeys = computePrefixKeys({
           systemPrompt: request.systemPrompt,
-          modelId: request.modelId,
           messages: request.messages,
         });
 
+        const normalizedEffort = normalizeThinkingLevel(request.reasoningEffort);
+
         // -------------------------------------------------------------------
-        // Step 1: Parked tool continuation
+        // Step 1: Parked tool continuation (synchronous cached model lookup)
         // -------------------------------------------------------------------
         if (existingSession !== undefined) {
-          const matched = matchParkedContinuation(
-            existingSession,
-            incomingPrefixKeys,
-            request.messages,
-          );
+          const step1Model =
+            this.#catalogCache.peek() !== null
+              ? this.#catalogCache.findModel(request.modelId)
+              : undefined;
+          const step1ModelEnum =
+            step1Model !== undefined
+              ? resolveModelEnumForRequest(step1Model, request.modelId, normalizedEffort)
+              : undefined;
+          const matched =
+            step1Model !== undefined && step1ModelEnum !== undefined
+              ? matchParkedContinuation(
+                  existingSession,
+                  request.modelId,
+                  step1Model,
+                  step1ModelEnum,
+                  incomingPrefixKeys,
+                  request.messages,
+                )
+              : null;
 
-          if (matched !== null) {
+          if (matched !== null && step1ModelEnum !== undefined) {
             const expectedTurn = existingSession.activeTurn!;
             const step1Run = await this.#acquireStep1TurnLease(
               existingSession,
@@ -1511,15 +1768,18 @@ export class LgsvrRuntime {
             if (step1Run !== null) {
               step1HandedOff = true;
               const { host, lease } = step1Run;
-              const outcome: TurnExecutionOutcome = {
-                yieldedToolUse: false,
-                settledDone: false,
-                finalStepCount: existingSession.lastStepCount,
-                finalMetaCount: existingSession.lastMetaCount,
-                accumulatedText: '',
-                accumulatedThinking: '',
+              const drainState = {
+                activeTurn: expectedTurn as ActiveTurnHandle,
+                parkedForContinuation: false,
+                outcome: {
+                  yieldedToolUse: false,
+                  settledDone: false,
+                  finalStepCount: existingSession.lastStepCount,
+                  finalMetaCount: existingSession.lastMetaCount,
+                  accumulatedText: '',
+                  accumulatedThinking: '',
+                } as TurnExecutionOutcome,
               };
-              let parkedForContinuation = false;
 
               try {
                 existingSession.allowedTools = buildAllowedToolsMap(clonedTools);
@@ -1529,7 +1789,7 @@ export class LgsvrRuntime {
                 const embeddedResults = embedUpdatesIntoParkedResults(
                   expectedTurn.parkedCallIds,
                   matched.resultsById,
-                  matched.systemUpdates,
+                  matched.trailingUsers,
                   toolDelta.deltaText,
                 );
 
@@ -1544,65 +1804,39 @@ export class LgsvrRuntime {
                 expectedTurn.expectedPreToolPrefixKeys = [...incomingPrefixKeys];
                 saveResidentIfCurrent(existingSession);
 
-                for await (const rawEvent of expectedTurn.resumeWithToolResults(
-                  embeddedResults,
-                  request.signal,
-                )) {
-                  if (rawEvent.type === 'tool_use') {
-                    if (!this.#canParkSession(existingSession, expectedTurn, turnResetEpoch)) {
-                      yield {
-                        type: 'error',
-                        error: new LgsvrError(
-                          'canceled',
-                          'Turn was invalidated before tool_use could be parked',
-                          { retryable: false },
-                        ),
-                      };
-                      return;
-                    }
-                    outcome.yieldedToolUse = true;
-                    parkedForContinuation = true;
-                    lease.transferToParked(existingSession.sessionId);
-                    yield {
-                      type: 'tool_use',
-                      toolCalls: unwrapYieldedToolCalls(rawEvent.toolCalls),
-                    };
-                    continue;
-                  }
-
-                  this.#recordTurnEvent(outcome, rawEvent);
-                  if (rawEvent.type === 'done') {
-                    if (
-                      !this.#disposed &&
-                      isEpochCurrent() &&
-                      this.#sessions.get(existingSession.sessionId) === existingSession &&
-                      existingSession.activeTurn === expectedTurn
-                    ) {
-                      this.#finalizeSessionDone(existingSession, incomingPrefixKeys, outcome);
-                    }
-                  } else if (rawEvent.type === 'error') {
-                    if (existingSession.activeTurn === expectedTurn) {
-                      existingSession.activeTurn = null;
-                    }
-                    this.#parkedSessions.delete(existingSession.sessionId);
-                    existingSession.dirty = true;
-                    saveResidentIfCurrent(existingSession);
-                  }
-                  yield rawEvent;
-                }
+                yield* this.#drainTurnWithContinuations({
+                  host,
+                  lease,
+                  boundSession: existingSession,
+                  initialStream: expectedTurn.resumeWithToolResults(
+                    embeddedResults,
+                    request.signal,
+                  ),
+                  isPersistent: true,
+                  allowContinuation: !request.ephemeral && this.#config.longDecodeContinuations > 0,
+                  turnResetEpoch,
+                  incomingPrefixKeys,
+                  resolvedModelEnum: step1ModelEnum,
+                  signal: request.signal,
+                  saveResidentIfCurrent,
+                  state: drainState,
+                });
                 return;
               } finally {
-                if (!parkedForContinuation) {
+                if (!drainState.parkedForContinuation) {
                   lease.releaseActive();
                   host.mcpBridge.unregisterCascadeHandler(existingSession.cascadeId);
                   this.#parkedSessions.delete(existingSession.sessionId);
-                  if (existingSession.activeTurn === expectedTurn) {
+                  if (
+                    existingSession.activeTurn === drainState.activeTurn ||
+                    existingSession.activeTurn === expectedTurn
+                  ) {
                     existingSession.activeTurn = null;
                   }
-                  if (!outcome.settledDone) {
+                  if (!drainState.outcome.settledDone) {
                     existingSession.dirty = true;
                     saveResidentIfCurrent(existingSession);
-                    await expectedTurn.cancel();
+                    await drainState.activeTurn.cancel();
                   }
                 }
               }
@@ -1646,16 +1880,22 @@ export class LgsvrRuntime {
       let ephemeralCascadeId: string | null = null;
       let orphanedResetCascadeId: string | null = null;
       let targetCascadeId: string | null = null;
-      let activeTurn: TurnCoordinator | null = null;
       let sessionForTurn: CascadeSession | null = null;
-      let parkedForContinuation = false;
-      const outcome: TurnExecutionOutcome = {
-        yieldedToolUse: false,
-        settledDone: false,
-        finalStepCount: 0,
-        finalMetaCount: 0,
-        accumulatedText: '',
-        accumulatedThinking: '',
+      const drainState: {
+        activeTurn: ActiveTurnHandle | null;
+        parkedForContinuation: boolean;
+        outcome: TurnExecutionOutcome;
+      } = {
+        activeTurn: null,
+        parkedForContinuation: false,
+        outcome: {
+          yieldedToolUse: false,
+          settledDone: false,
+          finalStepCount: 0,
+          finalMetaCount: 0,
+          accumulatedText: '',
+          accumulatedThinking: '',
+        },
       };
 
       try {
@@ -1664,6 +1904,12 @@ export class LgsvrRuntime {
           host.client,
           request.modelId,
           request.signal,
+        );
+        const normalizedEffort = normalizeThinkingLevel(request.reasoningEffort);
+        const resolvedModelEnum = resolveModelEnumForRequest(
+          resolvedModel,
+          request.modelId,
+          normalizedEffort,
         );
 
         let currentSession =
@@ -1728,7 +1974,6 @@ export class LgsvrRuntime {
         // -------------------------------------------------------------------
         // Step 4: In-place rollback / delta continuation (RevertToCascadeStep)
         // -------------------------------------------------------------------
-        let step4AttemptedAndFailed = false;
         if (
           targetCascadeId === null &&
           isPersistent &&
@@ -1796,21 +2041,16 @@ export class LgsvrRuntime {
                   cause: request.signal?.reason ?? err,
                 });
               }
-              step4AttemptedAndFailed = true;
+              // Fall through to Step 5 (ForkConversation, including self-fork)
             }
           }
         }
 
         // -------------------------------------------------------------------
-        // Step 5: Branch fork (ForkConversation across resident & persisted peers)
+        // Step 5: Branch fork (ForkConversation across peers and self)
         // -------------------------------------------------------------------
-        if (
-          targetCascadeId === null &&
-          isPersistent &&
-          !step4AttemptedAndFailed &&
-          isEpochCurrent()
-        ) {
-          const bestFork = await this.#findBestVerifiedForkPeer(
+        if (targetCascadeId === null && isPersistent && isEpochCurrent()) {
+          const forkCandidates = await this.#findVerifiedForkCandidates(
             host,
             sessionKey!,
             incomingPrefixKeys,
@@ -1818,13 +2058,16 @@ export class LgsvrRuntime {
             turnResetEpoch,
           );
 
-          if (bestFork !== null && isEpochCurrent()) {
+          for (const candidate of forkCandidates) {
+            if (!isEpochCurrent()) {
+              break;
+            }
             const deltaMessages = request.messages.slice(
-              bestFork.anchor.prefixKeys.length - 1,
+              candidate.anchor.prefixKeys.length - 1,
             );
             const anchorBaseline = buildAnchorToolBaseline(
-              bestFork.sourceSession,
-              bestFork.anchor,
+              candidate.sourceSession,
+              candidate.anchor,
             );
             const toolDelta = consumeToolDelta(anchorBaseline, clonedTools);
             const candidatePayload = buildOutgoingTurnPayload({
@@ -1838,8 +2081,8 @@ export class LgsvrRuntime {
             try {
               const forkRes = await host.client.forkConversation(
                 {
-                  sourceCascadeId: bestFork.sourceSession.cascadeId,
-                  forkAtStepIndex: bestFork.anchor.stepCount - 1,
+                  sourceCascadeId: candidate.sourceSession.cascadeId,
+                  forkAtStepIndex: candidate.anchor.stepCount - 1,
                 },
                 { signal: request.signal },
               );
@@ -1866,23 +2109,23 @@ export class LgsvrRuntime {
                   ? currentSession.cascadeId
                   : null;
 
-              const copiedAnchors = bestFork.sourceSession.turnAnchors
-                .slice(0, bestFork.index + 1)
+              const copiedAnchors = candidate.sourceSession.turnAnchors
+                .slice(0, candidate.index + 1)
                 .map((a) => cloneTurnAnchor(a));
 
               const forkedSession: CascadeSession = {
                 sessionId: sessionKey!,
                 cascadeId: forkRes.newCascadeId,
                 modelId: request.modelId,
-                modelEnum: resolvedModel.modelEnum,
+                modelEnum: resolvedModelEnum,
                 dirty: false,
                 verified: true,
-                lastStepCount: bestFork.anchor.stepCount,
-                lastMetaCount: bestFork.anchor.metaCount,
+                lastStepCount: candidate.anchor.stepCount,
+                lastMetaCount: candidate.anchor.metaCount,
                 turnAnchors: copiedAnchors,
-                advertisedToolDigests: new Map(bestFork.sourceSession.advertisedToolDigests),
+                advertisedToolDigests: new Map(candidate.sourceSession.advertisedToolDigests),
                 advertisedToolSchemaDigests: new Map(
-                  bestFork.sourceSession.advertisedToolSchemaDigests,
+                  candidate.sourceSession.advertisedToolSchemaDigests,
                 ),
                 knownTools: new Map(anchorBaseline.knownTools),
                 routedViaCallTool: new Set(anchorBaseline.routedViaCallTool),
@@ -1911,6 +2154,7 @@ export class LgsvrRuntime {
               payload = candidatePayload;
               sessionForTurn = forkedSession;
               pendingToolDelta = toolDelta;
+              break;
             } catch (err) {
               if (
                 request.signal?.aborted ||
@@ -1921,7 +2165,7 @@ export class LgsvrRuntime {
                   cause: request.signal?.reason ?? err,
                 });
               }
-              // Spec §3.6 Step 5: On RPC error or missing newCascadeId, fall through to Step 6
+              // Try next verified fork candidate before falling back to Step 6
             }
           }
         }
@@ -1952,7 +2196,7 @@ export class LgsvrRuntime {
           const startRes = await host.client.startCascade(
             {
               source: 1,
-              requestedModel: resolvedModel.modelEnum,
+              requestedModel: resolvedModelEnum,
             },
             { signal: request.signal },
           );
@@ -1976,7 +2220,7 @@ export class LgsvrRuntime {
               sessionId: sessionKey,
               cascadeId: targetCascadeId,
               modelId: request.modelId,
-              modelEnum: resolvedModel.modelEnum,
+              modelEnum: resolvedModelEnum,
               dirty: false,
               verified: true,
               lastStepCount: 0,
@@ -2009,7 +2253,7 @@ export class LgsvrRuntime {
               sessionId: '',
               cascadeId: targetCascadeId,
               modelId: request.modelId,
-              modelEnum: resolvedModel.modelEnum,
+              modelEnum: resolvedModelEnum,
               dirty: false,
               verified: true,
               lastStepCount: 0,
@@ -2029,7 +2273,7 @@ export class LgsvrRuntime {
         const boundSession = sessionForTurn!;
         boundSession.allowedTools = buildAllowedToolsMap(clonedTools);
         boundSession.modelId = request.modelId;
-        boundSession.modelEnum = resolvedModel.modelEnum;
+        boundSession.modelEnum = resolvedModelEnum;
         boundSession.lastUsedAt = Date.now();
 
         if (isPersistent) {
@@ -2058,7 +2302,7 @@ export class LgsvrRuntime {
             host.client.cancelCascadeInvocation(req, opts),
         };
 
-        activeTurn = new TurnCoordinator({
+        const initialTurn = new TurnCoordinator({
           client: wrappedClient,
           cascadeId: targetCascadeId,
           baselineStepCount,
@@ -2066,95 +2310,67 @@ export class LgsvrRuntime {
           expectedPreToolPrefixKeys: incomingPrefixKeys,
           microSettleMs: this.#config.microSettleMs,
           cancelTimeoutMs: this.#config.cancelTimeoutMs,
+          inactivityTimeoutMs: this.#config.turnInactivityTimeoutMs,
         });
 
+        drainState.activeTurn = initialTurn;
         if (isPersistent && isEpochCurrent()) {
-          boundSession.activeTurn = activeTurn;
+          boundSession.activeTurn = initialTurn;
         } else {
-          this.#activeEphemeralTurns.add(activeTurn);
+          this.#activeEphemeralTurns.add(initialTurn);
         }
 
         host.mcpBridge.registerCascadeHandler(
           targetCascadeId,
-          createCascadeMcpHandler(boundSession, activeTurn),
+          createCascadeMcpHandler(boundSession, initialTurn),
         );
 
-        for await (const rawEvent of activeTurn.start({
-          items: [{ text: payload.text }],
-          ...(payload.media.length > 0 ? { media: payload.media } : {}),
-          modelEnum: resolvedModel.modelEnum,
+        yield* this.#drainTurnWithContinuations({
+          host,
+          lease,
+          boundSession,
+          initialStream: initialTurn.start({
+            items: [{ text: payload.text }],
+            ...(payload.media.length > 0 ? { media: payload.media } : {}),
+            modelEnum: resolvedModelEnum,
+            signal: request.signal,
+          }),
+          isPersistent,
+          allowContinuation: !request.ephemeral && this.#config.longDecodeContinuations > 0,
+          turnResetEpoch,
+          incomingPrefixKeys,
+          resolvedModelEnum,
           signal: request.signal,
-        })) {
-          if (rawEvent.type === 'tool_use') {
-            const unwrappedCalls = unwrapYieldedToolCalls(rawEvent.toolCalls);
-            if (isPersistent) {
-              if (!this.#canParkSession(boundSession, activeTurn, turnResetEpoch)) {
-                yield {
-                  type: 'error',
-                  error: new LgsvrError(
-                    'canceled',
-                    'Turn was invalidated before tool_use could be parked',
-                    { retryable: false },
-                  ),
-                };
-                return;
-              }
-              outcome.yieldedToolUse = true;
-              parkedForContinuation = true;
-              lease.transferToParked(boundSession.sessionId);
-              yield { type: 'tool_use', toolCalls: unwrappedCalls };
-              continue;
-            }
-            outcome.yieldedToolUse = true;
-            yield { type: 'tool_use', toolCalls: unwrappedCalls };
-            continue;
-          }
-
-          this.#recordTurnEvent(outcome, rawEvent);
-          if (rawEvent.type === 'done') {
-            if (
-              isPersistent &&
-              !this.#disposed &&
-              isEpochCurrent() &&
-              this.#sessions.get(boundSession.sessionId) === boundSession &&
-              boundSession.activeTurn === activeTurn
-            ) {
-              this.#finalizeSessionDone(boundSession, incomingPrefixKeys, outcome);
-            }
-          } else if (rawEvent.type === 'error') {
-            if (isPersistent) {
-              if (boundSession.activeTurn === activeTurn) {
-                boundSession.activeTurn = null;
-              }
-              this.#parkedSessions.delete(boundSession.sessionId);
-              boundSession.dirty = true;
-              saveResidentIfCurrent(boundSession);
-            }
-          }
-          yield rawEvent;
-        }
+          saveResidentIfCurrent,
+          state: drainState as {
+            activeTurn: ActiveTurnHandle;
+            parkedForContinuation: boolean;
+            outcome: TurnExecutionOutcome;
+          },
+        });
       } finally {
-        if (!parkedForContinuation) {
+        if (!drainState.parkedForContinuation) {
           lease.releaseActive();
 
-          if (activeTurn !== null) {
-            this.#activeEphemeralTurns.delete(activeTurn);
-            host.mcpBridge.unregisterCascadeHandler(activeTurn.cascadeId);
+          const currentActiveTurn = drainState.activeTurn;
+          if (currentActiveTurn !== null) {
+            this.#activeEphemeralTurns.delete(currentActiveTurn);
+            host.mcpBridge.unregisterCascadeHandler(currentActiveTurn.cascadeId);
           }
 
           if (isPersistent && sessionForTurn !== null) {
             this.#parkedSessions.delete(sessionForTurn.sessionId);
-            if (activeTurn !== null && sessionForTurn.activeTurn === activeTurn) {
+            if (currentActiveTurn !== null && sessionForTurn.activeTurn === currentActiveTurn) {
               sessionForTurn.activeTurn = null;
             }
-            if (!outcome.settledDone && sessionForTurn.cascadeId.length > 0) {
+            if (!drainState.outcome.settledDone && sessionForTurn.cascadeId.length > 0) {
               sessionForTurn.dirty = true;
               saveResidentIfCurrent(sessionForTurn);
             }
           }
 
-          if (activeTurn !== null && !outcome.settledDone) {
-            await activeTurn.cancel();
+          if (currentActiveTurn !== null && !drainState.outcome.settledDone) {
+            await currentActiveTurn.cancel();
           }
 
           const deleteCid =
@@ -2407,6 +2623,8 @@ export class LgsvrRuntime {
       this.#startAbortController.abort(disposeErr);
       this.#startAbortController = null;
     }
+    const pendingStart = this.#startPromise;
+    this.#startPromise = null;
 
     // Reject all queued refresh-mutex waiters
     const refreshWaiters = this.#refreshMutexQueue.splice(0, this.#refreshMutexQueue.length);
@@ -2471,6 +2689,10 @@ export class LgsvrRuntime {
         }
       }),
     ]);
+
+    if (pendingStart !== null) {
+      await pendingStart.catch(() => undefined);
+    }
 
     const serverHandle = this.#serverHandle;
     const mcpBridge = this.#mcpBridge;
@@ -2904,13 +3126,20 @@ export class LgsvrRuntime {
 
     let parsed: unknown;
     try {
-      parsed = JSON.parse(readFileSync(sessionsPath, 'utf8'));
+      const rawText = readFileSync(sessionsPath, 'utf8').replace(/^\uFEFF/, '');
+      parsed = JSON.parse(rawText);
     } catch {
+      this.#sessionsLoadCorruptedHomeDir = homeDir;
       return;
     }
 
     if (!isPlainRecord(parsed) || parsed['version'] !== 1 || !Array.isArray(parsed['sessions'])) {
+      this.#sessionsLoadCorruptedHomeDir = homeDir;
       return;
+    }
+
+    if (this.#sessionsLoadCorruptedHomeDir === homeDir) {
+      this.#sessionsLoadCorruptedHomeDir = null;
     }
 
     const entries: PersistedCascadeSession[] = [];
@@ -2988,7 +3217,7 @@ export class LgsvrRuntime {
       }
     }
 
-    if (homeDir === undefined) {
+    if (homeDir === undefined || this.#sessionsLoadCorruptedHomeDir === homeDir) {
       return overflowCascades;
     }
 
@@ -3303,20 +3532,21 @@ export class LgsvrRuntime {
     );
   }
 
-  async #findBestVerifiedForkPeer(
+  async #findVerifiedForkCandidates(
     host: StartedHost,
     targetSessionKey: string,
     incomingPrefixKeys: readonly string[],
     signal?: AbortSignal,
     expectedEpoch?: number,
-  ): Promise<{ sourceSession: CascadeSession; anchor: TurnAnchor; index: number } | null> {
+  ): Promise<Array<{ sourceSession: CascadeSession; anchor: TurnAnchor; index: number }>> {
     if (expectedEpoch !== undefined && this.#resetEpoch !== expectedEpoch) {
-      return null;
+      return [];
     }
     this.#ensurePersistedLoaded();
 
     interface ForkCandidate {
       peerId: string;
+      isSelf: boolean;
       snapshot: CascadeSession;
       isResident: boolean;
       residentRef: CascadeSession | undefined;
@@ -3328,7 +3558,11 @@ export class LgsvrRuntime {
     const candidates: ForkCandidate[] = [];
 
     for (const resident of this.#sessions.values()) {
-      if (resident.sessionId === targetSessionKey || resident.cascadeId.length === 0) {
+      if (resident.cascadeId.length === 0) {
+        continue;
+      }
+      const isSelf = resident.sessionId === targetSessionKey;
+      if (isSelf && resident.activeTurn !== null) {
         continue;
       }
       const snapshot = cloneSessionSnapshot(resident);
@@ -3336,48 +3570,53 @@ export class LgsvrRuntime {
       if (match !== null) {
         candidates.push({
           peerId: resident.sessionId,
+          isSelf,
           snapshot,
           isResident: true,
           residentRef: resident,
           expectedCascadeId: resident.cascadeId,
-          wasIdleBefore: this.#isPeerUnlockedAndIdle(resident.sessionId, resident),
+          wasIdleBefore: isSelf ? true : this.#isPeerUnlockedAndIdle(resident.sessionId, resident),
           matchLen: match.anchor.prefixKeys.length,
         });
       }
     }
 
     for (const [peerId, persisted] of this.#persistedSessions.entries()) {
-      if (
-        peerId === targetSessionKey ||
-        this.#sessions.has(peerId) ||
-        persisted.cascadeId.length === 0
-      ) {
+      if (this.#sessions.has(peerId) || persisted.cascadeId.length === 0) {
         continue;
       }
+      const isSelf = peerId === targetSessionKey;
       const snapshot = hydrateSessionFromDisk(persisted);
       const match = findLongestMatchingAnchorAnyTail(snapshot.turnAnchors, incomingPrefixKeys);
       if (match !== null) {
         candidates.push({
           peerId,
+          isSelf,
           snapshot,
           isResident: false,
           residentRef: undefined,
           expectedCascadeId: persisted.cascadeId,
-          wasIdleBefore: this.#isPeerUnlockedAndIdle(peerId, undefined),
+          wasIdleBefore: isSelf ? true : this.#isPeerUnlockedAndIdle(peerId, undefined),
           matchLen: match.anchor.prefixKeys.length,
         });
       }
     }
 
-    candidates.sort((a, b) => b.matchLen - a.matchLen);
+    candidates.sort((a, b) => {
+      if (b.matchLen !== a.matchLen) {
+        return b.matchLen - a.matchLen;
+      }
+      return Number(a.isSelf) - Number(b.isSelf);
+    });
 
-    let best: { sourceSession: CascadeSession; anchor: TurnAnchor; index: number } | null = null;
+    const verifiedList: Array<{
+      sourceSession: CascadeSession;
+      anchor: TurnAnchor;
+      index: number;
+      isSelf: boolean;
+    }> = [];
 
     for (const candidate of candidates) {
-      if (best !== null && candidate.matchLen <= best.anchor.prefixKeys.length) {
-        break;
-      }
-
       let verifiedSource = candidate.snapshot;
       if (!verifiedSource.verified) {
         const res = await this.#computeTrajectoryVerification(host, verifiedSource, signal);
@@ -3385,10 +3624,13 @@ export class LgsvrRuntime {
         const currentPersisted = this.#persistedSessions.get(candidate.peerId);
         const epochStillCurrent =
           expectedEpoch === undefined || this.#resetEpoch === expectedEpoch;
+        const stillIdle = candidate.isSelf
+          ? currentResident === undefined || currentResident.activeTurn === null
+          : this.#isPeerUnlockedAndIdle(candidate.peerId, currentResident);
         const canWriteBack =
           epochStillCurrent &&
           candidate.wasIdleBefore &&
-          this.#isPeerUnlockedAndIdle(candidate.peerId, currentResident) &&
+          stillIdle &&
           (candidate.isResident
             ? currentResident !== undefined &&
               currentResident === candidate.residentRef &&
@@ -3441,24 +3683,53 @@ export class LgsvrRuntime {
         verifiedSource.turnAnchors,
         incomingPrefixKeys,
       );
-      if (
-        verifiedMatch !== null &&
-        (best === null || verifiedMatch.anchor.prefixKeys.length > best.anchor.prefixKeys.length)
-      ) {
-        best = {
+      if (verifiedMatch !== null) {
+        verifiedList.push({
           sourceSession: verifiedSource,
           anchor: verifiedMatch.anchor,
           index: verifiedMatch.index,
-        };
+          isSelf: candidate.isSelf,
+        });
       }
     }
 
-    return best;
+    verifiedList.sort((a, b) => {
+      if (b.anchor.prefixKeys.length !== a.anchor.prefixKeys.length) {
+        return b.anchor.prefixKeys.length - a.anchor.prefixKeys.length;
+      }
+      return Number(a.isSelf) - Number(b.isSelf);
+    });
+
+    return verifiedList.map(({ sourceSession, anchor, index }) => ({
+      sourceSession,
+      anchor,
+      index,
+    }));
   }
 
   // -------------------------------------------------------------------------
-  // Internal: Model Resolution & Session Turn Helpers
+  // Internal: Model Resolution, Catalog Notifications & Turn Continuation
   // -------------------------------------------------------------------------
+
+  async #fetchCatalog(
+    client: ConnectClient,
+    options?: { force?: boolean; signal?: AbortSignal },
+  ): Promise<CatalogModel[]> {
+    const wasFreshHit =
+      !options?.force && this.#catalogCache.isFresh() && this.#catalogCache.peek() !== null;
+    const models = await this.#catalogCache.get(client, options);
+    if (!wasFreshHit && this.#modelsChangedListeners.size > 0) {
+      const snapshot = [...models];
+      for (const listener of [...this.#modelsChangedListeners]) {
+        try {
+          listener(snapshot);
+        } catch {
+          // Isolate subscriber errors from runtime catalog fetch.
+        }
+      }
+    }
+    return models;
+  }
 
   async #resolveModel(
     client: ConnectClient,
@@ -3466,7 +3737,7 @@ export class LgsvrRuntime {
     signal?: AbortSignal,
   ): Promise<CatalogModel> {
     if (this.#catalogCache.peek() === null) {
-      await this.#catalogCache.get(client, { signal });
+      await this.#fetchCatalog(client, { signal });
     }
 
     const found = this.#catalogCache.findModel(modelId);
@@ -3475,7 +3746,7 @@ export class LgsvrRuntime {
     }
 
     if (!this.#catalogCache.isFresh()) {
-      await this.#catalogCache.get(client, { force: true, signal });
+      await this.#fetchCatalog(client, { force: true, signal });
       const refreshed = this.#catalogCache.findModel(modelId);
       if (refreshed !== undefined) {
         return refreshed;
@@ -3487,6 +3758,203 @@ export class LgsvrRuntime {
       `Unknown or unavailable model "${modelId}"`,
       { retryable: false },
     );
+  }
+
+  #mergeContinuationUsage(
+    summedOutput: number,
+    summedThinking: number,
+    hasThinkingOutput: boolean,
+    finalUsage: TurnUsage,
+  ): TurnUsage {
+    const input = finalUsage.input;
+    const cacheRead = finalUsage.cacheRead;
+    const cacheWrite = finalUsage.cacheWrite;
+    const output = summedOutput + finalUsage.output;
+    const thinkingOutput = summedThinking + (finalUsage.thinkingOutput ?? 0);
+    const includeThinking =
+      hasThinkingOutput || finalUsage.thinkingOutput !== undefined || thinkingOutput > 0;
+    return {
+      input,
+      output,
+      cacheRead,
+      cacheWrite,
+      ...(includeThinking ? { thinkingOutput } : {}),
+      totalTokens: input + cacheRead + cacheWrite + output,
+    };
+  }
+
+  async *#drainTurnWithContinuations(params: {
+    host: StartedHost;
+    lease: TurnLease;
+    boundSession: CascadeSession;
+    initialStream: AsyncIterable<TurnEvent>;
+    isPersistent: boolean;
+    allowContinuation: boolean;
+    turnResetEpoch: number;
+    incomingPrefixKeys: readonly string[];
+    resolvedModelEnum: string;
+    signal?: AbortSignal;
+    saveResidentIfCurrent: (session: CascadeSession) => void;
+    state: {
+      activeTurn: ActiveTurnHandle;
+      parkedForContinuation: boolean;
+      outcome: TurnExecutionOutcome;
+    };
+  }): AsyncGenerator<TurnEvent, void, undefined> {
+    const {
+      host,
+      lease,
+      boundSession,
+      isPersistent,
+      allowContinuation,
+      turnResetEpoch,
+      incomingPrefixKeys,
+      resolvedModelEnum,
+      signal,
+      saveResidentIfCurrent,
+      state,
+    } = params;
+
+    let currentTurn = state.activeTurn;
+    let currentStream = params.initialStream;
+    let continuationCount = 0;
+    let summedOutput = 0;
+    let summedThinking = 0;
+    let hasThinkingOutput = false;
+
+    while (true) {
+      let lengthDoneEvent: Extract<TurnEvent, { type: 'done' }> | null = null;
+
+      for await (const rawEvent of currentStream) {
+        if (rawEvent.type === 'tool_use') {
+          const unwrappedCalls = unwrapYieldedToolCalls(rawEvent.toolCalls);
+          if (isPersistent) {
+            if (!this.#canParkSession(boundSession, currentTurn, turnResetEpoch)) {
+              yield {
+                type: 'error',
+                error: new LgsvrError(
+                  'canceled',
+                  'Turn was invalidated before tool_use could be parked',
+                  { retryable: false },
+                ),
+              };
+              return;
+            }
+            state.outcome.yieldedToolUse = true;
+            state.parkedForContinuation = true;
+            lease.transferToParked(boundSession.sessionId);
+            yield { type: 'tool_use', toolCalls: unwrappedCalls };
+            continue;
+          }
+          state.outcome.yieldedToolUse = true;
+          yield { type: 'tool_use', toolCalls: unwrappedCalls };
+          continue;
+        }
+
+        if (rawEvent.type === 'done') {
+          const shouldContinue =
+            allowContinuation &&
+            rawEvent.stopReason === 'length' &&
+            continuationCount < this.#config.longDecodeContinuations &&
+            !signal?.aborted &&
+            !this.#disposed &&
+            (!isPersistent ||
+              (this.#resetEpoch === turnResetEpoch &&
+                this.#sessions.get(boundSession.sessionId) === boundSession &&
+                boundSession.activeTurn === currentTurn));
+
+          if (shouldContinue) {
+            lengthDoneEvent = rawEvent;
+            break;
+          }
+
+          const finalDoneEvent: Extract<TurnEvent, { type: 'done' }> =
+            continuationCount > 0
+              ? {
+                  ...rawEvent,
+                  usage: this.#mergeContinuationUsage(
+                    summedOutput,
+                    summedThinking,
+                    hasThinkingOutput,
+                    rawEvent.usage,
+                  ),
+                }
+              : rawEvent;
+
+          this.#recordTurnEvent(state.outcome, finalDoneEvent);
+          if (
+            isPersistent &&
+            !this.#disposed &&
+            this.#resetEpoch === turnResetEpoch &&
+            this.#sessions.get(boundSession.sessionId) === boundSession &&
+            boundSession.activeTurn === currentTurn
+          ) {
+            this.#finalizeSessionDone(boundSession, incomingPrefixKeys, state.outcome);
+          }
+          yield finalDoneEvent;
+          return;
+        }
+
+        this.#recordTurnEvent(state.outcome, rawEvent);
+        if (rawEvent.type === 'error') {
+          if (isPersistent) {
+            if (boundSession.activeTurn === currentTurn) {
+              boundSession.activeTurn = null;
+            }
+            this.#parkedSessions.delete(boundSession.sessionId);
+            boundSession.dirty = true;
+            saveResidentIfCurrent(boundSession);
+          }
+        }
+        yield rawEvent;
+      }
+
+      if (lengthDoneEvent === null) {
+        return;
+      }
+
+      summedOutput += lengthDoneEvent.usage.output;
+      if (lengthDoneEvent.usage.thinkingOutput !== undefined) {
+        summedThinking += lengthDoneEvent.usage.thinkingOutput;
+        hasThinkingOutput = true;
+      }
+      continuationCount += 1;
+
+      if (!isPersistent) {
+        this.#activeEphemeralTurns.delete(currentTurn);
+      }
+
+      const continuationTurn = new TurnCoordinator({
+        client: host.client,
+        cascadeId: boundSession.cascadeId,
+        baselineStepCount: lengthDoneEvent.finalStepCount,
+        baselineMetaCount: lengthDoneEvent.finalMetaCount,
+        expectedPreToolPrefixKeys: [...incomingPrefixKeys],
+        microSettleMs: this.#config.microSettleMs,
+        cancelTimeoutMs: this.#config.cancelTimeoutMs,
+        inactivityTimeoutMs: this.#config.turnInactivityTimeoutMs,
+        allowEmptyOutput: true,
+      });
+
+      currentTurn = continuationTurn;
+      state.activeTurn = continuationTurn;
+      if (isPersistent && this.#resetEpoch === turnResetEpoch) {
+        boundSession.activeTurn = continuationTurn;
+      } else {
+        this.#activeEphemeralTurns.add(continuationTurn);
+      }
+
+      host.mcpBridge.registerCascadeHandler(
+        boundSession.cascadeId,
+        createCascadeMcpHandler(boundSession, continuationTurn),
+      );
+
+      currentStream = continuationTurn.start({
+        items: [{ text: CONTINUE_PROMPT }],
+        modelEnum: resolvedModelEnum,
+        signal,
+      });
+    }
   }
 
   #canParkSession(

@@ -249,11 +249,70 @@ describe('L4 Pi 1.9.1 Adapter Unit & E2E Suite (100% offline)', () => {
     });
 
     assert.equal(configs[2].reasoning, true);
-    assert.equal('thinkingLevelMap' in configs[2], false);
+    assert.deepEqual(configs[2].thinkingLevelMap, {
+      off: null,
+      minimal: null,
+      low: null,
+      medium: 'medium',
+      high: null,
+      xhigh: null,
+      max: null,
+    });
     assert.deepEqual(configs[2].input, ['text']);
 
     assert.equal(configs[3].reasoning, false);
     assert.equal('thinkingLevelMap' in configs[3], false);
+  });
+
+  it('emits multi-tier thinkingLevelMap for grouped effortVariants and defaults missing thinkingLevel to medium', () => {
+    const configs = toProviderModelConfigs([
+      {
+        id: 'claude-opus-5-5',
+        modelEnum: 'MODEL_OPUS_HIGH',
+        name: 'Claude Opus 5.5',
+        contextWindow: 1_048_576,
+        maxOutputTokens: 65_536,
+        supportsImages: true,
+        supportsThinking: true,
+        thinkingLevel: 'high',
+        defaultEffort: 'high',
+        effortVariants: {
+          low: 'MODEL_OPUS_LOW',
+          medium: 'MODEL_OPUS_MED',
+          high: 'MODEL_OPUS_HIGH',
+          max: 'MODEL_OPUS_MAX',
+        },
+      },
+      {
+        id: 'missing-thinking-level',
+        modelEnum: 'MODEL_MISSING_TIER',
+        name: 'Missing Thinking Level',
+        contextWindow: 200_000,
+        maxOutputTokens: 32_768,
+        supportsImages: false,
+        supportsThinking: true,
+      },
+    ]);
+
+    assert.equal(configs.length, 2);
+    assert.deepEqual(configs[0].thinkingLevelMap, {
+      off: null,
+      minimal: null,
+      low: 'low',
+      medium: 'medium',
+      high: 'high',
+      xhigh: null,
+      max: 'max',
+    });
+    assert.deepEqual(configs[1].thinkingLevelMap, {
+      off: null,
+      minimal: null,
+      low: null,
+      medium: 'medium',
+      high: null,
+      xhigh: null,
+      max: null,
+    });
   });
 
   it('createRefreshModels uses peekCachedModels() with zero I/O when allowNetwork is false and returns [] when live catalog is empty', async () => {

@@ -37,7 +37,14 @@ import type {
   Usage,
 } from '@earendil-works/pi-ai';
 import type { LgsvrRuntime } from './runtime.ts';
-import { LgsvrError, redactSecrets } from './types.ts';
+import {
+  DEFAULT_CONTEXT_WINDOW,
+  DEFAULT_MAX_OUTPUT_TOKENS,
+  LgsvrError,
+  THINKING_LEVEL_ORDER,
+  isPlainRecord,
+  redactSecrets,
+} from './types.ts';
 import type {
   CascadeMediaItem,
   CatalogModel,
@@ -59,21 +66,11 @@ export const PROVIDER_BASE_URL = 'lgsvr://local';
 export const PROVIDER_API_KEY = 'local-lgsvr';
 export const LGSVR_TURN_PAYLOAD_BRAND = Symbol.for('pi-agy-lgsvr.turn-payload');
 
-const DEFAULT_CONTEXT_WINDOW = 1_000_000;
-const DEFAULT_MAX_OUTPUT_TOKENS = 65_536;
 const MIN_VALID_CONTEXT_WINDOW = 1_024;
 const INTERRUPTED_TOOL_RESULT_TEXT =
   'Tool execution was interrupted before a result was recorded.';
 
-const VALID_THINKING_LEVELS: readonly ThinkingLevel[] = [
-  'minimal',
-  'low',
-  'medium',
-  'high',
-  'xhigh',
-  'max',
-];
-const VALID_THINKING_LEVEL_SET: ReadonlySet<string> = new Set<string>(VALID_THINKING_LEVELS);
+const VALID_THINKING_LEVEL_SET: ReadonlySet<string> = new Set<string>(THINKING_LEVEL_ORDER);
 
 export interface LgsvrProviderModelConfig {
   id: string;
@@ -84,14 +81,6 @@ export interface LgsvrProviderModelConfig {
   cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
   contextWindow: number;
   maxTokens: number;
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    return false;
-  }
-  const proto: unknown = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
 }
 
 function createZeroUsage(): Usage {
@@ -153,22 +142,12 @@ function toInputSchema(parameters: unknown): Record<string, unknown> {
   }
 }
 
-function resolvePinnedThinkingLevelMap(
-  supportsThinking: boolean,
-  rawThinkingLevel: string | undefined,
-): ThinkingLevelMap | undefined {
-  if (!supportsThinking || typeof rawThinkingLevel !== 'string') {
+function resolveThinkingLevelMap(model: CatalogModel): ThinkingLevelMap | undefined {
+  if (!model.supportsThinking) {
     return undefined;
   }
-  const normalized = rawThinkingLevel
-    .trim()
-    .replace(/^thinking_level_/i, '')
-    .toLowerCase();
-  if (!VALID_THINKING_LEVEL_SET.has(normalized)) {
-    return undefined;
-  }
-  const tier = normalized as ThinkingLevel;
-  return {
+
+  const map: ThinkingLevelMap = {
     off: null,
     minimal: null,
     low: null,
@@ -176,13 +155,35 @@ function resolvePinnedThinkingLevelMap(
     high: null,
     xhigh: null,
     max: null,
-    [tier]: tier,
   };
+
+  if (model.effortVariants !== undefined) {
+    let hasVariant = false;
+    for (const tier of THINKING_LEVEL_ORDER) {
+      if (model.effortVariants[tier] !== undefined) {
+        map[tier] = tier;
+        hasVariant = true;
+      }
+    }
+    if (hasVariant) {
+      return map;
+    }
+  }
+
+  const normalized =
+    typeof model.thinkingLevel === 'string'
+      ? model.thinkingLevel.trim().replace(/^thinking_level_/i, '').toLowerCase()
+      : '';
+  const tier: ThinkingLevel = VALID_THINKING_LEVEL_SET.has(normalized)
+    ? (normalized as ThinkingLevel)
+    : 'medium';
+  map[tier] = tier;
+  return map;
 }
 
 /**
  * Maps live L0 `CatalogModel[]` entries to Pi 1.9.1 `LgsvrProviderModelConfig[]`
- * with wire-honest `thinkingLevelMap` pinning (Spec §3.8.A).
+ * with multi-tier or wire-honest pinned `thinkingLevelMap` (Spec §2.6, §3.8.A).
  */
 export function toProviderModelConfigs(
   models: readonly CatalogModel[],
@@ -203,7 +204,7 @@ export function toProviderModelConfigs(
     );
 
     const reasoning = Boolean(model.supportsThinking);
-    const thinkingLevelMap = resolvePinnedThinkingLevelMap(reasoning, model.thinkingLevel);
+    const thinkingLevelMap = resolveThinkingLevelMap(model);
 
     return {
       id: model.id,
