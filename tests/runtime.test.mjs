@@ -537,20 +537,20 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
     }
   });
 
-  it('3. executes non-blocking dynamic tool evolution via __pi_agy_call_tool + <harness_tool_update>, exhaustive consumeToolDelta, short-circuiting, and Step 1 embedding', async () => {
+  it('3. executes non-blocking dynamic tool evolution via call_tool + <harness_tool_update>, exhaustive consumeToolDelta, short-circuiting, and Step 1 embedding', async () => {
     const { runtime, fakes } = createTestRuntime();
     try {
       await runtime.listModels();
       const fake = fakes[0];
 
-      // 3a. Upfront validation rejects reserved '__pi_agy_call_tool' and circular inputSchema
+      // 3a. Upfront validation rejects reserved 'call_tool' and circular inputSchema
       await assert.rejects(
         collectTurn(
           runtime.runTurn({
             ephemeral: true,
             modelId: 'gemini-3-flash',
             systemPrompt: '',
-            tools: [{ name: '__pi_agy_call_tool', inputSchema: { type: 'object' } }],
+            tools: [{ name: 'call_tool', inputSchema: { type: 'object' } }],
             messages: [userMsg('bad tool')],
           }),
         ),
@@ -572,7 +572,7 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
         (err) => err instanceof LgsvrError && err.code === 'invalid_argument' && !err.retryable,
       );
 
-      // 3b. Idle Fast-Sync registers [TOOL_READ, __pi_agy_call_tool] via shallow RefreshMcpServers
+      // 3b. Idle Fast-Sync registers [TOOL_READ, call_tool] via full RefreshMcpServers (shallow: false)
       fake.enqueueScenario({ text: ['A1'] });
       const a1 = await collectTurn(
         runtime.runTurn({
@@ -588,11 +588,11 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
       assert.equal(fake.refreshCalls.length, 1);
       assert.deepEqual(
         { shallow: fake.refreshCalls[0].shallow, serverName: fake.refreshCalls[0].serverName },
-        { shallow: true, serverName: 'host' },
+        { shallow: false, serverName: 'host' },
       );
       assert.deepEqual(
         fake.mcpTools.map((t) => t.name),
-        ['read_file', '__pi_agy_call_tool'],
+        ['read_file', 'call_tool'],
       );
 
       // 3c. Park Session B so runtime is busy/parked (cannot call RefreshMcpServers)
@@ -615,32 +615,32 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
       const refreshBeforeBusy = fake.refreshCalls.length;
 
       // 3d. While Session B is parked, Session A evolves tools:
-      // - TOOL_READ schema updated (TOOL_READ_SCHEMA_V2) -> stale, route via __pi_agy_call_tool
-      // - TOOL_GREP added -> available via __pi_agy_call_tool
+      // - TOOL_READ schema updated (TOOL_READ_SCHEMA_V2) -> stale, route via call_tool
+      // - TOOL_GREP added -> available via call_tool
       // Model also invokes:
       //   1) forbidden direct tool 'write_file' (short-circuited!)
-      //   2) malformed __pi_agy_call_tool with non-object arguments (short-circuited!)
-      //   3) valid __pi_agy_call_tool targeting 'grep_search' (parked & unwrapped!)
+      //   2) malformed call_tool with non-object arguments (short-circuited!)
+      //   3) valid call_tool targeting 'grep_search' (parked & unwrapped!)
       fake.enqueueScenario({
         toolBatches: [
           [
             { id: 'tc-forbid', name: 'write_file', args: { path: 'x', content: 'y' } },
             {
               id: 'tc-malformed',
-              name: '__pi_agy_call_tool',
+              name: 'call_tool',
               args: { name: 'grep_search', arguments: 'not-an-object' },
             },
             {
               id: 'tc-grep-1',
-              name: '__pi_agy_call_tool',
+              name: 'call_tool',
               args: { name: 'grep_search', arguments: { pattern: 'needle' } },
             },
           ],
-          // Second round after Step 1 resume: model invokes read_file via __pi_agy_call_tool
+          // Second round after Step 1 resume: model invokes read_file via call_tool
           [
             {
               id: 'tc-read-v2',
-              name: '__pi_agy_call_tool',
+              name: 'call_tool',
               args: { name: 'read_file', arguments: { path: 'found.ts', offset: 10 } },
             },
           ],
@@ -667,11 +667,11 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
         .at(-1);
       assert.match(
         sendU2.body.items[0].text,
-        /\[tool schema updated — direct read_file is stale; invoke via __pi_agy_call_tool/,
+        /\[tool schema updated — direct read_file is stale; invoke via call_tool/,
       );
       assert.match(
         sendU2.body.items[0].text,
-        /\[tool available via __pi_agy_call_tool — invoke __pi_agy_call_tool with \{"name":"grep_search"/,
+        /\[tool available via call_tool — invoke call_tool with \{"name":"grep_search"/,
       );
 
       // Only the valid grep_search call was parked & unwrapped; the 2 invalid calls were short-circuited!
@@ -956,7 +956,7 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
         (err) => err instanceof LgsvrError && err.code === 'internal',
       );
 
-      // Verify activeTurnCount rolled back to 0 AND McpBridge tools rolled back to [read_file, __pi_agy_call_tool]
+      // Verify activeTurnCount rolled back to 0 AND McpBridge tools rolled back to [read_file, call_tool]
       assert.equal(runtime.getStatus().activeTurnCount, 0);
       const toolsList = await postMcpRpc(capturedMcpUrl, capturedMcpToken, {
         jsonrpc: '2.0',
@@ -966,7 +966,7 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
       });
       assert.deepEqual(
         toolsList.jsonrpc.result.tools.map((t) => t.name),
-        ['read_file', '__pi_agy_call_tool'],
+        ['read_file', 'call_tool'],
       );
     } finally {
       await runtime.dispose();
@@ -1045,7 +1045,7 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
       assert.equal((sentText.match(/<\/conversation_history>/gi) ?? []).length, 1);
       assert.equal((sentText.match(/<system_update>/gi) ?? []).length, 1);
       assert.equal((sentText.match(/<\/system_update>/gi) ?? []).length, 1);
-      assert.match(sentText, /__pi_agy_call_tool/);
+      assert.match(sentText, /\bcall_tool\b/);
     } finally {
       await runtime.dispose();
     }
@@ -2556,10 +2556,10 @@ int main(void) {
         await new Promise((r) => setTimeout(r, 10));
       }
       assert.equal(fake2.refreshCalls.length, 1);
-      assert.equal(fake2.refreshCalls[0].shallow, true);
+      assert.equal(fake2.refreshCalls[0].shallow, false);
       assert.deepEqual(
         fake2.mcpTools.map((t) => t.name),
-        ['read_file', 'write_file', '__pi_agy_call_tool'],
+        ['read_file', 'write_file', 'call_tool'],
       );
 
       // Let Session B complete and unwind genA — stale gen0 lease must not corrupt activeTurnCount!
@@ -3765,6 +3765,164 @@ int main(void) {
         delete process.env['PI_AGY_LGSVR_QUOTA_DISPLAY'];
       }
       rmSync(quotaHome, { recursive: true, force: true });
+    }
+  });
+
+  it('22. holds activeTurnCount > 0 until cancel() completes in Step 3-6 and Step 1 teardown', async () => {
+    const fakes = [];
+    let proxyServer = null;
+    let holdCancel = false;
+    let onCancelArrived = null;
+    let releaseCancel = null;
+
+    const runtime = new LgsvrRuntime(
+      { microSettleMs: 10, sseKeepaliveMs: 5_000 },
+      {
+        async startServer(mcpUrl, mcpToken) {
+          const fake = await createFakeLgsvr({ mcpUrl, mcpToken });
+          fakes.push(fake);
+          const targetUrl = new URL(fake.baseUrl);
+
+          const srv = (await import('node:http')).createServer((req, res) => {
+            const forward = () => {
+              const upstream = httpRequest(
+                {
+                  hostname: targetUrl.hostname,
+                  port: Number(targetUrl.port),
+                  path: req.url,
+                  method: req.method,
+                  headers: req.headers,
+                },
+                (upRes) => {
+                  res.writeHead(upRes.statusCode ?? 500, upRes.headers);
+                  upRes.pipe(res);
+                },
+              );
+              req.pipe(upstream);
+            };
+
+            if (holdCancel && (req.url ?? '').endsWith('/CancelCascadeInvocation')) {
+              holdCancel = false;
+              const gate = new Promise((r) => {
+                releaseCancel = r;
+              });
+              onCancelArrived?.();
+              void gate.then(forward);
+              return;
+            }
+            forward();
+          });
+
+          await new Promise((resolvePromise) => srv.listen(0, '127.0.0.1', resolvePromise));
+          proxyServer = srv;
+          const proxyPort = srv.address().port;
+          const handle = fake.toServerHandle();
+          return {
+            ...handle,
+            baseUrl: `http://127.0.0.1:${proxyPort}`,
+            async dispose() {
+              await handle.dispose();
+            },
+          };
+        },
+      },
+    );
+
+    try {
+      await runtime.listModels();
+      const fake = fakes[0];
+
+      // 22a. Step 3-6 finally: break out of generator mid-turn while CancelCascadeInvocation is held pending
+      const cancelArrived1 = new Promise((r) => {
+        onCancelArrived = r;
+      });
+      holdCancel = true;
+      fake.enqueueScenario({
+        delayMs: 80,
+        text: ['chunk-1', 'chunk-2', 'chunk-3'],
+      });
+      const turn1Promise = (async () => {
+        for await (const ev of runtime.runTurn({
+          sessionId: 'sess-hold-lease-36',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys',
+          tools: [TOOL_READ],
+          messages: [userMsg('start slow turn')],
+        })) {
+          if (ev.type === 'text_delta') {
+            break;
+          }
+        }
+      })();
+
+      await cancelArrived1;
+      assert.ok(
+        runtime.getStatus().activeTurnCount > 0,
+        'activeTurnCount must remain > 0 while Step 3-6 cancel() is pending',
+      );
+      releaseCancel();
+      await turn1Promise;
+      assert.equal(runtime.getStatus().activeTurnCount, 0);
+
+      // 22b. Step 1 finally: park on tool_use, then break out during Step 1 resume while cancel() is held
+      fake.enqueueScenario({
+        toolBatches: [[{ id: 'tc-hold-1', name: 'read_file', args: { path: 'a.txt' } }]],
+        delayMs: 80,
+        postToolText: ['post-1', 'post-2', 'post-3'],
+      });
+      const parked = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-hold-lease-1',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys',
+          tools: [TOOL_READ],
+          messages: [userMsg('call tool')],
+        }),
+      );
+      assert.equal(parked.toolCalls.length, 1);
+
+      const cancelArrived2 = new Promise((r) => {
+        onCancelArrived = r;
+      });
+      holdCancel = true;
+      const turn2Promise = (async () => {
+        for await (const ev of runtime.runTurn({
+          sessionId: 'sess-hold-lease-1',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys',
+          tools: [TOOL_READ],
+          messages: [
+            userMsg('call tool'),
+            assistantMsg('', '', [
+              { id: 'tc-hold-1', name: 'read_file', arguments: { path: 'a.txt' } },
+            ]),
+            toolResultMsg('tc-hold-1', 'read_file', 'file contents', false),
+          ],
+        })) {
+          if (ev.type === 'text_delta') {
+            break;
+          }
+        }
+      })();
+
+      await cancelArrived2;
+      assert.ok(
+        runtime.getStatus().activeTurnCount > 0,
+        'activeTurnCount must remain > 0 while Step 1 cancel() is pending',
+      );
+      releaseCancel();
+      await turn2Promise;
+      assert.equal(runtime.getStatus().activeTurnCount, 0);
+    } finally {
+      releaseCancel?.();
+      await runtime.dispose();
+      if (proxyServer) {
+        proxyServer.closeAllConnections?.();
+        await new Promise((r) => proxyServer.close(() => r()));
+      }
     }
   });
 });

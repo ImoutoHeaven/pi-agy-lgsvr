@@ -1142,8 +1142,13 @@ export default function agyLgsvrExtension(
           }
 
           case 'models': {
-            const models = await runtime.listModels();
-            notify(ctx, formatModelsList(models), 'info');
+            const outcome = await runWithLoader(ctx, 'Loading models…', (signal) =>
+              runtime.listModels({ signal }),
+            );
+            if (outcome.canceled) {
+              return;
+            }
+            notify(ctx, formatModelsList(outcome.value), 'info');
             return;
           }
 

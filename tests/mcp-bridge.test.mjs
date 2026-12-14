@@ -367,6 +367,7 @@ test('handles initialize, notifications/initialized, ping, server/discover, and 
     assert.equal(initExplicit.status, 200);
     const initExplicitBody = JSON.parse(initExplicit.text);
     assert.equal(initExplicitBody.result.protocolVersion, '2025-06-18');
+    assert.equal(initExplicitBody.result.serverInfo.name, 'host');
     assert.deepEqual(initExplicitBody.result.capabilities, { tools: {} });
 
     const initDefault = await postRpc(bridge, {
@@ -419,7 +420,7 @@ test('handles initialize, notifications/initialized, ping, server/discover, and 
       },
     ]);
     assert.equal(
-      listedTools.some((t) => t.name === '__pi_agy_call_tool'),
+      listedTools.some((t) => t.name === 'call_tool'),
       false,
     );
   } finally {

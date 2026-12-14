@@ -939,15 +939,20 @@ function validateAndRebindTurnRequest(
   }
 
   let reasoningEffort: string | undefined;
-  if ('reasoningEffort' in candidate && candidate['reasoningEffort'] !== undefined) {
-    if (typeof candidate['reasoningEffort'] !== 'string') {
-      throw new LgsvrError(
-        'invalid_argument',
-        'Invalid onPayload replacement: reasoningEffort must be a string',
-        { retryable: false },
-      );
+  if ('reasoningEffort' in candidate) {
+    if (candidate['reasoningEffort'] !== undefined) {
+      if (typeof candidate['reasoningEffort'] !== 'string') {
+        throw new LgsvrError(
+          'invalid_argument',
+          'Invalid onPayload replacement: reasoningEffort must be a string',
+          { retryable: false },
+        );
+      }
+      reasoningEffort =
+        candidate['reasoningEffort'].length > 0 ? candidate['reasoningEffort'] : undefined;
     }
-    reasoningEffort = candidate['reasoningEffort'].length > 0 ? candidate['reasoningEffort'] : undefined;
+  } else {
+    reasoningEffort = original.reasoningEffort;
   }
 
   const tools = parseValidatedTools(candidate['tools']);
@@ -1156,14 +1161,16 @@ export function createStreamSimple(
           }
         }
 
+        let emittedStart = false;
         if (!options?.signal?.aborted) {
           if (options?.onResponse) {
             await options.onResponse({ status: 200, headers: {} }, model);
           }
-          stream.push({ type: 'start', partial });
+          if (!options?.signal?.aborted) {
+            stream.push({ type: 'start', partial });
+            emittedStart = true;
+          }
         }
-
-        let emittedStart = !options?.signal?.aborted;
         iterator = runtime.runTurn(turnRequest)[Symbol.asyncIterator]();
 
         while (true) {

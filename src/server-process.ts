@@ -149,7 +149,7 @@ function resolveCandidateIsolatedHome(
 
   return {
     resolvedHome: resolve(
-      join(resolveHomeDir(baseEnv, hasCustomEnv), '.pi', 'agent', 'antigravity-lgsvr'),
+      join(resolveHomeDir(baseEnv, hasCustomEnv), '.cache', 'antigravity-lgsvr'),
     ),
     explicitIsolatedHome: false,
   };
@@ -573,7 +573,7 @@ function acquireOwnerLockOrFallback(params: {
     }
   }
 
-  const ephemeralHome = mkdtempSync(join(realTmpRoot, 'pi-agy-lgsvr-home-'));
+  const ephemeralHome = mkdtempSync(join(realTmpRoot, 'agy-lgsvr-home-'));
   if (process.platform !== 'win32') {
     try {
       chmodSync(ephemeralHome, 0o700);
@@ -624,7 +624,7 @@ function prepareSpawnIsolation(params: {
 
   let perSpawnConfigDir: string | undefined;
   try {
-    perSpawnConfigDir = mkdtempSync(join(homeLock.geminiDir, 'pi-agy-lgsvr-cfg-'));
+    perSpawnConfigDir = mkdtempSync(join(homeLock.geminiDir, 'agy-lgsvr-cfg-'));
     assertSafeExistingDir(perSpawnConfigDir, 'per-spawn config directory');
     if (process.platform !== 'win32') {
       try {
@@ -714,7 +714,12 @@ function releaseHomeSync(setup: ReturnType<typeof acquireOwnerLockOrFallback>): 
       assertSafePathNoSymlinks(setup.ownedLockPath, 'owner lock');
       const lockSt = lstatSync(setup.ownedLockPath, { throwIfNoEntry: false });
       if (lockSt !== undefined && !lockSt.isSymbolicLink() && lockSt.isFile()) {
-        unlinkSync(setup.ownedLockPath);
+        if (unlinkWithWindowsRetry(setup.ownedLockPath, 'owner.lock') === 'busy') {
+          reportError(
+            'server: release owner lock',
+            new Error(`owner.lock remained busy after retries at ${setup.ownedLockPath}`),
+          );
+        }
       }
     } catch (err) {
       reportError('server: release owner lock', err);

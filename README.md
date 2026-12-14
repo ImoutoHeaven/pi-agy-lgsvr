@@ -4,26 +4,26 @@ Google Antigravity `language_server.exe` Cascade RPC provider extension (`antigr
 
 ## Overview & Architecture
 
-`pi-agy-lgsvr` drives Google Antigravity's official `language_server.exe` directly over local Connect-RPC HTTP (`exa.language_server_pb.LanguageServerService`) using the **Cascade RPC** path. Authentication (OS keyring via `--subclient_type hub --app_data_dir antigravity`), token refresh, and upstream model routing run inside the official binary while trajectories persist in an isolated `--gemini_dir` (`~/.pi/agent/antigravity-lgsvr` by default) and `mcp_config.json` runs in a per-spawn temporary `--config_dir`.
+`pi-agy-lgsvr` drives Google Antigravity's official `language_server.exe` directly over local Connect-RPC HTTP (`exa.language_server_pb.LanguageServerService`) using the **Cascade RPC** path. Authentication (OS keyring via `--subclient_type hub --app_data_dir antigravity`), token refresh, and upstream model routing run inside the official binary while trajectories persist in an isolated `--gemini_dir` (`~/.cache/antigravity-lgsvr` by default) and `mcp_config.json` runs in a per-spawn temporary `--config_dir`.
 
 ```text
-Pi Coding Agent
+Host Harness
   └── index.ts (L5: provider "antigravity-lgsvr", globalThis singleton, quota status pill & alerts, cache_warming_decision, /agy-lgsvr)
         └── src/pi-adapter.ts (L4: TranscriptContext <-> Runtime, wire-honest thinkingLevelMap, error formatting)
-              └── src/runtime.ts (L3: 16 concurrent sessions, __pi_agy_call_tool deltas, sessions.json, 6-step recovery)
+              └── src/runtime.ts (L3: 16 concurrent sessions, call_tool deltas, sessions.json, 6-step recovery)
                     ├── src/catalog.ts (L2: live GetAvailableModels catalog + 120s TTL quota cache)
                     ├── src/turn-coordinator.ts (L2: StreamAgentStateUpdates + dual watermarks + batch parking)
-                    ├── src/mcp-bridge.ts (L1: 127.0.0.1:0 Streamable HTTP/SSE per-cascade MCP bridge)
+                    ├── src/mcp-bridge.ts (L1: 127.0.0.1:0 Streamable HTTP/SSE per-cascade MCP bridge, server name "host")
                     ├── src/server-process.ts (L2: owner.lock + per-spawn --config_dir + GetAuthStatus readiness)
-                    │     └── src/doorstop.ts (L1: 17-mod C11 parity preflight & per-PID doorstop.log verification)
+                    │     └── src/doorstop.ts (L1: 18-mod C11 parity preflight & per-PID doorstop.log verification)
                     └── src/connect-client.ts (L1: node:http Connect-RPC unary JSON + 5-byte framed streaming)
                           └── src/types.ts (L0: domain types, wire DTOs, LgsvrError, redactSecrets, contracts)
 ```
 
 Core capabilities and invariants:
 - **Cascade RPC only**: Zero ACP stdio JSON-RPC, zero `agy -p` / `agy usage` CLI shelling, zero SQLite trajectory DB truncation, and zero log scraping.
-- **Doorstop-only production runtime**: Production execution requires `dbghelp.dll` and all 17 enabled `lgsvr-mods/*.json` (including `context-1m` for full 1M context retention alongside `no-builtin-tools`, `no-checkpoint`, and truncation/timeout removal mods) next to `language_server.exe`. Missing/disabled mods, symlinks, or `AGY_DOORSTOP_DISABLE=1` fail closed.
-- **Concurrent multi-session & subagent execution**: Supports up to 16 concurrent live sessions and parallel subagents on one shared `language_server.exe` (`globalThis` singleton across `/reload` and subagent lifecycles), routing dynamic mid-turn tool additions and schema updates through `<harness_tool_update>` and `__pi_agy_call_tool` without blocking sibling turns.
+- **Doorstop-only production runtime**: Production execution requires `dbghelp.dll` and all 18 enabled `lgsvr-mods/*.json` (including `context-1m` for full 1M context retention alongside `no-builtin-tools`, `no-default-prompt`, `no-checkpoint`, and truncation/timeout removal mods) next to `language_server.exe`. Missing/disabled mods, symlinks, or `AGY_DOORSTOP_DISABLE=1` fail closed.
+- **Concurrent multi-session & subagent execution**: Supports up to 16 concurrent live sessions and parallel subagents on one shared `language_server.exe` (`globalThis` singleton across `/reload` and subagent lifecycles), routing dynamic mid-turn tool additions and schema updates through `<harness_tool_update>` and `call_tool` without blocking sibling turns.
 - **Durable trajectory recovery & multimodal replay**: Persists a 256-session LRU index in `<isolatedHome>/sessions.json`, verifies trajectories lazily across restarts via `GetCascadeTrajectorySteps`, supports native `RevertToCascadeStep` and `ForkConversation`, and replays up to 32 historical images (20 MiB cap) on fallback/delta turns.
 - **Loopback & secret hygiene**: Local Connect-RPC and MCP HTTP/SSE servers bind strictly to `127.0.0.1`. `--csrf_token` flags, CSRF headers, MCP bearer tokens, `ya29.*` tokens, OAuth query parameters, and JSON-quoted credential fields are redacted across errors and diagnostics.
 
@@ -44,7 +44,7 @@ Full technical specification: [`docs/specs/pi-agy-lgsvr-mva.md`](docs/specs/pi-a
    npm run build:doorstop
    ```
 
-2. Stage `language_server.exe`, `dbghelp.dll`, and all 17 `lgsvr-mods/*.json` into `vendor/lgsvr/`:
+2. Stage `language_server.exe`, `dbghelp.dll`, and all 18 `lgsvr-mods/*.json` into `vendor/lgsvr/`:
 
    ```bash
    npm run pin:lgsvr -- --source "C:\path\to\language_server.exe"
@@ -58,10 +58,10 @@ Full technical specification: [`docs/specs/pi-agy-lgsvr-mva.md`](docs/specs/pi-a
 
 ## Configuration & Environment Variables
 
-- `PI_AGY_LGSVR_COMMAND`: Optional override path to a staged `language_server.exe` (defaults to `vendor/lgsvr/language_server.exe`). Its directory must contain non-symlink `dbghelp.dll` and all 17 enabled `lgsvr-mods/*.json`.
-- `PI_AGY_LGSVR_HOME`: Optional override path for the durable `--gemini_dir` directory holding trajectories, `sessions.json`, `quota-display.json`, and `owner.lock` (defaults to `~/.pi/agent/antigravity-lgsvr`). When a secondary concurrent `pi` process contends on a live `owner.lock`, it falls back automatically to persistent numbered slots (`<home>/slots/slot-1..8`) before using an ephemeral `--gemini_dir`.
+- `PI_AGY_LGSVR_COMMAND`: Optional override path to a staged `language_server.exe` (defaults to `vendor/lgsvr/language_server.exe`). Its directory must contain non-symlink `dbghelp.dll` and all 18 enabled `lgsvr-mods/*.json`.
+- `PI_AGY_LGSVR_HOME`: Optional override path for the durable `--gemini_dir` directory holding trajectories, `sessions.json`, `quota-display.json`, and `owner.lock` (defaults to `~/.cache/antigravity-lgsvr`). When a secondary concurrent host process contends on a live `owner.lock`, it falls back automatically to persistent numbered slots (`<home>/slots/slot-1..8`) before using an ephemeral `--gemini_dir`.
 - `PI_AGY_LGSVR_QUOTA_DISPLAY`: Optional override (`remaining` or `used`) for the quota display mode persisted in `quota-display.json`.
-- `AGY_DOORSTOP_LOG`: Managed automatically by `src/server-process.ts` (`AGY_DOORSTOP_LOG=1`) so post-launch preflight verifies incremental per-PID `[OK] <modName>` entries across all 17 mods in `lgsvr-mods/doorstop.log`.
+- `AGY_DOORSTOP_LOG`: Managed automatically by `src/server-process.ts` (`AGY_DOORSTOP_LOG=1`) so post-launch preflight verifies incremental per-PID `[OK] <modName>` entries across all 18 mods in `lgsvr-mods/doorstop.log`.
 - `AGY_DOORSTOP_DISABLE`: Setting `AGY_DOORSTOP_DISABLE=1` is rejected and fails closed (`doorstop_misconfigured`).
 
 ## Slash Commands (`/agy-lgsvr`)
@@ -70,7 +70,7 @@ Full technical specification: [`docs/specs/pi-agy-lgsvr-mva.md`](docs/specs/pi-a
 | --- | --- |
 | `/agy-lgsvr status` | Show runtime status, server/MCP URLs, active turn count, cached model count, and live/parked sessions (default when invoked with no arguments). |
 | `/agy-lgsvr quota [remaining\|used]` | Force-refresh live model quota (`force: true`) and reset times, persist the display mode to `quota-display.json` (`PI_AGY_LGSVR_QUOTA_DISPLAY` overrides), and update the `AGY XX%` status pill (with proactive `<= 20%` warning and `<= 5%` error alerts). |
-| `/agy-lgsvr refresh` | Force-refresh the live model catalog from `language_server.exe` and update registered Pi models immediately. |
+| `/agy-lgsvr refresh` | Force-refresh the live model catalog from `language_server.exe` and update registered host models immediately. |
 | `/agy-lgsvr models` | List available models with context windows, max output tokens, and image/reasoning capabilities. |
 | `/agy-lgsvr reset [sessionId]` | Delete and reset a specific Cascade session, or all live/persisted sessions if `sessionId` is omitted. |
 | `/agy-lgsvr help` | Show command usage. |
@@ -83,7 +83,7 @@ All automated checks run **100% offline** against local fakes and ephemeral `127
 # TypeScript 7 strict type check (erasableSyntaxOnly + verbatimModuleSyntax)
 npm run check
 
-# C11 doorstop loader unit tests + 17-mod validation (MinGW-w64)
+# C11 doorstop loader unit tests + 18-mod validation (MinGW-w64)
 npm run test:doorstop
 
 # Full offline Connect-RPC, MCP, Runtime, Adapter, and Extension E2E test suite

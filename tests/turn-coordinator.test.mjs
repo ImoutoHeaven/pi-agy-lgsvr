@@ -2533,4 +2533,90 @@ describe('TurnCoordinator (L2)', () => {
     assert.equal(errEvent?.error.message, 'provider stopped with: malformed_response');
     assert.equal(errEvent?.error.retryable, true);
   });
+
+  it('falls back to modifiedResponse when plannerResponse.response is empty string', async () => {
+    const steps = [
+      {
+        type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+        status: 'CORTEX_STEP_STATUS_DONE',
+        plannerResponse: {
+          response: '',
+          modifiedResponse: 'hello',
+          stopReason: 'STOP_REASON_STOP_PATTERN',
+        },
+      },
+    ];
+    const stub = createStubClient({
+      steps,
+      async getCascadeTrajectoryGeneratorMetadata() {
+        return { generatorMetadata: [] };
+      },
+    });
+    const coord = new TurnCoordinator({
+      client: stub.client,
+      cascadeId: 'cascade-empty-response-fallback',
+      baselineStepCount: 0,
+      baselineMetaCount: 0,
+    });
+    const p = collectEvents(
+      coord.start({
+        items: [{ text: 'hi' }],
+        modelEnum: 'MODEL_PLACEHOLDER_M18',
+      }),
+    );
+    await stub.streamStarted;
+    await new Promise((r) => setTimeout(r, 10));
+    stub.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: { indices: [0], steps, totalLength: 1 },
+        },
+      },
+    });
+    stub.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_IDLE' } });
+
+    const events = await p;
+    const text = events
+      .filter((e) => e.type === 'text_delta')
+      .map((e) => e.delta)
+      .join('');
+    assert.equal(text, 'hello');
+    assert.equal(events.at(-1)?.type, 'done');
+  });
+
+  it('deduplicates CancelCascadeInvocation when cancel() runs after inactivity timeout', async () => {
+    let cancelCalls = 0;
+    const stub = createStubClient({
+      async cancelCascadeInvocation() {
+        cancelCalls += 1;
+        await new Promise((r) => setTimeout(r, 20));
+        return {};
+      },
+    });
+    const coord = new TurnCoordinator({
+      client: stub.client,
+      cascadeId: 'cascade-inactivity-dedup',
+      baselineStepCount: 0,
+      baselineMetaCount: 0,
+      inactivityTimeoutMs: 40,
+    });
+
+    const p = collectEvents(
+      coord.start({
+        items: [{ text: 'stall' }],
+        modelEnum: 'MODEL_PLACEHOLDER_M18',
+      }),
+    );
+    await stub.streamStarted;
+
+    const events = await p;
+    const errEvent = events.at(-1);
+    assert.equal(errEvent?.type, 'error');
+    assert.equal(errEvent?.error.code, 'unavailable');
+
+    // Calling cancel() in finally must reuse the in-flight cancel promise, not send a second RPC
+    await coord.cancel();
+    assert.equal(cancelCalls, 1);
+  });
 });

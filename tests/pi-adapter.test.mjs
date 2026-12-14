@@ -1222,4 +1222,81 @@ describe('L4 Pi 1.9.1 Adapter Unit & E2E Suite (100% offline)', () => {
       }
     }
   });
+
+  it('preserves original reasoningEffort when onPayload replacement omits reasoningEffort, and suppresses start event when aborted during onResponse', async () => {
+    let fake;
+    const runtime = new LgsvrRuntime(
+      { microSettleMs: 10 },
+      {
+        async startServer(mcpUrl, mcpToken) {
+          fake = await createFakeLgsvr({ mcpUrl, mcpToken });
+          return fake.toServerHandle();
+        },
+      },
+    );
+
+    try {
+      await runtime.listModels();
+
+      const seenTurnRequests = [];
+      const origRunTurn = runtime.runTurn.bind(runtime);
+      runtime.runTurn = function wrappedRunTurn(req) {
+        seenTurnRequests.push(req);
+        return origRunTurn(req);
+      };
+
+      const streamSimple = createStreamSimple(runtime);
+
+      // 1. onPayload replacement omits reasoningEffort -> original 'high' must be preserved!
+      fake.enqueueScenario({ text: ['high effort reply'] });
+      const s1 = streamSimple(
+        makeModel('claude-opus-5-5-high', { reasoning: true }),
+        normalizeContext({
+          messages: [{ role: 'user', content: 'Use high effort', timestamp: 4000 }],
+        }),
+        {
+          reasoning: 'high',
+          onPayload(payload) {
+            const { reasoningEffort: _omitted, ...rest } = payload;
+            return rest;
+          },
+        },
+      );
+      const msg1 = await s1.result();
+      assert.equal(msg1.stopReason, 'stop');
+      assert.equal(seenTurnRequests[0]?.reasoningEffort, 'high');
+
+      // 2. Abort during onResponse -> must NOT push 'start' event and must end as 'aborted'
+      const ac = new AbortController();
+      fake.enqueueScenario({ text: ['should not stream'] });
+      const s2 = streamSimple(
+        makeModel('claude-opus-5-5-high', { reasoning: true }),
+        normalizeContext({
+          messages: [{ role: 'user', content: 'Abort in onResponse', timestamp: 4001 }],
+        }),
+        {
+          signal: ac.signal,
+          async onResponse() {
+            ac.abort(new Error('aborted inside onResponse'));
+          },
+        },
+      );
+      const seenEventTypes = [];
+      for await (const ev of s2) {
+        seenEventTypes.push(ev.type);
+      }
+      const msg2 = await s2.result();
+      assert.equal(msg2.stopReason, 'aborted');
+      assert.equal(
+        seenEventTypes.includes('start'),
+        false,
+        'must not emit start event when signal aborts during onResponse',
+      );
+    } finally {
+      await runtime.dispose();
+      if (fake) {
+        await fake.close();
+      }
+    }
+  });
 });

@@ -2139,15 +2139,18 @@ describe('L5 Pi Coding Agent Extension Lifecycle & /agy-lgsvr Suite (100% offlin
 
       await mockPi.commands.get('agy-lgsvr').handler('quota', makeUiCommandCtx(false));
       await mockPi.commands.get('agy-lgsvr').handler('refresh', makeUiCommandCtx(false));
-      assert.equal(customCallCount, 2);
-      assert.equal(notifications.length, 2);
+      await mockPi.commands.get('agy-lgsvr').handler('models', makeUiCommandCtx(false));
+      assert.equal(customCallCount, 3);
+      assert.equal(notifications.length, 3);
       assert.equal(notifications[0].type, 'info');
       assert.equal(notifications[1].type, 'info');
+      assert.equal(notifications[2].type, 'info');
 
       // Canceling via BorderedLoader onAbort exits silently without error notification
       await mockPi.commands.get('agy-lgsvr').handler('quota', makeUiCommandCtx(true));
-      assert.equal(customCallCount, 3);
-      assert.equal(notifications.length, 2);
+      await mockPi.commands.get('agy-lgsvr').handler('models', makeUiCommandCtx(true));
+      assert.equal(customCallCount, 5);
+      assert.equal(notifications.length, 3);
     } finally {
       await mockPi.emit('session_shutdown', { type: 'session_shutdown', reason: 'quit' });
       if (fake) {

@@ -2,7 +2,7 @@
 
 /**
  * L3 Multi-session Cascade runtime, per-session concurrency locks, dynamic
- * `__pi_agy_call_tool` + `<harness_tool_update>` tool routing, Cascade XML
+ * `call_tool` + `<harness_tool_update>` tool routing, Cascade XML
  * framing, durable `sessions.json` persistence, and 6-step pure-RPC recovery
  * (Spec §3.6, §3.7).
  *
@@ -86,7 +86,7 @@ const RENAME_MAX_RETRIES = 3;
 const MAX_REPLAY_IMAGES = 32;
 const MAX_REPLAY_IMAGE_BYTES = 20 * 1024 * 1024;
 
-const SYNTHETIC_CALL_TOOL_NAME = '__pi_agy_call_tool';
+const SYNTHETIC_CALL_TOOL_NAME = 'call_tool';
 
 const SYNTHETIC_CALL_TOOL_DEF: PiToolDef = {
   name: SYNTHETIC_CALL_TOOL_NAME,
@@ -108,8 +108,7 @@ const SYNTHETIC_CALL_TOOL_DEF: PiToolDef = {
 const CONTINUE_PROMPT =
   'Continue exactly where your previous output stopped. Do not repeat any earlier text.';
 
-const CALL_TOOL_ROUTING_INSTRUCTION =
-  'If a tool listed in <harness_tool_update> is absent from your direct tool declarations or marked stale, invoke it via __pi_agy_call_tool with {"name": "<tool_name>", "arguments": { ... }}. Entries inside the conversation_history block are past records only; never imitate their bracketed syntax—use __pi_agy_call_tool for any new tool call.';
+const CALL_TOOL_ROUTING_INSTRUCTION = `If a tool listed in <harness_tool_update> is absent from your direct tool declarations or marked stale, invoke it via ${SYNTHETIC_CALL_TOOL_NAME} with {"name": "<tool_name>", "arguments": { ... }}. Entries inside the conversation_history block are past records only; never imitate their bracketed syntax—use ${SYNTHETIC_CALL_TOOL_NAME} for any new tool call.`;
 
 const BOUNDARY_TAG_RE =
   /<(\/?(?:conversation_history|system_instructions|system_update|harness_tool_update|user_steer)\b)/gi;
@@ -388,11 +387,11 @@ function consumeToolDelta(
       });
       if (!session.advertisedToolDigests.has(tool.name)) {
         lines.push(
-          `[tool available via __pi_agy_call_tool — invoke __pi_agy_call_tool with {"name":"${tool.name}","arguments":{...}}]: ${payload}`,
+          `[tool available via ${SYNTHETIC_CALL_TOOL_NAME} — invoke ${SYNTHETIC_CALL_TOOL_NAME} with {"name":"${tool.name}","arguments":{...}}]: ${payload}`,
         );
       } else {
         lines.push(
-          `[tool schema updated — direct ${tool.name} is stale; invoke via __pi_agy_call_tool with {"name":"${tool.name}","arguments":{...}}]: ${payload}`,
+          `[tool schema updated — direct ${tool.name} is stale; invoke via ${SYNTHETIC_CALL_TOOL_NAME} with {"name":"${tool.name}","arguments":{...}}]: ${payload}`,
         );
       }
     }
@@ -437,7 +436,7 @@ function createCascadeMcpHandler(
           content: [
             {
               type: 'text',
-              text: 'Invalid __pi_agy_call_tool arguments: expected a JSON object.',
+              text: `Invalid ${SYNTHETIC_CALL_TOOL_NAME} arguments: expected a JSON object.`,
             },
           ],
           isError: true,
@@ -457,7 +456,7 @@ function createCascadeMcpHandler(
           content: [
             {
               type: 'text',
-              text: 'Invalid __pi_agy_call_tool invocation: "name" must name a valid target tool.',
+              text: `Invalid ${SYNTHETIC_CALL_TOOL_NAME} invocation: "name" must name a valid target tool.`,
             },
           ],
           isError: true,
@@ -470,7 +469,7 @@ function createCascadeMcpHandler(
           content: [
             {
               type: 'text',
-              text: `Invalid __pi_agy_call_tool "arguments" for tool "${targetName}": expected a JSON object.`,
+              text: `Invalid ${SYNTHETIC_CALL_TOOL_NAME} "arguments" for tool "${targetName}": expected a JSON object.`,
             },
           ],
           isError: true,
@@ -1844,19 +1843,22 @@ export class LgsvrRuntime {
                 return;
               } finally {
                 if (!drainState.parkedForContinuation) {
-                  lease.releaseActive();
-                  host.mcpBridge.unregisterCascadeHandler(existingSession.cascadeId);
-                  this.#parkedSessions.delete(existingSession.sessionId);
-                  if (
-                    existingSession.activeTurn === drainState.activeTurn ||
-                    existingSession.activeTurn === expectedTurn
-                  ) {
-                    existingSession.activeTurn = null;
-                  }
-                  if (!drainState.outcome.settledDone) {
-                    existingSession.dirty = true;
-                    saveResidentIfCurrent(existingSession);
-                    await drainState.activeTurn.cancel();
+                  try {
+                    host.mcpBridge.unregisterCascadeHandler(existingSession.cascadeId);
+                    this.#parkedSessions.delete(existingSession.sessionId);
+                    if (
+                      existingSession.activeTurn === drainState.activeTurn ||
+                      existingSession.activeTurn === expectedTurn
+                    ) {
+                      existingSession.activeTurn = null;
+                    }
+                    if (!drainState.outcome.settledDone) {
+                      existingSession.dirty = true;
+                      saveResidentIfCurrent(existingSession);
+                      await drainState.activeTurn.cancel();
+                    }
+                  } finally {
+                    lease.releaseActive();
                   }
                 }
               }
@@ -2372,37 +2374,39 @@ export class LgsvrRuntime {
         });
       } finally {
         if (!drainState.parkedForContinuation) {
-          lease.releaseActive();
-
-          const currentActiveTurn = drainState.activeTurn;
-          if (currentActiveTurn !== null) {
-            this.#activeEphemeralTurns.delete(currentActiveTurn);
-            host.mcpBridge.unregisterCascadeHandler(currentActiveTurn.cascadeId);
-          }
-
-          if (isPersistent && sessionForTurn !== null) {
-            this.#parkedSessions.delete(sessionForTurn.sessionId);
-            if (currentActiveTurn !== null && sessionForTurn.activeTurn === currentActiveTurn) {
-              sessionForTurn.activeTurn = null;
+          try {
+            const currentActiveTurn = drainState.activeTurn;
+            if (currentActiveTurn !== null) {
+              this.#activeEphemeralTurns.delete(currentActiveTurn);
+              host.mcpBridge.unregisterCascadeHandler(currentActiveTurn.cascadeId);
             }
-            if (!drainState.outcome.settledDone && sessionForTurn.cascadeId.length > 0) {
-              sessionForTurn.dirty = true;
-              saveResidentIfCurrent(sessionForTurn);
+
+            if (isPersistent && sessionForTurn !== null) {
+              this.#parkedSessions.delete(sessionForTurn.sessionId);
+              if (currentActiveTurn !== null && sessionForTurn.activeTurn === currentActiveTurn) {
+                sessionForTurn.activeTurn = null;
+              }
+              if (!drainState.outcome.settledDone && sessionForTurn.cascadeId.length > 0) {
+                sessionForTurn.dirty = true;
+                saveResidentIfCurrent(sessionForTurn);
+              }
             }
-          }
 
-          if (currentActiveTurn !== null && !drainState.outcome.settledDone) {
-            await currentActiveTurn.cancel();
-          }
+            if (currentActiveTurn !== null && !drainState.outcome.settledDone) {
+              await currentActiveTurn.cancel();
+            }
 
-          const deleteCid =
-            ephemeralCascadeId ??
-            (orphanedResetCascadeId ??
-              (isPersistent && !isEpochCurrent() ? targetCascadeId : null));
-          if (deleteCid !== null && this.#client !== null) {
-            await this.#client
-              .deleteCascadeTrajectory({ cascadeId: deleteCid })
-              .catch(reportDeleteFailure);
+            const deleteCid =
+              ephemeralCascadeId ??
+              (orphanedResetCascadeId ??
+                (isPersistent && !isEpochCurrent() ? targetCascadeId : null));
+            if (deleteCid !== null && this.#client !== null) {
+              await this.#client
+                .deleteCascadeTrajectory({ cascadeId: deleteCid })
+                .catch(reportDeleteFailure);
+            }
+          } finally {
+            lease.releaseActive();
           }
         }
       }
@@ -3017,7 +3021,7 @@ export class LgsvrRuntime {
             host.mcpBridge.setTools([...clonedTools, SYNTHETIC_CALL_TOOL_DEF]);
             try {
               await host.client.refreshMcpServers(
-                { shallow: true, serverName: 'host' },
+                { shallow: false, serverName: 'host' },
                 { signal },
               );
             } catch (err) {

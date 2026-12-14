@@ -1203,7 +1203,7 @@ export class TurnCoordinator implements ActiveTurnHandle {
       this.#pushEvent({ type: 'thinking_delta', delta });
     }
 
-    const rawText = pr.response ?? pr.modifiedResponse ?? '';
+    const rawText = pr.response || pr.modifiedResponse || '';
     const cleanedText = stripSystemMessageRegurgitation(
       rawText,
       isDone,
@@ -1514,7 +1514,9 @@ export class TurnCoordinator implements ActiveTurnHandle {
         { retryable: true },
       );
       this.#failTurn(stallErr);
-      void this.#bestEffortCancelRpc();
+      this.#canceled = true;
+      this.#cancelPromise ??= this.#bestEffortCancelRpc();
+      void this.#cancelPromise;
     }, this.#inactivityTimeoutMs);
   }
 

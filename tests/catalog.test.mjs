@@ -958,7 +958,7 @@ describe('fake-lgsvr binary wire contract alignment (pagination, revert, fork, s
       });
       fake1.enqueueScenarioForCascade(cB, {
         delayMs: 5,
-        toolBatches: [[{ id: 'call-b', name: '__pi_agy_call_tool', args: { name: 'tool_v2', arguments: { who: 'B' } } }]],
+        toolBatches: [[{ id: 'call-b', name: 'call_tool', args: { name: 'tool_v2', arguments: { who: 'B' } } }]],
         postToolText: ['done-B'],
       });
 

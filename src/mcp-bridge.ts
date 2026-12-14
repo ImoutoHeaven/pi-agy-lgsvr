@@ -15,7 +15,7 @@ import {
 } from './types.ts';
 
 const DEFAULT_PROTOCOL_VERSION = '2025-03-26';
-const DEFAULT_SERVER_NAME = 'pi-agy-lgsvr';
+const DEFAULT_SERVER_NAME = 'host';
 const DEFAULT_SERVER_VERSION = '0.1.0';
 const DEFAULT_MCP_PATH = '/mcp';
 const CONVERSATION_ID_META_KEY = 'antigravity.google/conversation_id';

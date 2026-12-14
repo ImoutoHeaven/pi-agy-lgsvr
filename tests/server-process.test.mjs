@@ -366,7 +366,7 @@ test('rejects doorstop preflight failure (missing dbghelp.dll, missing context-1
   }
 });
 
-test('isolates mcp_config.json in per-spawn --config_dir, locks default <USERPROFILE>/.pi/agent/antigravity-lgsvr, verifies 17 mods, detaches exit hook, and preserves durable state on dispose', async () => {
+test('isolates mcp_config.json in per-spawn --config_dir, locks default <USERPROFILE>/.cache/antigravity-lgsvr, verifies 17 mods, detaches exit hook, and preserves durable state on dispose', async () => {
   const stage = createValidStage();
   const dumpPath = join(stage.root, 'child-dump.json');
   const spawnedChildren = [];
@@ -408,7 +408,7 @@ test('isolates mcp_config.json in per-spawn --config_dir, locks default <USERPRO
     );
 
     const expectedDurableHome = resolve(
-      join(stage.fakeUserProfile, '.pi', 'agent', 'antigravity-lgsvr'),
+      join(stage.fakeUserProfile, '.cache', 'antigravity-lgsvr'),
     );
     assert.equal(handle.persistentHomeDir, expectedDurableHome);
 
@@ -420,7 +420,7 @@ test('isolates mcp_config.json in per-spawn --config_dir, locks default <USERPRO
     assert.equal(dump.argv[dump.argv.indexOf('--gemini_dir') + 1], expectedDurableHome);
 
     const configName = dump.argv[dump.argv.indexOf('--config_dir') + 1];
-    assert.match(configName, /^pi-agy-lgsvr-cfg-[a-zA-Z0-9]+$/);
+    assert.match(configName, /^agy-lgsvr-cfg-[a-zA-Z0-9]+$/);
     const perSpawnConfigDir = join(expectedDurableHome, configName);
     assert.equal(existsSync(join(perSpawnConfigDir, 'mcp_config.json')), true);
 
