@@ -331,6 +331,15 @@ export interface CascadeMediaItem {
   inlineData: string;
 }
 
+export interface CascadePromptSection {
+  title: string;
+  content: string;
+}
+
+export interface PromptSectionCustomizationConfig {
+  appendPromptSections: CascadePromptSection[];
+}
+
 export interface SendUserCascadeMessageRequest {
   cascadeId: string;
   items: Array<{ text: string }>;
@@ -340,6 +349,7 @@ export interface SendUserCascadeMessageRequest {
       requestedModel: {
         model: string;
       };
+      promptSectionCustomizationConfig?: PromptSectionCustomizationConfig;
     };
   };
   blocking: false;

@@ -39,6 +39,7 @@ import type {
 const SYSTEM_MESSAGE_MARKER = 'The following is a <SYSTEM_MESSAGE>';
 const SYSTEM_MESSAGE_CLOSE = '</SYSTEM_MESSAGE>';
 const MAX_SYSTEM_MESSAGE_HOLDBACK_BYTES = 8_192;
+const NATIVE_SYSTEM_PROMPT_SECTION_TITLE = 'acp_system_prompt';
 
 export type TurnCoordinatorClient = Pick<
   ConnectClient,
@@ -66,6 +67,7 @@ export interface StartTurnParams {
   items: Array<{ text: string }>;
   media?: CascadeMediaItem[];
   modelEnum: string;
+  systemPrompt?: string;
   signal?: AbortSignal;
 }
 
@@ -858,6 +860,18 @@ export class TurnCoordinator implements ActiveTurnHandle {
                 requestedModel: {
                   model: params.modelEnum,
                 },
+                ...(params.systemPrompt !== undefined && params.systemPrompt.trim().length > 0
+                  ? {
+                      promptSectionCustomizationConfig: {
+                        appendPromptSections: [
+                          {
+                            title: NATIVE_SYSTEM_PROMPT_SECTION_TITLE,
+                            content: params.systemPrompt,
+                          },
+                        ],
+                      },
+                    }
+                  : {}),
               },
             },
             blocking: false,

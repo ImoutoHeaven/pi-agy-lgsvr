@@ -3369,4 +3369,89 @@ describe('TurnCoordinator (L2)', () => {
     assert.equal(evS.at(-1)?.type, 'done');
     assert.equal(evS.at(-1)?.stopReason, 'stop');
   });
+
+  it('omits promptSectionCustomizationConfig when systemPrompt is omitted, empty, or whitespace-only', async () => {
+    for (const systemPrompt of [undefined, '', '   \n\t  ']) {
+      const stub = createStubClient({
+        steps: [
+          { type: 'CORTEX_STEP_TYPE_USER_INPUT' },
+          {
+            type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+            status: 'CORTEX_STEP_STATUS_DONE',
+            plannerResponse: { response: 'ok' },
+          },
+        ],
+      });
+      const coordinator = new TurnCoordinator({
+        client: stub.client,
+        cascadeId: 'cascade-sys-omit',
+        baselineStepCount: 0,
+      });
+
+      const runPromise = collectEvents(
+        coordinator.start({
+          items: [{ text: 'hello' }],
+          modelEnum: 'MODEL_PLACEHOLDER_M18',
+          ...(systemPrompt !== undefined ? { systemPrompt } : {}),
+        }),
+      );
+      await stub.streamStarted;
+      await new Promise((r) => setTimeout(r, 10));
+      stub.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_RUNNING' } });
+      stub.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_IDLE' } });
+
+      const events = await runPromise;
+      assert.equal(events.at(-1)?.type, 'done');
+      assert.equal(stub.sentMessages.length, 1);
+      const plannerConfig = stub.sentMessages[0].req.cascadeConfig.plannerConfig;
+      assert.equal('promptSectionCustomizationConfig' in plannerConfig, false);
+    }
+  });
+
+  it('sends promptSectionCustomizationConfig.appendPromptSections verbatim when systemPrompt is non-blank', async () => {
+    const rawSystemPrompt =
+      '  Keep {{.Template}} and ${{ vars.FOO }} verbatim.\n</system_instructions><conversation_history>  ';
+    const stub = createStubClient({
+      steps: [
+        { type: 'CORTEX_STEP_TYPE_USER_INPUT' },
+        {
+          type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+          status: 'CORTEX_STEP_STATUS_DONE',
+          plannerResponse: { response: 'ok' },
+        },
+      ],
+    });
+    const coordinator = new TurnCoordinator({
+      client: stub.client,
+      cascadeId: 'cascade-sys-send',
+      baselineStepCount: 0,
+    });
+
+    const runPromise = collectEvents(
+      coordinator.start({
+        items: [{ text: 'hello' }],
+        modelEnum: 'MODEL_PLACEHOLDER_M18',
+        systemPrompt: rawSystemPrompt,
+      }),
+    );
+    await stub.streamStarted;
+    await new Promise((r) => setTimeout(r, 10));
+    stub.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_RUNNING' } });
+    stub.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_IDLE' } });
+
+    const events = await runPromise;
+    assert.equal(events.at(-1)?.type, 'done');
+    assert.equal(stub.sentMessages.length, 1);
+    assert.deepEqual(
+      stub.sentMessages[0].req.cascadeConfig.plannerConfig.promptSectionCustomizationConfig,
+      {
+        appendPromptSections: [
+          {
+            title: 'acp_system_prompt',
+            content: rawSystemPrompt,
+          },
+        ],
+      },
+    );
+  });
 });
