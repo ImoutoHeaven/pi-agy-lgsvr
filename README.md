@@ -44,13 +44,15 @@ Full technical specification: [`docs/specs/pi-agy-lgsvr-mva.md`](docs/specs/pi-a
    npm run build:doorstop
    ```
 
-2. Stage `language_server.exe`, `dbghelp.dll`, and all 19 `lgsvr-mods/*.json` into `vendor/lgsvr/`:
+2. Stage `language_server.exe`, `dbghelp.dll`, and all 19 `lgsvr-mods/*.json` into `vendor/lgsvr/` (auto-discovers the official installation when `--source` is omitted and verifies all 19 mods against the binary's Go pclntab and bytecode patterns):
 
    ```bash
+   npm run pin:lgsvr
+   # or specify an explicit binary path:
    npm run pin:lgsvr -- --source "C:\path\to\language_server.exe"
    ```
 
-3. Verify the pinned layout without modifying files:
+3. Verify the pinned layout and mod offset/pattern matches without modifying files:
 
    ```bash
    npm run pin:lgsvr -- --check
