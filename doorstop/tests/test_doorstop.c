@@ -541,6 +541,7 @@ static void test_parse_curated_mods_dir(const char *dir_utf8) {
 
     int count = 0;
     bool saw_context_1m = false;
+    bool saw_no_sonar_monitoring = false;
     bool saw_no_tool_output_truncation = false;
     do {
         if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
@@ -568,6 +569,9 @@ static void test_parse_curated_mods_dir(const char *dir_utf8) {
         if (strcmp(spec->name, "context-1m") == 0) {
             assert(spec->patch_count == 3);
             saw_context_1m = true;
+        } else if (strcmp(spec->name, "no-sonar-monitoring") == 0) {
+            assert(spec->patch_count == 3);
+            saw_no_sonar_monitoring = true;
         } else if (strcmp(spec->name, "no-tool-output-truncation") == 0) {
             assert(spec->patch_count == 4);
             saw_no_tool_output_truncation = true;
@@ -580,8 +584,9 @@ static void test_parse_curated_mods_dir(const char *dir_utf8) {
     HeapFree(GetProcessHeap(), 0, buf);
 
     assert(saw_context_1m);
+    assert(saw_no_sonar_monitoring);
     assert(saw_no_tool_output_truncation);
-    assert(count == 18);
+    assert(count == 19);
     printf("[PASS] test_parse_curated_mods_dir (%d mods parsed by C11 mod_parse_json)\n", count);
 }
 

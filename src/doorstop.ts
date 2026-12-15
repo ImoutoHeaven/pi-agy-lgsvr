@@ -558,7 +558,7 @@ function validateModJsonFile(filePath: string, expectedName?: RequiredModName): 
 
 /**
  * Validates `<modsDir>` against ancestor + leaf non-symlink checks and the full C11
- * `doorstop/src/mod_loader.c` schema contract across all 18 `REQUIRED_MOD_NAMES`.
+ * `doorstop/src/mod_loader.c` schema contract across all 19 `REQUIRED_MOD_NAMES`.
  * When `options?.exactSet === true`, rejects any extra `.json` files in `modsDir`.
  */
 export function assertDoorstopModsDir(
@@ -621,7 +621,7 @@ export function assertDoorstopModsDir(
  * Performs fail-closed preflight verification of the staged doorstop directory:
  * - Rejects `AGY_DOORSTOP_DISABLE=1`
  * - Verifies ancestor + leaf non-symlink integrity on `<binDir>` and `<binDir>/dbghelp.dll` (`MZ` header)
- * - Delegates `<binDir>/lgsvr-mods` validation to `assertDoorstopModsDir` (all 18 required mods)
+ * - Delegates `<binDir>/lgsvr-mods` validation to `assertDoorstopModsDir` (all 19 required mods)
  * - Rejects symlink `<binDir>/lgsvr-mods/doorstop.log` if present, returning its current
  *   byte size as `logStartOffset` (or `0` when absent)
  */
@@ -733,7 +733,7 @@ function readBytesFromOffset(filePath: string, offset: number, length: number): 
 }
 
 /**
- * Verifies post-launch that `doorstop.log` recorded `[OK] <modName>` for all 18
+ * Verifies post-launch that `doorstop.log` recorded `[OK] <modName>` for all 19
  * required mods and zero `[ERROR]` lines for `childPid` strictly within the
  * incremental bytes written after `logStartOffset`.
  */

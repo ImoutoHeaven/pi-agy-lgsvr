@@ -34,8 +34,9 @@ describe('L0 types & shared helpers', () => {
     assert.equal(DEFAULT_CONTEXT_WINDOW, 1_000_000);
     assert.equal(DEFAULT_MAX_OUTPUT_TOKENS, 65_536);
     assert.deepEqual(THINKING_LEVEL_ORDER, ['minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
-    assert.equal(REQUIRED_MOD_NAMES.length, 18);
+    assert.equal(REQUIRED_MOD_NAMES.length, 19);
     assert.ok(REQUIRED_MOD_NAMES.includes('no-default-prompt'));
+    assert.ok(REQUIRED_MOD_NAMES.includes('no-sonar-monitoring'));
     assert.deepEqual([...REQUIRED_MOD_NAMES], [...REQUIRED_MOD_NAMES].sort());
     assert.equal(DEFAULT_CONFIG.longDecodeContinuations, 3);
     assert.equal(DEFAULT_CONFIG.turnInactivityTimeoutMs, 300_000);

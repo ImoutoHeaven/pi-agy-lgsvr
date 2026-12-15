@@ -42,6 +42,23 @@ function verifyCuratedMods() {
     }
   }
 
+  const noSonar = JSON.parse(readFileSync(modFiles['no-sonar-monitoring'], 'utf8'))
+  if (!Array.isArray(noSonar.patches) || noSonar.patches.length !== 3) {
+    throw new Error(
+      `no-sonar-monitoring.json must contain exactly 3 verified patches, got ${noSonar.patches?.length}`,
+    )
+  }
+  const sonarSymbols = noSonar.patches.map((p) => p.symbol)
+  for (const requiredSuffix of [
+    '(*PreToolEvaluator).EvaluateToolCall',
+    '(*PostToolEvaluator).EvaluateToolResult',
+    '(*PostInvocationEvaluator).EvaluateFinalResponse',
+  ]) {
+    if (!sonarSymbols.some((s) => typeof s === 'string' && s.endsWith(requiredSuffix))) {
+      throw new Error(`no-sonar-monitoring.json missing required symbol suffix ${requiredSuffix}`)
+    }
+  }
+
   console.log(`[PASS] verify_curated_mods (${REQUIRED_MOD_NAMES.length} mods validated)`)
 }
 

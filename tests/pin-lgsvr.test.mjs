@@ -112,7 +112,7 @@ function makeWorkspace() {
   };
 }
 
-test('pins controlled 18-mod layout offline, verifies via --check (CLI & in-process), and prunes stale .json on re-pin', () => {
+test('pins controlled 19-mod layout offline, verifies via --check (CLI & in-process), and prunes stale .json on re-pin', () => {
   const ws = makeWorkspace();
   try {
     const destDir = join(ws.root, 'pinned');
@@ -123,15 +123,16 @@ test('pins controlled 18-mod layout offline, verifies via --check (CLI & in-proc
       [PIN_SCRIPT, '--source', ws.exeV1, '--dll', ws.dllV1, '--dest', destDir],
       { encoding: 'utf8', env: { ...process.env, AGY_DOORSTOP_DISABLE: '' } },
     );
-    assert.match(pinStdout, /lgsvr-mods \(18\/18\)/);
+    assert.match(pinStdout, /lgsvr-mods \(19\/19\)/);
     assert.match(pinStdout, /context-1m/);
     assert.match(pinStdout, /no-default-prompt/);
+    assert.match(pinStdout, /no-sonar-monitoring/);
 
     assert.equal(sha256File(join(destDir, 'language_server.exe')), sha256File(ws.exeV1));
     assert.equal(sha256File(join(destDir, 'dbghelp.dll')), sha256File(ws.dllV1));
 
     const modEntries = readdirSync(join(destDir, 'lgsvr-mods')).sort();
-    assert.equal(modEntries.length, 18);
+    assert.equal(modEntries.length, 19);
     assert.deepEqual(
       modEntries,
       REQUIRED_MOD_NAMES.map((name) => `${name}.json`),

@@ -142,7 +142,7 @@ export function getEnvCaseInsensitive(env: NodeJS.ProcessEnv, key: string): stri
 }
 
 // ---------------------------------------------------------------------------
-// Required Doorstop Mods (18 Cascade-Engine Mods, Spec §3.3)
+// Required Doorstop Mods (19 Cascade-Engine Mods, Spec §3.3)
 // ---------------------------------------------------------------------------
 
 export const REQUIRED_MOD_NAMES = [
@@ -159,6 +159,7 @@ export const REQUIRED_MOD_NAMES = [
   'no-restart-notice',
   'no-retry-notices',
   'no-settings-change',
+  'no-sonar-monitoring',
   'no-step-truncation',
   'no-tool-output-truncation',
   'no-tool-summary',

@@ -50,13 +50,14 @@ jobs:
           npm pack --dry-run
           npm pack --dry-run --json | node --input-type=module -e "
             import { readFileSync } from 'node:fs';
+            import { REQUIRED_MOD_NAMES } from './src/types.ts';
             const [pack] = JSON.parse(readFileSync(0, 'utf8'));
             const paths = new Set(pack.files.map((f) => f.path));
-            for (const req of ['package.json', 'LICENSE', 'README.md', 'index.ts', 'scripts/pin-lgsvr.mjs', 'lgsvr-mods/context-1m.json']) {
+            for (const req of ['package.json', 'LICENSE', 'README.md', 'index.ts', 'scripts/pin-lgsvr.mjs', ...REQUIRED_MOD_NAMES.map((m) => 'lgsvr-mods/' + m + '.json')]) {
               if (!paths.has(req)) throw new Error('Missing required tarball file: ' + req);
             }
             const modCount = [...paths].filter((p) => p.startsWith('lgsvr-mods/') && p.endsWith('.json')).length;
-            if (modCount !== 18) throw new Error('Expected 18 lgsvr-mods/*.json in tarball, got ' + modCount);
+            if (modCount !== REQUIRED_MOD_NAMES.length) throw new Error('Expected ' + REQUIRED_MOD_NAMES.length + ' lgsvr-mods/*.json in tarball, got ' + modCount);
             for (const p of paths) {
               if (/^(vendor|tests|docs|\\.github|doorstop\\/(build|tests))\\//.test(p)) {
                 throw new Error('Forbidden path leaked into tarball: ' + p);
@@ -147,13 +148,14 @@ jobs:
           npm pack --dry-run
           npm pack --dry-run --json | node --input-type=module -e "
             import { readFileSync } from 'node:fs';
+            import { REQUIRED_MOD_NAMES } from './src/types.ts';
             const [pack] = JSON.parse(readFileSync(0, 'utf8'));
             const paths = new Set(pack.files.map((f) => f.path));
-            for (const req of ['package.json', 'LICENSE', 'README.md', 'index.ts', 'scripts/pin-lgsvr.mjs', 'lgsvr-mods/context-1m.json']) {
+            for (const req of ['package.json', 'LICENSE', 'README.md', 'index.ts', 'scripts/pin-lgsvr.mjs', ...REQUIRED_MOD_NAMES.map((m) => 'lgsvr-mods/' + m + '.json')]) {
               if (!paths.has(req)) throw new Error('Missing required tarball file: ' + req);
             }
             const modCount = [...paths].filter((p) => p.startsWith('lgsvr-mods/') && p.endsWith('.json')).length;
-            if (modCount !== 18) throw new Error('Expected 18 lgsvr-mods/*.json in tarball, got ' + modCount);
+            if (modCount !== REQUIRED_MOD_NAMES.length) throw new Error('Expected ' + REQUIRED_MOD_NAMES.length + ' lgsvr-mods/*.json in tarball, got ' + modCount);
             for (const p of paths) {
               if (/^(vendor|tests|docs|\\.github|doorstop\\/(build|tests))\\//.test(p)) {
                 throw new Error('Forbidden path leaked into tarball: ' + p);

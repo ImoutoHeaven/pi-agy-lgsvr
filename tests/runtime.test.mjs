@@ -2038,7 +2038,7 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
       assert.equal(readFileSync(primarySessionsPath, 'utf8'), goldenJson);
 
       // 10b. Full production runtime (NO testHost) falling back to ephemeral --gemini_dir due to owner.lock contention:
-      // Build a tiny offline PE32+ wrapper exe + valid 18-mod doorstop layout delegating Connect-RPC to an in-process fake-lgsvr proxy!
+      // Build a tiny offline PE32+ wrapper exe + valid 19-mod doorstop layout delegating Connect-RPC to an in-process fake-lgsvr proxy!
       // Runs on win32 where PE32+ binaries and MinGW-w64 execute natively (including the Windows CI job).
       if (process.platform === 'win32') {
         const upstreamFake = await createFakeLgsvr({});
