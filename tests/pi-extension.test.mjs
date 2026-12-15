@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, it } from 'node:test';
+import { after, before, beforeEach, describe, it } from 'node:test';
 import { normalizeContext } from '@earendil-works/pi-ai';
 import { initTheme } from '@earendil-works/pi-coding-agent';
 import agyLgsvrExtension, { PROVIDER_API, PROVIDER_ID } from '../index.ts';
@@ -93,6 +93,34 @@ async function cleanupGlobalSingleton() {
 }
 
 describe('L5 Pi Coding Agent Extension Lifecycle & /agy-lgsvr Suite (100% offline)', () => {
+  let prevHomeEnv;
+  let suiteHomeDir;
+
+  before(() => {
+    prevHomeEnv = process.env.PI_AGY_LGSVR_HOME;
+    suiteHomeDir = mkdtempSync(join(realpathSync(tmpdir()), 'pi-agy-ext-home-'));
+    process.env.PI_AGY_LGSVR_HOME = suiteHomeDir;
+  });
+
+  beforeEach(() => {
+    if (suiteHomeDir) {
+      rmSync(join(suiteHomeDir, 'quota-display.json'), { force: true });
+      rmSync(join(suiteHomeDir, 'model-catalog.json'), { force: true });
+    }
+  });
+
+  after(async () => {
+    await cleanupGlobalSingleton();
+    if (prevHomeEnv === undefined) {
+      delete process.env.PI_AGY_LGSVR_HOME;
+    } else {
+      process.env.PI_AGY_LGSVR_HOME = prevHomeEnv;
+    }
+    if (suiteHomeDir) {
+      rmSync(suiteHomeDir, { recursive: true, force: true });
+    }
+  });
+
   it('enforces pure L5 DAG boundaries in index.ts', () => {
     const indexSource = readFileSync(new URL('../index.ts', import.meta.url), 'utf8');
     const importLines = indexSource

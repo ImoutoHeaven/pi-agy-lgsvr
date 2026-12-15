@@ -6,7 +6,7 @@
  * Strictly L5: imports ONLY from L0 (`./src/types.ts`), L3 (`./src/runtime.ts`),
  * L4 (`./src/pi-adapter.ts`), and `@earendil-works/pi-coding-agent`.
  *
- * Guarantees zero I/O at cold startup (`models: toProviderModelConfigs(runtime.peekCachedModels())`),
+ * Guarantees zero network / server-spawn I/O at cold startup (`models: toProviderModelConfigs(runtime.peekCachedModels())`),
  * shares a single `LgsvrRuntime` across `/reload` and in-process subagents via
  * `globalThis[Symbol.for('pi-agy-lgsvr.singleton')]` in production, lazily activates
  * mounts and prunes invalidated SDK `AgentSession.dispose()` runners, matches

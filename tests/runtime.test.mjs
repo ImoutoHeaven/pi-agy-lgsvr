@@ -5383,4 +5383,419 @@ int main(void) {
       rmSync(home, { recursive: true, force: true });
     }
   });
+
+  it('hydrates cold-start model-catalog.json without server spawn, refreshes live on first runTurn via hasLiveSnapshot(), keeps post-TTL known-model fast path, and guards #disposed/#handleServerExit()', async () => {
+    const home = makeTempDir('pi-agy-catalog-cache-');
+    try {
+      // 1. Runtime A fetches live models and persists quota-free model-catalog.json
+      const { runtime: rtA, getStartCount: getStartA } = createTestRuntime({
+        isolatedHome: home,
+        quotaTtlMs: 120_000,
+      });
+      try {
+        const liveA = await rtA.listModels();
+        assert.equal(getStartA(), 1);
+        assert.ok(liveA.length >= 2);
+
+        const catalogPath = join(home, 'model-catalog.json');
+        assert.equal(existsSync(catalogPath), true, 'listModels() must persist model-catalog.json');
+        const persisted = JSON.parse(readFileSync(catalogPath, 'utf8'));
+        assert.equal(persisted.version, 1);
+        assert.equal(typeof persisted.savedAt, 'number');
+        assert.equal(Number.isFinite(persisted.savedAt) && persisted.savedAt >= 0, true);
+        assert.equal(persisted.models.length, liveA.length);
+        for (const m of persisted.models) {
+          assert.equal('quota' in m, false, 'persisted catalog must strip live quota');
+        }
+      } finally {
+        await rtA.dispose();
+      }
+
+      // 2. Fresh Runtime B hydrates from disk with zero server spawn & quota === undefined
+      const {
+        runtime: rtB,
+        fakes: fakesB,
+        getStartCount: getStartB,
+      } = createTestRuntime({
+        isolatedHome: home,
+        quotaTtlMs: 25,
+      });
+      try {
+        // getStatus() remains zero-I/O before peekCachedModels()
+        assert.equal(rtB.getStatus().cachedModelCount, 0);
+        assert.equal(getStartB(), 0);
+
+        const coldModels = rtB.peekCachedModels();
+        assert.equal(getStartB(), 0, 'cold-start peekCachedModels() must not spawn server');
+        assert.ok(coldModels.length >= 2);
+        for (const m of coldModels) {
+          assert.equal(m.quota, undefined, 'disk-seeded models must have quota === undefined');
+        }
+        assert.equal(
+          rtB.getQuotaStatusPill('gemini-3-flash'),
+          null,
+          'disk-seeded cache must never display stale quota pill',
+        );
+
+        // First runTurn() must refresh live GetAvailableModels once (!hasLiveSnapshot())
+        const firstRes = await collectTurn(
+          rtB.runTurn({
+            sessionId: 'cat-s1',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-cat',
+            tools: [],
+            messages: [userMsg('hi')],
+          }),
+        );
+        assert.equal(firstRes.errorEvent, null);
+        assert.equal(getStartB(), 1);
+        const fakeB = fakesB[0];
+        assert.equal(
+          fakeB.rpcLog.filter((r) => r.method === 'GetAvailableModels').length,
+          1,
+          'first runTurn() on disk-seeded cache must perform live GetAvailableModels refresh',
+        );
+        assert.notEqual(
+          rtB.getQuotaStatusPill('gemini-3-flash'),
+          null,
+          'live refresh populates quota pill',
+        );
+
+        // Wait past quotaTtlMs (25ms): known-model runTurn() stays fast (no extra GetAvailableModels)
+        await new Promise((r) => setTimeout(r, 45));
+        fakeB.enqueueScenario({ text: ['fast known turn'] });
+        const secondRes = await collectTurn(
+          rtB.runTurn({
+            sessionId: 'cat-s2',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-cat',
+            tools: [],
+            messages: [userMsg('known post-ttl')],
+          }),
+        );
+        assert.equal(secondRes.errorEvent, null);
+        assert.equal(
+          fakeB.rpcLog.filter((r) => r.method === 'GetAvailableModels').length,
+          1,
+          'post-TTL known-model turn must not trigger redundant GetAvailableModels',
+        );
+
+        // Unknown model ID after TTL expiry triggers !isFresh() fallback refresh
+        fakeB.setModels({
+          'gemini-3-flash': {
+            displayName: 'Gemini 3 Flash',
+            model: 'MODEL_PLACEHOLDER_M18',
+            maxTokens: 1_048_576,
+            maxOutputTokens: 65_536,
+            supportsImages: true,
+            supportsThinking: true,
+            thinkingLevel: 'medium',
+          },
+          'gemini-4-experimental': {
+            displayName: 'Gemini 4 Experimental',
+            model: 'MODEL_GEMINI_4_EXP',
+            maxTokens: 1_048_576,
+            maxOutputTokens: 65_536,
+            supportsImages: true,
+            supportsThinking: false,
+          },
+        });
+        fakeB.enqueueScenario({ text: ['new model turn'] });
+        const thirdRes = await collectTurn(
+          rtB.runTurn({
+            sessionId: 'cat-s3',
+            ephemeral: false,
+            modelId: 'gemini-4-experimental',
+            systemPrompt: 'sys-cat',
+            tools: [],
+            messages: [userMsg('unknown post-ttl')],
+          }),
+        );
+        assert.equal(thirdRes.errorEvent, null);
+        assert.equal(
+          fakeB.rpcLog.filter((r) => r.method === 'GetAvailableModels').length,
+          2,
+          'post-TTL unknown model ID must trigger fallback GetAvailableModels refresh',
+        );
+
+        // Server exit invalidates cache and retains #catalogDiskLoadedHomeDir (no disk re-hydration)
+        await fakeB.simulateExit(1, null);
+        assert.deepEqual(
+          rtB.peekCachedModels(),
+          [],
+          '#handleServerExit() must retain #catalogDiskLoadedHomeDir and not re-hydrate from disk',
+        );
+      } finally {
+        await rtB.dispose();
+      }
+
+      // 3. Disposed runtime never hydrates from disk
+      const { runtime: rtC, getStartCount: getStartC } = createTestRuntime({
+        isolatedHome: home,
+      });
+      await rtC.dispose();
+      assert.deepEqual(rtC.peekCachedModels(), []);
+      assert.equal(getStartC(), 0);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces model-catalog.json trust boundaries (corrupt/version/savedAt/oversize/symlink), preserves cache on empty live response, and isolates mock-host runtimes from ambient PI_AGY_LGSVR_HOME', async () => {
+    const home = makeTempDir('pi-agy-catalog-trust-');
+    try {
+      const catalogPath = join(home, 'model-catalog.json');
+
+      // 1. Corrupt JSON fails open to []
+      writeFileSync(catalogPath, '{not valid json', 'utf8');
+      const rtCorrupt = createTestRuntime({ isolatedHome: home });
+      try {
+        assert.deepEqual(rtCorrupt.runtime.peekCachedModels(), []);
+        assert.equal(rtCorrupt.getStartCount(), 0);
+      } finally {
+        await rtCorrupt.runtime.dispose();
+      }
+
+      // 2. Wrong version fails open to []
+      writeFileSync(
+        catalogPath,
+        JSON.stringify({ version: 2, savedAt: Date.now(), models: [] }),
+        'utf8',
+      );
+      const rtVersion = createTestRuntime({ isolatedHome: home });
+      try {
+        assert.deepEqual(rtVersion.runtime.peekCachedModels(), []);
+      } finally {
+        await rtVersion.runtime.dispose();
+      }
+
+      // 3. Invalid savedAt fails open to []
+      writeFileSync(
+        catalogPath,
+        JSON.stringify({ version: 1, savedAt: -10, models: [] }),
+        'utf8',
+      );
+      const rtSavedAt = createTestRuntime({ isolatedHome: home });
+      try {
+        assert.deepEqual(rtSavedAt.runtime.peekCachedModels(), []);
+      } finally {
+        await rtSavedAt.runtime.dispose();
+      }
+
+      // 4. Oversize (> 2 MiB) fails open to []
+      writeFileSync(catalogPath, ' '.repeat(2 * 1024 * 1024 + 64), 'utf8');
+      const rtOversize = createTestRuntime({ isolatedHome: home });
+      try {
+        assert.deepEqual(rtOversize.runtime.peekCachedModels(), []);
+      } finally {
+        await rtOversize.runtime.dispose();
+      }
+
+      // 5. Symlinked model-catalog.json fails open to [] (when platform permits creating symlinks)
+      const symHome = makeTempDir('pi-agy-catalog-sym-');
+      try {
+        const realTarget = join(symHome, 'real-catalog.json');
+        writeFileSync(
+          realTarget,
+          JSON.stringify({
+            version: 1,
+            savedAt: Date.now(),
+            models: [
+              {
+                id: 'gemini-3-flash',
+                name: 'Gemini 3 Flash',
+                modelEnum: 'MODEL_PLACEHOLDER_M18',
+                contextWindow: 1_000_000,
+                maxOutputTokens: 65_536,
+                supportsImages: true,
+                supportsThinking: false,
+              },
+            ],
+          }),
+          'utf8',
+        );
+        let symlinkCreated = false;
+        try {
+          symlinkSync(realTarget, join(symHome, 'model-catalog.json'));
+          symlinkCreated = true;
+        } catch (err) {
+          const code = err?.code;
+          if (code !== 'EPERM' && code !== 'EACCES') {
+            throw err;
+          }
+        }
+        if (symlinkCreated) {
+          const rtSym = createTestRuntime({ isolatedHome: symHome });
+          try {
+            assert.deepEqual(rtSym.runtime.peekCachedModels(), []);
+          } finally {
+            await rtSym.runtime.dispose();
+          }
+        }
+      } finally {
+        rmSync(symHome, { recursive: true, force: true });
+      }
+
+      // 6. Transient empty live GetAvailableModels({}) does NOT overwrite good disk cache
+      const goodPayload = {
+        version: 1,
+        savedAt: 1_700_000_000_000,
+        models: [
+          {
+            id: 'gemini-3-flash',
+            name: 'Gemini 3 Flash',
+            modelEnum: 'MODEL_PLACEHOLDER_M18',
+            contextWindow: 1_000_000,
+            maxOutputTokens: 65_536,
+            supportsImages: true,
+            supportsThinking: false,
+          },
+        ],
+      };
+      const goodRaw = `${JSON.stringify(goodPayload, null, 2)}\n`;
+      writeFileSync(catalogPath, goodRaw, 'utf8');
+
+      const rtEmpty = createTestRuntime(
+        { isolatedHome: home },
+        {
+          models: {},
+        },
+      );
+      try {
+        const emptyModels = await rtEmpty.runtime.listModels({ force: true });
+        assert.deepEqual(emptyModels, []);
+        assert.equal(
+          readFileSync(catalogPath, 'utf8'),
+          goodRaw,
+          'empty live catalog response must not overwrite existing model-catalog.json',
+        );
+      } finally {
+        await rtEmpty.runtime.dispose();
+      }
+
+      // 7. Mock-host runtime without isolatedHome ignores ambient PI_AGY_LGSVR_HOME
+      const prevEnv = process.env.PI_AGY_LGSVR_HOME;
+      process.env.PI_AGY_LGSVR_HOME = home;
+      try {
+        const rtIsolated = createTestRuntime({});
+        try {
+          assert.deepEqual(
+            rtIsolated.runtime.peekCachedModels(),
+            [],
+            'mock-host runtime without isolatedHome must ignore ambient PI_AGY_LGSVR_HOME',
+          );
+          assert.equal(rtIsolated.getStartCount(), 0);
+        } finally {
+          await rtIsolated.runtime.dispose();
+        }
+      } finally {
+        if (prevEnv === undefined) {
+          delete process.env.PI_AGY_LGSVR_HOME;
+        } else {
+          process.env.PI_AGY_LGSVR_HOME = prevEnv;
+        }
+      }
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('folds max_tokens continuation output and thinkingOutput into tool_use usage without double-counting after resume', async () => {
+    const { runtime, fakes } = createTestRuntime({ longDecodeContinuations: 3 });
+    try {
+      await runtime.listModels();
+      const fake = fakes[0];
+
+      // Segment 0 stops with MAX_TOKENS
+      fake.enqueueScenario({
+        thinking: ['Think seg0 '],
+        text: ['Part 0 '],
+        stopReason: 'STOP_REASON_MAX_TOKENS',
+        usage: {
+          inputTokens: 800,
+          outputTokens: 400,
+          thinkingOutputTokens: 50,
+          cacheReadTokens: 100,
+          cacheCreationTokens: 0,
+        },
+      });
+      // Continuation Segment 1 yields tool_use
+      fake.enqueueScenario({
+        preToolThinking: ['Think seg1'],
+        preToolText: ['Part 1'],
+        preToolUsage: {
+          inputTokens: 1000,
+          outputTokens: 120,
+          thinkingOutputTokens: 20,
+          cacheReadTokens: 0,
+          cacheCreationTokens: 0,
+        },
+        toolBatches: [[{ id: 'tc-cont-1', name: 'read_file', args: { path: 'README.md' } }]],
+        postToolText: ['Final answer after tool'],
+        usage: {
+          inputTokens: 1300,
+          outputTokens: 60,
+          thinkingOutputTokens: 10,
+          cacheReadTokens: 200,
+          cacheCreationTokens: 0,
+        },
+      });
+
+      const turn1 = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-cont-tool',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys-cont-tool',
+          tools: [TOOL_READ],
+          messages: [userMsg('read readme after long preamble')],
+        }),
+      );
+      assert.equal(turn1.errorEvent, null);
+      assert.equal(turn1.doneEvent, null);
+      const toolUseEvent = turn1.events.find((e) => e.type === 'tool_use');
+      assert.ok(toolUseEvent, 'expected tool_use event after continuation');
+      assert.equal(toolUseEvent.toolCalls.length, 1);
+      assert.equal(toolUseEvent.toolCalls[0].name, 'read_file');
+      assert.deepEqual(toolUseEvent.usage, {
+        input: 1000,
+        output: 520,
+        cacheRead: 0,
+        cacheWrite: 0,
+        thinkingOutput: 70,
+        totalTokens: 1520,
+      });
+
+      // Resume with tool result and verify final done does not double-fold Segment 0 usage
+      const turn2 = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-cont-tool',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys-cont-tool',
+          tools: [TOOL_READ],
+          messages: [
+            userMsg('read readme after long preamble'),
+            assistantMsg('Part 0 Part 1', 'Think seg0 Think seg1', toolUseEvent.toolCalls),
+            toolResultMsg(toolUseEvent.toolCalls[0].id, 'read_file', 'readme contents'),
+          ],
+        }),
+      );
+      assert.equal(turn2.errorEvent, null);
+      assert.ok(turn2.doneEvent);
+      assert.equal(turn2.text, 'Final answer after tool');
+      assert.deepEqual(turn2.doneEvent.usage, {
+        input: 1300,
+        output: 60,
+        cacheRead: 200,
+        cacheWrite: 0,
+        thinkingOutput: 10,
+        totalTokens: 1560,
+      });
+    } finally {
+      await runtime.dispose();
+    }
+  });
 });

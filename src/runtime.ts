@@ -26,8 +26,11 @@ import { join, resolve } from 'node:path';
 import {
   formatQuotaReport,
   formatQuotaStatusPill,
+  MAX_MODEL_CATALOG_DISK_BYTES,
   ModelCatalogCache,
   normalizeThinkingLevel,
+  parsePersistedModelCatalog,
+  serializeModelCatalogForDisk,
 } from './catalog.ts';
 import type { QuotaDisplayMode } from './catalog.ts';
 import {
@@ -41,6 +44,7 @@ import {
   enumerateSiblingSlotDirs,
   isSafeCascadeId,
   removeTrajectoryDb,
+  resolveCandidateIsolatedHome,
   stageAndCommitTrajectoryDb,
   startLanguageServer,
   withIdleSlotLock,
@@ -1425,6 +1429,7 @@ export class LgsvrRuntime {
 
   // Model change subscribers & quota display mode preference
   readonly #modelsChangedListeners = new Set<(models: readonly CatalogModel[]) => void>();
+  #catalogDiskLoadedHomeDir: string | null = null;
   #quotaDisplayMode: QuotaDisplayMode | null = null;
   #quotaDisplayModeDirty = false;
   #loadedQuotaModeHomeDir: string | null = null;
@@ -1468,6 +1473,7 @@ export class LgsvrRuntime {
   }
 
   peekCachedModels(): CatalogModel[] {
+    this.#ensureCatalogHydratedFromDisk();
     const cached = this.#catalogCache.peek();
     return cached !== null ? [...cached] : [];
   }
@@ -2693,6 +2699,12 @@ export class LgsvrRuntime {
     }
 
     const exitedHomeDir = this.#serverHandle?.persistentHomeDir;
+    if (this.#catalogDiskLoadedHomeDir === null) {
+      const catalogHomeDir = this.#resolveCatalogHomeDir();
+      if (catalogHomeDir !== undefined) {
+        this.#catalogDiskLoadedHomeDir = catalogHomeDir;
+      }
+    }
 
     this.#hostGeneration += 1;
     this.#activeCascadeTurns = 0;
@@ -3211,6 +3223,121 @@ export class LgsvrRuntime {
   // -------------------------------------------------------------------------
   // Internal: Durable sessions.json, Eviction & Lazy Pure-RPC Verification
   // -------------------------------------------------------------------------
+
+  #resolveCatalogHomeDir(): string | undefined {
+    if (this.#testHost?.startServer !== undefined) {
+      const fromConfig = this.#config.isolatedHome?.trim();
+      return fromConfig && fromConfig.length > 0 ? resolve(fromConfig) : undefined;
+    }
+    if (this.#serverHandle?.rootHomeDir !== undefined) {
+      return resolve(this.#serverHandle.rootHomeDir);
+    }
+    return resolveCandidateIsolatedHome(this.#config, process.env, false).resolvedHome;
+  }
+
+  #ensureCatalogHydratedFromDisk(): void {
+    if (this.#disposed || this.#catalogCache.peek() !== null) {
+      return;
+    }
+    const homeDir = this.#resolveCatalogHomeDir();
+    if (homeDir === undefined) {
+      return;
+    }
+    if (
+      this.#catalogDiskLoadedHomeDir !== null &&
+      samePath(this.#catalogDiskLoadedHomeDir, homeDir)
+    ) {
+      return;
+    }
+    this.#catalogDiskLoadedHomeDir = homeDir;
+
+    try {
+      assertSafePersistencePath(homeDir, 'model catalog home directory');
+      const catalogPath = join(homeDir, 'model-catalog.json');
+      assertSafePersistencePath(catalogPath, 'model-catalog.json');
+
+      const st = lstatSync(catalogPath, { throwIfNoEntry: false });
+      if (st === undefined) {
+        return;
+      }
+      if (st.isSymbolicLink() || !st.isFile()) {
+        reportError(
+          'runtime: read model-catalog.json',
+          new LgsvrError(
+            'failed_precondition',
+            `Refusing to read symlink or non-file model-catalog.json: ${catalogPath}`,
+            { retryable: false },
+          ),
+        );
+        return;
+      }
+      if (st.size > MAX_MODEL_CATALOG_DISK_BYTES) {
+        reportError(
+          'runtime: read model-catalog.json',
+          new LgsvrError(
+            'failed_precondition',
+            `model-catalog.json exceeds maximum size (${st.size} > ${MAX_MODEL_CATALOG_DISK_BYTES} bytes)`,
+            { retryable: false },
+          ),
+        );
+        return;
+      }
+
+      let raw: string;
+      for (let retry = 0; ; retry++) {
+        try {
+          raw = readFileSync(catalogPath, 'utf8');
+          break;
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException | undefined)?.code;
+          if (
+            (code === 'EPERM' || code === 'EACCES' || code === 'EBUSY') &&
+            retry < RENAME_MAX_RETRIES
+          ) {
+            sleepSyncBrief(10 * (retry + 1));
+            continue;
+          }
+          throw err;
+        }
+      }
+
+      const parsed = parsePersistedModelCatalog(raw);
+      if (parsed === null) {
+        reportError(
+          'runtime: read model-catalog.json',
+          new SyntaxError('Invalid model-catalog.json schema'),
+        );
+        return;
+      }
+      if (parsed.length > 0) {
+        this.#catalogCache.seedFromDisk(parsed);
+      }
+    } catch (err) {
+      reportError('runtime: read model-catalog.json', err);
+    }
+  }
+
+  #persistCatalogSync(models: readonly CatalogModel[]): void {
+    if (models.length === 0) {
+      return;
+    }
+    const homeDir = this.#resolveCatalogHomeDir();
+    if (homeDir === undefined) {
+      return;
+    }
+    try {
+      const payload = serializeModelCatalogForDisk(models);
+      this.#writeJsonFileAtomicSync(
+        homeDir,
+        'model-catalog.json',
+        payload,
+        'model-catalog.json',
+      );
+      this.#catalogDiskLoadedHomeDir = homeDir;
+    } catch (err) {
+      reportError('runtime: write model-catalog.json', err);
+    }
+  }
 
   #resolveQuotaHomeDir(): string | undefined {
     if (this.#serverHandle === null) {
@@ -4496,13 +4623,18 @@ export class LgsvrRuntime {
     const wasFreshHit =
       !options?.force && this.#catalogCache.isFresh() && this.#catalogCache.peek() !== null;
     const models = await this.#catalogCache.get(client, options);
-    if (!wasFreshHit && this.#modelsChangedListeners.size > 0) {
-      const snapshot = [...models];
-      for (const listener of [...this.#modelsChangedListeners]) {
-        try {
-          listener(snapshot);
-        } catch (err) {
-          reportError('runtime: notify model listener', err);
+    if (!wasFreshHit) {
+      if (models.length > 0) {
+        this.#persistCatalogSync(models);
+      }
+      if (this.#modelsChangedListeners.size > 0) {
+        const snapshot = [...models];
+        for (const listener of [...this.#modelsChangedListeners]) {
+          try {
+            listener(snapshot);
+          } catch (err) {
+            reportError('runtime: notify model listener', err);
+          }
         }
       }
     }
@@ -4514,7 +4646,7 @@ export class LgsvrRuntime {
     modelId: string,
     signal?: AbortSignal,
   ): Promise<CatalogModel> {
-    if (this.#catalogCache.peek() === null) {
+    if (!this.#catalogCache.hasLiveSnapshot()) {
       await this.#fetchCatalog(client, { signal });
     }
 
@@ -4606,6 +4738,15 @@ export class LgsvrRuntime {
       for await (const rawEvent of currentStream) {
         if (rawEvent.type === 'tool_use') {
           const unwrappedCalls = unwrapYieldedToolCalls(rawEvent.toolCalls);
+          const foldedUsage =
+            continuationCount > 0
+              ? this.#mergeContinuationUsage(
+                  summedOutput,
+                  summedThinking,
+                  hasThinkingOutput,
+                  rawEvent.usage,
+                )
+              : rawEvent.usage;
           if (isPersistent) {
             if (!this.#canParkSession(boundSession, currentTurn, turnResetEpoch)) {
               yield {
@@ -4621,11 +4762,19 @@ export class LgsvrRuntime {
             state.outcome.yieldedToolUse = true;
             state.parkedForContinuation = true;
             lease.transferToParked(boundSession.sessionId);
-            yield { type: 'tool_use', toolCalls: unwrappedCalls, usage: rawEvent.usage };
+            continuationCount = 0;
+            summedOutput = 0;
+            summedThinking = 0;
+            hasThinkingOutput = false;
+            yield { type: 'tool_use', toolCalls: unwrappedCalls, usage: foldedUsage };
             continue;
           }
           state.outcome.yieldedToolUse = true;
-          yield { type: 'tool_use', toolCalls: unwrappedCalls, usage: rawEvent.usage };
+          continuationCount = 0;
+          summedOutput = 0;
+          summedThinking = 0;
+          hasThinkingOutput = false;
+          yield { type: 'tool_use', toolCalls: unwrappedCalls, usage: foldedUsage };
           continue;
         }
 

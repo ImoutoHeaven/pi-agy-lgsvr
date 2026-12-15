@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import {
   isContextOverflow,
@@ -1297,6 +1299,189 @@ describe('L4 Pi 1.9.1 Adapter Unit & E2E Suite (100% offline)', () => {
       if (fake) {
         await fake.close();
       }
+    }
+  });
+
+  it('assigns non-zero partial.usage before toolcall_* and done (reason: toolUse) on tool_use turns', async () => {
+    let fake;
+    const runtime = new LgsvrRuntime(
+      { microSettleMs: 10 },
+      {
+        async startServer(mcpUrl, mcpToken) {
+          fake = await createFakeLgsvr({ mcpUrl, mcpToken });
+          return fake.toServerHandle();
+        },
+      },
+    );
+
+    try {
+      await runtime.listModels();
+      const streamSimple = createStreamSimple(runtime);
+
+      fake.enqueueScenario({
+        preToolText: ['Checking file...'],
+        preToolUsage: {
+          inputTokens: 500,
+          outputTokens: 85,
+          cacheReadTokens: 120,
+          cacheCreationTokens: 30,
+          thinkingOutputTokens: 25,
+        },
+        toolBatches: [[{ id: 'tc-usage-1', name: 'read_file', args: { path: 'package.json' } }]],
+      });
+
+      const stream = streamSimple(
+        makeModel('claude-opus-5-5-high', { reasoning: true }),
+        normalizeContext({
+          messages: [{ role: 'user', content: 'Read package.json', timestamp: 5000 }],
+          tools: [
+            {
+              name: 'read_file',
+              description: 'Read a file',
+              parameters: {
+                type: 'object',
+                properties: { path: { type: 'string' } },
+                required: ['path'],
+              },
+            },
+          ],
+        }),
+        {},
+      );
+
+      const expectedUsage = {
+        input: 500,
+        output: 85,
+        cacheRead: 120,
+        cacheWrite: 30,
+        reasoning: 25,
+        totalTokens: 735,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      };
+
+      const seenToolCallUsage = [];
+      for await (const ev of stream) {
+        if (
+          ev.type === 'toolcall_start' ||
+          ev.type === 'toolcall_delta' ||
+          ev.type === 'toolcall_end'
+        ) {
+          seenToolCallUsage.push({ type: ev.type, usage: structuredClone(ev.partial.usage) });
+        }
+      }
+
+      const finalMsg = await stream.result();
+      assert.equal(finalMsg.stopReason, 'toolUse');
+      assert.deepEqual(finalMsg.usage, expectedUsage);
+      assert.equal(seenToolCallUsage.length, 3);
+      for (const entry of seenToolCallUsage) {
+        assert.deepEqual(
+          entry.usage,
+          expectedUsage,
+          `${entry.type} partial.usage must already reflect tool_use usage`,
+        );
+      }
+    } finally {
+      await runtime.dispose();
+      if (fake) {
+        await fake.close();
+      }
+    }
+  });
+
+  it('hydrates refreshModels({ allowNetwork: false }) from disk-seeded runtime with zero server spawn and isolates ambient PI_AGY_LGSVR_HOME', async () => {
+    const home = mkdtempSync(join(realpathSync(tmpdir()), 'pi-agy-adapter-cat-'));
+    let fakeA;
+    let fakeB;
+    try {
+      // 1. Runtime A populates model-catalog.json on disk
+      const rtA = new LgsvrRuntime(
+        { isolatedHome: home, microSettleMs: 10 },
+        {
+          async startServer(mcpUrl, mcpToken) {
+            fakeA = await createFakeLgsvr({ mcpUrl, mcpToken });
+            return fakeA.toServerHandle();
+          },
+        },
+      );
+      try {
+        const liveA = await rtA.listModels();
+        assert.ok(liveA.length >= 2);
+      } finally {
+        await rtA.dispose();
+        if (fakeA) await fakeA.close();
+      }
+
+      // 2. Fresh Runtime B serves disk-seeded models on allowNetwork=false with zero server spawn
+      let startCountB = 0;
+      const rtB = new LgsvrRuntime(
+        { isolatedHome: home, microSettleMs: 10 },
+        {
+          async startServer(mcpUrl, mcpToken) {
+            startCountB += 1;
+            fakeB = await createFakeLgsvr({ mcpUrl, mcpToken });
+            return fakeB.toServerHandle();
+          },
+        },
+      );
+      try {
+        const refreshModels = createRefreshModels(rtB);
+        const coldModels = await refreshModels({
+          allowNetwork: false,
+          signal: new AbortController().signal,
+          publish: async () => false,
+        });
+        assert.equal(startCountB, 0, 'allowNetwork=false must not spawn language_server');
+        assert.ok(coldModels.length >= 2, 'allowNetwork=false returns disk-seeded models');
+
+        const liveModels = await refreshModels({
+          allowNetwork: true,
+          signal: new AbortController().signal,
+          publish: async () => false,
+        });
+        assert.equal(startCountB, 1, 'allowNetwork=true spawns server and refreshes live models');
+        assert.equal(liveModels.length, coldModels.length);
+      } finally {
+        await rtB.dispose();
+        if (fakeB) await fakeB.close();
+      }
+
+      // 3. Mock-host runtime without isolatedHome stays isolated under ambient PI_AGY_LGSVR_HOME
+      const prevEnv = process.env.PI_AGY_LGSVR_HOME;
+      process.env.PI_AGY_LGSVR_HOME = home;
+      try {
+        let startCountC = 0;
+        const rtC = new LgsvrRuntime(
+          { microSettleMs: 10 },
+          {
+            async startServer(mcpUrl, mcpToken) {
+              startCountC += 1;
+              const f = await createFakeLgsvr({ mcpUrl, mcpToken });
+              return f.toServerHandle();
+            },
+          },
+        );
+        try {
+          const refreshC = createRefreshModels(rtC);
+          const coldC = await refreshC({
+            allowNetwork: false,
+            signal: new AbortController().signal,
+            publish: async () => false,
+          });
+          assert.deepEqual(coldC, []);
+          assert.equal(startCountC, 0);
+        } finally {
+          await rtC.dispose();
+        }
+      } finally {
+        if (prevEnv === undefined) {
+          delete process.env.PI_AGY_LGSVR_HOME;
+        } else {
+          process.env.PI_AGY_LGSVR_HOME = prevEnv;
+        }
+      }
+    } finally {
+      rmSync(home, { recursive: true, force: true });
     }
   });
 });

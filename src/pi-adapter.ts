@@ -974,7 +974,7 @@ function validateAndRebindTurnRequest(
  * Creates the Pi 1.9.1 `refreshModels` callback backed by `LgsvrRuntime` (Spec §3.8.A).
  *
  * When `context.allowNetwork === false`, returns `toProviderModelConfigs(runtime.peekCachedModels())`
- * with zero I/O (never spawning `language_server.exe` and never clobbering cached live models).
+ * with zero network / server-spawn I/O (never spawning `language_server.exe` and never clobbering cached live models).
  */
 export function createRefreshModels(
   runtime: LgsvrRuntime,
@@ -1287,6 +1287,7 @@ export function createStreamSimple(
             case 'tool_use': {
               closeActiveThinking();
               closeActiveText();
+              partial.usage = toPiUsage(event.usage);
 
               for (const tc of event.toolCalls) {
                 const argsObj = toJsonObject(tc.arguments);
