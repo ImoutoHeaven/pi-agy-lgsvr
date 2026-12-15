@@ -6470,4 +6470,812 @@ int main(void) {
       await runtime.dispose();
     }
   });
+
+  it('continues natively via Step 3 after user interrupt across tool Phase 2, Step 0 parked tool, and plain-text turns without RevertToCascadeStep or <conversation_history>', async () => {
+    const { runtime, fakes } = createTestRuntime({
+      longDecodeContinuations: 1,
+    });
+    try {
+      await runtime.listModels();
+      const fake = fakes[0];
+
+      // Case 1: Tool DONE -> Phase 2 generation mid-abort -> "continue" hits Step 3 natively
+      {
+        fake.enqueueScenario({
+          toolBatches: [[{ id: 'tc-int-1', name: 'read_file', args: { path: 'secret.txt' } }]],
+          postToolText: ['Halfway through essay...'],
+          postToolBeforeDoneDelayMs: 5_000,
+        });
+
+        const phase1 = await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-int-phase2',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-int',
+            tools: [TOOL_READ],
+            messages: [userMsg('Read secret.txt and write a long essay')],
+          }),
+        );
+        assert.equal(phase1.toolCalls?.length, 1);
+        const origCascadeId = runtime
+          .getStatus()
+          .sessions.find((s) => s.sessionId === 'sess-int-phase2')?.cascadeId;
+        assert.ok(origCascadeId);
+
+        const abortPhase2 = new AbortController();
+        const phase2Gen = runtime.runTurn({
+          sessionId: 'sess-int-phase2',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys-int',
+          tools: [TOOL_READ],
+          messages: [
+            userMsg('Read secret.txt and write a long essay'),
+            assistantMsg('', '', phase1.toolCalls),
+            toolResultMsg('tc-int-1', 'read_file', 'TOOL_SECRET_7749'),
+          ],
+          signal: abortPhase2.signal,
+        });
+
+        let sawPartial = false;
+        let phase2Err = null;
+        for await (const ev of phase2Gen) {
+          if (ev.type === 'text_delta' && !sawPartial) {
+            sawPartial = true;
+            abortPhase2.abort(new Error('user pressed Esc'));
+          }
+          if (ev.type === 'error') {
+            phase2Err = ev.error;
+          }
+        }
+        assert.equal(sawPartial, true);
+        assert.equal(phase2Err?.code, 'canceled');
+        assert.equal(
+          runtime.getStatus().sessions.find((s) => s.sessionId === 'sess-int-phase2')?.dirty,
+          false,
+          'clean Phase 2 user abort must commit a post-cancel anchor with dirty = false',
+        );
+
+        const startsBefore = fake.rpcLog.filter((r) => r.method === 'StartCascade').length;
+        const revertsBefore = fake.rpcLog.filter((r) => r.method === 'RevertToCascadeStep').length;
+        const sendsBefore = fake.rpcLog.filter((r) => r.method === 'SendUserCascadeMessage').length;
+
+        fake.enqueueScenario({ text: ['TOOL_SECRET_7749'] });
+        const cont = await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-int-phase2',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-int',
+            tools: [TOOL_READ],
+            messages: [
+              userMsg('Read secret.txt and write a long essay'),
+              assistantMsg('', '', phase1.toolCalls),
+              toolResultMsg('tc-int-1', 'read_file', 'TOOL_SECRET_7749'),
+              userMsg('continue'),
+            ],
+          }),
+        );
+        assert.equal(cont.errorEvent, null);
+        assert.equal(cont.text, 'TOOL_SECRET_7749');
+        assert.equal(
+          runtime.getStatus().sessions.find((s) => s.sessionId === 'sess-int-phase2')?.cascadeId,
+          origCascadeId,
+        );
+        assert.equal(fake.rpcLog.filter((r) => r.method === 'StartCascade').length, startsBefore);
+        assert.equal(
+          fake.rpcLog.filter((r) => r.method === 'RevertToCascadeStep').length,
+          revertsBefore,
+        );
+        const sends = fake.rpcLog.filter((r) => r.method === 'SendUserCascadeMessage');
+        assert.equal(sends.length, sendsBefore + 1);
+        const sentText = sends.at(-1).body.items.map((i) => i.text).join('\n');
+        assert.equal(sentText, 'continue');
+        assert.doesNotMatch(sentText, /<conversation_history>/);
+      }
+
+      // Case 2: Single tool parked -> Step 0 pre-aborted (isError: true) -> "continue" hits Step 3 natively
+      {
+        fake.enqueueScenario({
+          toolBatches: [[{ id: 'tc-step0-1', name: 'read_file', args: { path: 'slow.txt' } }]],
+        });
+        const parked = await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-int-step0',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-int',
+            tools: [TOOL_READ],
+            messages: [userMsg('Run slow read')],
+          }),
+        );
+        assert.equal(parked.toolCalls?.length, 1);
+        const origCascadeId = runtime
+          .getStatus()
+          .sessions.find((s) => s.sessionId === 'sess-int-step0')?.cascadeId;
+
+        const preAborted = new AbortController();
+        preAborted.abort(new Error('user aborted tool execution'));
+        await assert.rejects(
+          collectTurn(
+            runtime.runTurn({
+              sessionId: 'sess-int-step0',
+              ephemeral: false,
+              modelId: 'gemini-3-flash',
+              systemPrompt: 'sys-int',
+              tools: [TOOL_READ],
+              messages: [
+                userMsg('Run slow read'),
+                assistantMsg('', '', parked.toolCalls),
+                toolResultMsg('tc-step0-1', 'read_file', 'Operation aborted', true),
+              ],
+              signal: preAborted.signal,
+            }),
+          ),
+          (err) => err instanceof LgsvrError && err.code === 'canceled',
+        );
+        assert.equal(
+          runtime.getStatus().sessions.find((s) => s.sessionId === 'sess-int-step0')?.dirty,
+          false,
+        );
+
+        const startsBefore = fake.rpcLog.filter((r) => r.method === 'StartCascade').length;
+        const revertsBefore = fake.rpcLog.filter((r) => r.method === 'RevertToCascadeStep').length;
+
+        fake.enqueueScenario({ text: ['Tool was canceled, continuing natively'] });
+        const cont = await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-int-step0',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-int',
+            tools: [TOOL_READ],
+            messages: [
+              userMsg('Run slow read'),
+              assistantMsg('', '', parked.toolCalls),
+              toolResultMsg('tc-step0-1', 'read_file', 'Operation aborted', true),
+              userMsg('continue'),
+            ],
+          }),
+        );
+        assert.equal(cont.errorEvent, null);
+        assert.equal(cont.text, 'Tool was canceled, continuing natively');
+        assert.equal(
+          runtime.getStatus().sessions.find((s) => s.sessionId === 'sess-int-step0')?.cascadeId,
+          origCascadeId,
+        );
+        assert.equal(fake.rpcLog.filter((r) => r.method === 'StartCascade').length, startsBefore);
+        assert.equal(
+          fake.rpcLog.filter((r) => r.method === 'RevertToCascadeStep').length,
+          revertsBefore,
+        );
+        const sentText = fake.rpcLog
+          .filter((r) => r.method === 'SendUserCascadeMessage')
+          .at(-1)
+          .body.items.map((i) => i.text)
+          .join('\n');
+        assert.equal(sentText, 'continue');
+        assert.doesNotMatch(sentText, /<conversation_history>/);
+      }
+
+      // Case 3: Plain-text Turn 1 & Turn 2 mid-generation abort -> "continue" hits Step 3 natively
+      {
+        fake.enqueueScenario({
+          text: ['Partial turn 1'],
+          beforeDoneDelayMs: 5_000,
+        });
+        const ac1 = new AbortController();
+        const gen1 = runtime.runTurn({
+          sessionId: 'sess-int-plain',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys-int',
+          tools: [TOOL_READ],
+          messages: [userMsg('Remember ZEPHYR_3318 and write a long poem')],
+          signal: ac1.signal,
+        });
+        for await (const ev of gen1) {
+          if (ev.type === 'text_delta' && !ac1.signal.aborted) {
+            ac1.abort(new Error('esc on turn 1'));
+          }
+        }
+        const plainCid = runtime
+          .getStatus()
+          .sessions.find((s) => s.sessionId === 'sess-int-plain')?.cascadeId;
+        assert.equal(
+          runtime.getStatus().sessions.find((s) => s.sessionId === 'sess-int-plain')?.dirty,
+          false,
+        );
+
+        const startsBefore1 = fake.rpcLog.filter((r) => r.method === 'StartCascade').length;
+        const revertsBefore1 = fake.rpcLog.filter((r) => r.method === 'RevertToCascadeStep').length;
+        fake.enqueueScenario({ text: ['ZEPHYR_3318'] });
+        const cont1 = await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-int-plain',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-int',
+            tools: [TOOL_READ],
+            messages: [
+              userMsg('Remember ZEPHYR_3318 and write a long poem'),
+              userMsg('continue'),
+            ],
+          }),
+        );
+        assert.equal(cont1.text, 'ZEPHYR_3318');
+        assert.equal(fake.rpcLog.filter((r) => r.method === 'StartCascade').length, startsBefore1);
+        assert.equal(
+          fake.rpcLog.filter((r) => r.method === 'RevertToCascadeStep').length,
+          revertsBefore1,
+        );
+
+        // Turn 2 mid-generation abort -> "continue" also hits Step 3
+        fake.enqueueScenario({
+          text: ['Partial turn 2'],
+          beforeDoneDelayMs: 5_000,
+        });
+        const ac2 = new AbortController();
+        const gen2 = runtime.runTurn({
+          sessionId: 'sess-int-plain',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys-int',
+          tools: [TOOL_READ],
+          messages: [
+            userMsg('Remember ZEPHYR_3318 and write a long poem'),
+            userMsg('continue'),
+            assistantMsg('ZEPHYR_3318'),
+            userMsg('Now explain more'),
+          ],
+          signal: ac2.signal,
+        });
+        for await (const ev of gen2) {
+          if (ev.type === 'text_delta' && !ac2.signal.aborted) {
+            ac2.abort(new Error('esc on turn 2'));
+          }
+        }
+        assert.equal(
+          runtime.getStatus().sessions.find((s) => s.sessionId === 'sess-int-plain')?.dirty,
+          false,
+        );
+
+        const startsBefore2 = fake.rpcLog.filter((r) => r.method === 'StartCascade').length;
+        const revertsBefore2 = fake.rpcLog.filter((r) => r.method === 'RevertToCascadeStep').length;
+        fake.enqueueScenario({ text: ['Turn 2 continued'] });
+        const cont2 = await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-int-plain',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-int',
+            tools: [TOOL_READ],
+            messages: [
+              userMsg('Remember ZEPHYR_3318 and write a long poem'),
+              userMsg('continue'),
+              assistantMsg('ZEPHYR_3318'),
+              userMsg('Now explain more'),
+              userMsg('continue'),
+            ],
+          }),
+        );
+        assert.equal(cont2.text, 'Turn 2 continued');
+        assert.equal(
+          runtime.getStatus().sessions.find((s) => s.sessionId === 'sess-int-plain')?.cascadeId,
+          plainCid,
+        );
+        assert.equal(fake.rpcLog.filter((r) => r.method === 'StartCascade').length, startsBefore2);
+        assert.equal(
+          fake.rpcLog.filter((r) => r.method === 'RevertToCascadeStep').length,
+          revertsBefore2,
+        );
+      }
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it('conservatively falls back to Step 4 on mixed parallel Step 0 abort, max_tokens continuation segment-2 abort, and non-cancel errors', async () => {
+    const { runtime, fakes } = createTestRuntime({
+      longDecodeContinuations: 1,
+    });
+    try {
+      await runtime.listModels();
+      const fake = fakes[0];
+
+      // 1. Mixed parallel batch (1 succeeded, 1 aborted) in Step 0 -> dirty = true, falls back to Step 4
+      {
+        fake.enqueueScenario({ text: ['Base turn 1'] });
+        await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-mixed-step0',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-mixed',
+            tools: [TOOL_READ],
+            messages: [userMsg('base')],
+          }),
+        );
+
+        fake.enqueueScenario({
+          toolBatches: [
+            [
+              { id: 'mix-1', name: 'read_file', args: { path: 'a.txt' } },
+              { id: 'mix-2', name: 'read_file', args: { path: 'b.txt' } },
+            ],
+          ],
+        });
+        const parked = await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-mixed-step0',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-mixed',
+            tools: [TOOL_READ],
+            messages: [userMsg('base'), assistantMsg('Base turn 1'), userMsg('run two reads')],
+          }),
+        );
+        assert.equal(parked.toolCalls?.length, 2);
+
+        const preAborted = new AbortController();
+        preAborted.abort(new Error('esc during parallel batch'));
+        await assert.rejects(
+          collectTurn(
+            runtime.runTurn({
+              sessionId: 'sess-mixed-step0',
+              ephemeral: false,
+              modelId: 'gemini-3-flash',
+              systemPrompt: 'sys-mixed',
+              tools: [TOOL_READ],
+              messages: [
+                userMsg('base'),
+                assistantMsg('Base turn 1'),
+                userMsg('run two reads'),
+                assistantMsg('', '', parked.toolCalls),
+                toolResultMsg('mix-1', 'read_file', 'RESULT_FIRST_9911', false),
+                toolResultMsg('mix-2', 'read_file', 'Operation aborted', true),
+              ],
+              signal: preAborted.signal,
+            }),
+          ),
+          (err) => err instanceof LgsvrError && err.code === 'canceled',
+        );
+        assert.equal(
+          runtime.getStatus().sessions.find((s) => s.sessionId === 'sess-mixed-step0')?.dirty,
+          true,
+          'mixed parallel batch abort must stay dirty and fall back to Step 4',
+        );
+
+        const revertsBefore = fake.rpcLog.filter((r) => r.method === 'RevertToCascadeStep').length;
+        fake.enqueueScenario({ text: ['Recovered mixed via Step 4'] });
+        const rec = await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-mixed-step0',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-mixed',
+            tools: [TOOL_READ],
+            messages: [
+              userMsg('base'),
+              assistantMsg('Base turn 1'),
+              userMsg('run two reads'),
+              assistantMsg('', '', parked.toolCalls),
+              toolResultMsg('mix-1', 'read_file', 'RESULT_FIRST_9911', false),
+              toolResultMsg('mix-2', 'read_file', 'Operation aborted', true),
+              userMsg('continue'),
+            ],
+          }),
+        );
+        assert.equal(rec.text, 'Recovered mixed via Step 4');
+        assert.equal(
+          fake.rpcLog.filter((r) => r.method === 'RevertToCascadeStep').length,
+          revertsBefore + 1,
+        );
+      }
+
+      // 2. max_tokens auto-continuation segment 2 mid-abort -> must NOT write post-cancel anchor
+      {
+        fake.enqueueScenario({ text: ['Base cont'] });
+        await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-maxtok-abort',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-maxtok',
+            tools: [TOOL_READ],
+            messages: [userMsg('start')],
+          }),
+        );
+
+        fake.enqueueScenario({ text: ['Segment 1 '], stopReason: 'STOP_REASON_MAX_TOKENS' });
+        fake.enqueueScenario({ text: ['Segment 2 partial'], beforeDoneDelayMs: 5_000 });
+        const acCont = new AbortController();
+        const gen = runtime.runTurn({
+          sessionId: 'sess-maxtok-abort',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys-maxtok',
+          tools: [TOOL_READ],
+          messages: [userMsg('start'), assistantMsg('Base cont'), userMsg('write long')],
+          signal: acCont.signal,
+        });
+        let seenText = '';
+        for await (const ev of gen) {
+          if (ev.type === 'text_delta') {
+            seenText += ev.delta;
+            if (seenText.includes('Segment 2') && !acCont.signal.aborted) {
+              acCont.abort(new Error('esc during continuation segment 2'));
+            }
+          }
+        }
+        assert.equal(
+          runtime.getStatus().sessions.find((s) => s.sessionId === 'sess-maxtok-abort')?.dirty,
+          true,
+          'abort during max_tokens continuation segment 2 must remain dirty',
+        );
+        const revertsBefore = fake.rpcLog.filter((r) => r.method === 'RevertToCascadeStep').length;
+        fake.enqueueScenario({ text: ['Recovered after max_tokens abort'] });
+        const rec = await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-maxtok-abort',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-maxtok',
+            tools: [TOOL_READ],
+            messages: [
+              userMsg('start'),
+              assistantMsg('Base cont'),
+              userMsg('write long'),
+              userMsg('continue'),
+            ],
+          }),
+        );
+        assert.equal(rec.text, 'Recovered after max_tokens abort');
+        assert.equal(
+          fake.rpcLog.filter((r) => r.method === 'RevertToCascadeStep').length,
+          revertsBefore + 1,
+        );
+      }
+
+      // 3. Non-user-cancel error (unavailable) keeps dirty = true and writes no post-cancel anchor
+      {
+        fake.enqueueScenario({ text: ['Healthy turn 1'] });
+        await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-noncancel-err',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-err',
+            tools: [TOOL_READ],
+            messages: [userMsg('ok')],
+          }),
+        );
+        const anchorsBefore = runtime
+          .getStatus()
+          .sessions.find((s) => s.sessionId === 'sess-noncancel-err')?.anchorCount;
+
+        fake.enqueueScenario({ errorStep: { message: 'upstream 503', code: 'UNAVAILABLE' } });
+        const failed = await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-noncancel-err',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-err',
+            tools: [TOOL_READ],
+            messages: [userMsg('ok'), assistantMsg('Healthy turn 1'), userMsg('trigger 503')],
+          }),
+        );
+        assert.equal(failed.errorEvent?.code, 'unavailable');
+        const st = runtime.getStatus().sessions.find((s) => s.sessionId === 'sess-noncancel-err');
+        assert.equal(st?.dirty, true);
+        assert.equal(st?.anchorCount, anchorsBefore);
+      }
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it('persists CANCELED post-cancel anchors across restart verification and aligns Step 5 ForkConversation trailing SYSTEM_MESSAGE', async () => {
+    const tempHome = makeTempDir('pi-agy-cancel-persist-');
+    const sharedStore = createTrajectoryStore();
+    let fake1 = null;
+    let fake2 = null;
+
+    const rt1 = new LgsvrRuntime(
+      { microSettleMs: 15, cancelTimeoutMs: 1_000, sseKeepaliveMs: 5_000 },
+      {
+        async startServer(mcpUrl, mcpToken) {
+          fake1 = await createFakeLgsvr({ mcpUrl, mcpToken, trajectoryStore: sharedStore });
+          return fake1.toServerHandle({ persistentHomeDir: tempHome });
+        },
+      },
+    );
+
+    try {
+      await rt1.listModels();
+
+      // Create a post-cancel anchor (Turn 1 interrupted mid-generation -> PLANNER_RESPONSE CANCELED)
+      fake1.enqueueScenario({ text: ['Interrupted draft'], beforeDoneDelayMs: 5_000 });
+      const ac = new AbortController();
+      const gen = rt1.runTurn({
+        sessionId: 'sess-canceled-persist',
+        ephemeral: false,
+        modelId: 'gemini-3-flash',
+        systemPrompt: 'sys-persist',
+        tools: [TOOL_READ],
+        messages: [userMsg('Remember ORION_8812')],
+        signal: ac.signal,
+      });
+      for await (const ev of gen) {
+        if (ev.type === 'text_delta' && !ac.signal.aborted) {
+          ac.abort(new Error('esc'));
+        }
+      }
+      const cid1 = rt1
+        .getStatus()
+        .sessions.find((s) => s.sessionId === 'sess-canceled-persist')?.cascadeId;
+      assert.ok(cid1);
+      await rt1.dispose();
+
+      // Restart fresh runtime backed by the same tempHome + sharedStore
+      const rt2 = new LgsvrRuntime(
+        { microSettleMs: 15, cancelTimeoutMs: 1_000, sseKeepaliveMs: 5_000 },
+        {
+          async startServer(mcpUrl, mcpToken) {
+            fake2 = await createFakeLgsvr({ mcpUrl, mcpToken, trajectoryStore: sharedStore });
+            return fake2.toServerHandle({ persistentHomeDir: tempHome });
+          },
+        },
+      );
+
+      try {
+        await rt2.listModels();
+
+        // 1. Direct continue after restart must verify CANCELED anchor and hit Step 3 (0 revert, 0 StartCascade)
+        const startsBefore = fake2.rpcLog.filter((r) => r.method === 'StartCascade').length;
+        const revertsBefore = fake2.rpcLog.filter((r) => r.method === 'RevertToCascadeStep').length;
+        fake2.enqueueScenario({ text: ['ORION_8812'] });
+        const resumed = await collectTurn(
+          rt2.runTurn({
+            sessionId: 'sess-canceled-persist',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-persist',
+            tools: [TOOL_READ],
+            messages: [userMsg('Remember ORION_8812'), userMsg('continue')],
+          }),
+        );
+        assert.equal(resumed.text, 'ORION_8812');
+        assert.equal(
+          rt2.getStatus().sessions.find((s) => s.sessionId === 'sess-canceled-persist')?.cascadeId,
+          cid1,
+        );
+        assert.equal(fake2.rpcLog.filter((r) => r.method === 'StartCascade').length, startsBefore);
+        assert.equal(
+          fake2.rpcLog.filter((r) => r.method === 'RevertToCascadeStep').length,
+          revertsBefore,
+        );
+
+        // 2. Peer session forks from the CANCELED anchor (fake-lgsvr appends SYSTEM_MESSAGE DONE,
+        //    so forked trajectory has stepCount = forkAtStepIndex + 2); verify clean Step 5 fork & follow-up Step 3
+        fake2.enqueueScenario({ text: ['Forked branch reply'] });
+        const forked = await collectTurn(
+          rt2.runTurn({
+            sessionId: 'sess-canceled-fork-peer',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-persist',
+            tools: [TOOL_READ],
+            messages: [userMsg('Remember ORION_8812'), userMsg('branch question')],
+          }),
+        );
+        assert.equal(forked.text, 'Forked branch reply');
+        assert.equal(
+          fake2.rpcLog.filter((r) => r.method === 'ForkConversation').length,
+          1,
+          'peer branch from CANCELED anchor must use Step 5 ForkConversation',
+        );
+        const peerStatus = rt2
+          .getStatus()
+          .sessions.find((s) => s.sessionId === 'sess-canceled-fork-peer');
+        assert.equal(peerStatus?.dirty, false);
+        assert.equal(
+          peerStatus?.lastStepCount,
+          5,
+          'forked trajectory includes trailing SYSTEM_MESSAGE (+1) plus new USER_INPUT & PLANNER_RESPONSE',
+        );
+      } finally {
+        await rt2.dispose();
+      }
+    } finally {
+      await rt1.dispose();
+      if (fake1) await fake1.close();
+      if (fake2) await fake2.close();
+      rmSync(tempHome, { recursive: true, force: true });
+    }
+  });
+
+  it('tears down parked turn cleanly on Step 0 pre-abort even with non-image-model image steer and preempts slow cancelAndSettle on dispose()', async () => {
+    const { runtime, fakes } = createTestRuntime({ cancelTimeoutMs: 2_000 });
+
+    try {
+      await runtime.listModels();
+      const fake = fakes[0];
+
+      // 1. Step 0 pre-aborted turn with a trailing user image on a non-image model MUST still
+      //    tear down the parked turn and reject with 'canceled' (never 'invalid_argument').
+      fake.enqueueScenario({
+        toolBatches: [[{ id: 'tc-img-s0', name: 'read_file', args: { path: 'a.txt' } }]],
+      });
+      const parked = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-s0-img-err',
+          ephemeral: false,
+          modelId: 'text-only-model',
+          systemPrompt: 'sys',
+          tools: [TOOL_READ],
+          messages: [userMsg('read a.txt')],
+        }),
+      );
+      assert.equal(parked.toolCalls?.length, 1);
+      assert.equal(runtime.getStatus().parkedSessionCount, 1);
+
+      const preAborted = new AbortController();
+      preAborted.abort(new Error('user Esc'));
+      await assert.rejects(
+        collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-s0-img-err',
+            ephemeral: false,
+            modelId: 'text-only-model',
+            systemPrompt: 'sys',
+            tools: [TOOL_READ],
+            messages: [
+              userMsg('read a.txt'),
+              assistantMsg('', '', parked.toolCalls),
+              toolResultMsg('tc-img-s0', 'read_file', 'Operation aborted', true),
+              userMsg('trailing image', [{ mimeType: 'image/png', inlineData: 'AAAA' }]),
+            ],
+            signal: preAborted.signal,
+          }),
+        ),
+        (err) => err instanceof LgsvrError && err.code === 'canceled',
+      );
+      assert.equal(runtime.getStatus().parkedSessionCount, 0);
+      assert.equal(
+        runtime.getStatus().sessions.find((s) => s.sessionId === 'sess-s0-img-err')?.dirty,
+        true,
+      );
+
+      // 2. Slow Step 0 cancelAndSettle() retains parkedSession/activeTurn until settled so
+      //    dispose() preempts it immediately instead of waiting 2000ms.
+      fake.setSuppressCancelIdle(true);
+      fake.enqueueScenario({
+        toolBatches: [[{ id: 'tc-slow-s0', name: 'read_file', args: { path: 'b.txt' } }]],
+      });
+      const parked2 = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-s0-dispose',
+          ephemeral: false,
+          modelId: 'text-only-model',
+          systemPrompt: 'sys',
+          tools: [TOOL_READ],
+          messages: [userMsg('read b.txt')],
+        }),
+      );
+      assert.equal(parked2.toolCalls?.length, 1);
+
+      const preAborted2 = new AbortController();
+      preAborted2.abort(new Error('esc before dispose'));
+      const step0Promise = collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-s0-dispose',
+          ephemeral: false,
+          modelId: 'text-only-model',
+          systemPrompt: 'sys',
+          tools: [TOOL_READ],
+          messages: [
+            userMsg('read b.txt'),
+            assistantMsg('', '', parked2.toolCalls),
+            toolResultMsg('tc-slow-s0', 'read_file', 'Operation aborted', true),
+          ],
+          signal: preAborted2.signal,
+        }),
+      );
+      // Let Step 0 enter cancelAndSettle()
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(
+        runtime.getStatus().parkedSessionCount,
+        1,
+        'Step 0 must keep parkedSession registered during cancelAndSettle to block concurrent MCP refresh',
+      );
+
+      const tDispose = Date.now();
+      await runtime.dispose();
+      await assert.rejects(
+        step0Promise,
+        (err) => err instanceof LgsvrError && err.code === 'canceled',
+      );
+      assert.ok(
+        Date.now() - tDispose < 800,
+        'dispose() must immediately preempt an in-flight Step 0 cancelAndSettle() wait',
+      );
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it('rejects Step 1 post-cancel anchor when a resumed parallel batch has mixed CANCELED/DONE tool steps on the server', async () => {
+    const { runtime, fakes } = createTestRuntime({ cancelTimeoutMs: 1_000 });
+    try {
+      await runtime.listModels();
+      const fake = fakes[0];
+
+      // Park a 2-tool parallel batch
+      fake.enqueueScenario({
+        toolBatches: [
+          [
+            { id: 'par-1', name: 'read_file', args: { path: 'one.txt' } },
+            { id: 'par-2', name: 'read_file', args: { path: 'two.txt' } },
+          ],
+        ],
+        postToolText: ['Partial post-tool'],
+        postToolBeforeDoneDelayMs: 5_000,
+      });
+      const p1 = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-half-canceled-batch',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys',
+          tools: [TOOL_READ],
+          messages: [userMsg('run two reads')],
+        }),
+      );
+      assert.equal(p1.toolCalls?.length, 2);
+      const cid = runtime
+        .getStatus()
+        .sessions.find((s) => s.sessionId === 'sess-half-canceled-batch')?.cascadeId;
+      assert.ok(cid);
+
+      // Resume both tools, then simulate server leaving tool 1 CANCELED while tool 2 is DONE right as user aborts
+      const ac = new AbortController();
+      const p2Gen = runtime.runTurn({
+        sessionId: 'sess-half-canceled-batch',
+        ephemeral: false,
+        modelId: 'gemini-3-flash',
+        systemPrompt: 'sys',
+        tools: [TOOL_READ],
+        messages: [
+          userMsg('run two reads'),
+          assistantMsg('', '', p1.toolCalls),
+          toolResultMsg('par-1', 'read_file', 'one'),
+          toolResultMsg('par-2', 'read_file', 'two'),
+        ],
+        signal: ac.signal,
+      });
+
+      for await (const ev of p2Gen) {
+        if (ev.type === 'text_delta' && !ac.signal.aborted) {
+          // Mutate server trajectory so tool step[2] is CANCELED while tool step[3] is DONE and drop planner step[4]
+          const cascade = fake.cascades.get(cid);
+          cascade.steps = cascade.steps.slice(0, 4);
+          cascade.steps[2] = {
+            ...cascade.steps[2],
+            status: 'CORTEX_STEP_STATUS_CANCELED',
+          };
+          ac.abort(new Error('esc on half-canceled batch'));
+        }
+      }
+
+      assert.equal(
+        runtime.getStatus().sessions.find((s) => s.sessionId === 'sess-half-canceled-batch')?.dirty,
+        true,
+        'half-canceled parallel batch ending on GENERIC(DONE) must not commit a clean post-cancel anchor',
+      );
+    } finally {
+      await runtime.dispose();
+    }
+  });
 });

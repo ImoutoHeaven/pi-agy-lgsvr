@@ -29,6 +29,13 @@
       "pattern": "4d 85 c0 74 06 45 8b 40 ?? eb 03 45 31 c0 44 89 44 24 ??",
       "patch_offset": 3,
       "patch": "eb"
+    },
+    {
+      "symbol": "google3/third_party/oneharness/internal/tools/tools.NewProviderTool",
+      "match_mode": "pattern",
+      "pattern": "74 14 8b 52 10 4c 8b a4 24 ?? ?? 00 00 4d 85 e4 89 54 24 ?? eb 14",
+      "patch_offset": 0,
+      "patch": "eb"
     }
   ]
 }

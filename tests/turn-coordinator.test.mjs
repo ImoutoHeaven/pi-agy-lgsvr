@@ -5670,4 +5670,294 @@ describe('TurnCoordinator (L2)', () => {
       assert.match(ev3[0]?.error?.message ?? '', /CORTEX_STEP_STATUS_WAITING/);
     }
   });
+
+  it('cancelAndSettle() observes CASCADE_RUN_STATUS_IDLE and returns real server step/meta counts, and times out cleanly when IDLE never arrives', async () => {
+    // 1. Happy path: cancelAndSettle() keeps stream open until IDLE, then fetches steps + metadata
+    {
+      const steps = [
+        { type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE' },
+        {
+          type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+          status: 'CORTEX_STEP_STATUS_CANCELED',
+          plannerResponse: { response: 'partial' },
+        },
+      ];
+      const stub = createStubClient({
+        steps,
+        async getCascadeTrajectoryGeneratorMetadata() {
+          return {
+            generatorMetadata: [{ chatModel: { usage: { inputTokens: 100, outputTokens: 0 } } }],
+          };
+        },
+        async cancelCascadeInvocation() {
+          queueMicrotask(() => {
+            stub.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_CANCELING' } });
+            stub.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_IDLE' } });
+          });
+          return {};
+        },
+      });
+      const coordinator = new TurnCoordinator({
+        client: stub.client,
+        cascadeId: 'cas-cancel-settle',
+        baselineStepCount: 0,
+        baselineMetaCount: 0,
+        settleCancelOnAbort: true,
+      });
+
+      const ac = new AbortController();
+      const eventsPromise = collectEvents(
+        coordinator.start({
+          items: [{ text: 'hello' }],
+          modelEnum: 'MODEL_M18',
+          signal: ac.signal,
+        }),
+      );
+      await stub.streamStarted;
+      stub.pushFrame({
+        update: {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [0, 1],
+              steps: [
+                { type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE' },
+                {
+                  type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                  status: 'CORTEX_STEP_STATUS_GENERATING',
+                  plannerResponse: { response: 'partial' },
+                },
+              ],
+            },
+          },
+        },
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      ac.abort(new Error('user escape'));
+
+      const events = await eventsPromise;
+      assert.equal(events.at(-1)?.type, 'error');
+      assert.equal(events.at(-1)?.error?.code, 'canceled');
+
+      const settled = await coordinator.cancelAndSettle();
+      assert.deepEqual(settled, {
+        settledIdle: true,
+        finalStepCount: 2,
+        finalMetaCount: 1,
+        lastStepType: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+        lastStepStatus: 'CORTEX_STEP_STATUS_CANCELED',
+        deltaSteps: steps,
+      });
+      assert.equal(stub.cancelCalls.length, 1);
+      assert.equal(stub.isStreamAborted, true);
+    }
+
+    // 2. Timeout path: stream never emits IDLE -> resolves { settledIdle: false } cleanly without throwing
+    //    AND still finishes awaiting the in-flight CancelCascadeInvocation RPC before returning.
+    {
+      let cancelRpcCompleted = false;
+      const stub = createStubClient({
+        steps: [],
+        async cancelCascadeInvocation() {
+          await new Promise((r) => setTimeout(r, 80));
+          cancelRpcCompleted = true;
+          return {};
+        },
+      });
+      const coordinator = new TurnCoordinator({
+        client: stub.client,
+        cascadeId: 'cas-cancel-timeout',
+        baselineStepCount: 0,
+        baselineMetaCount: 0,
+        cancelTimeoutMs: 500,
+      });
+
+      const eventsPromise = collectEvents(
+        coordinator.start({
+          items: [{ text: 'hang' }],
+          modelEnum: 'MODEL_M18',
+        }),
+      );
+      await stub.streamStarted;
+      stub.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_RUNNING' } });
+      await new Promise((r) => setTimeout(r, 15));
+
+      const settled = await coordinator.cancelAndSettle({ timeoutMs: 30 });
+      const events = await eventsPromise;
+      assert.equal(events.at(-1)?.type, 'error');
+      assert.equal(events.at(-1)?.error?.code, 'canceled');
+      assert.deepEqual(settled, { settledIdle: false });
+      assert.equal(
+        cancelRpcCompleted,
+        true,
+        'cancelAndSettle() must await bounded CancelCascadeInvocation RPC even after settle timeout/EOF',
+      );
+      assert.equal(stub.isStreamAborted, true);
+    }
+  });
+
+  it('ignores prior turn RUNNING -> CANCELING -> IDLE overlap frames during start() without false malformed_response', async () => {
+    const steps = [
+      { type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE' },
+      { type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', status: 'CORTEX_STEP_STATUS_DONE' },
+      { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_CANCELED' },
+      { type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE' },
+      {
+        type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+        status: 'CORTEX_STEP_STATUS_DONE',
+        plannerResponse: { response: 'EDGE1B_OK' },
+      },
+    ];
+    const stub = createStubClient({
+      manualOpen: true,
+      steps,
+      async getCascadeTrajectoryGeneratorMetadata() {
+        return {
+          generatorMetadata: [
+            { chatModel: { usage: { inputTokens: 80, outputTokens: 10 } } },
+            { chatModel: { usage: { inputTokens: 120, outputTokens: 15 } } },
+          ],
+        };
+      },
+      async sendUserCascadeMessage() {
+        // Simulate Edge 1b: prior turn's RUNNING -> CANCELING (with step 2) -> IDLE
+        // arrives right after SendUserCascadeMessage starts, followed by the new turn.
+        stub.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_RUNNING' } });
+        stub.pushFrame({
+          update: {
+            status: 'CASCADE_RUN_STATUS_CANCELING',
+            mainTrajectoryUpdate: {
+              stepsUpdate: {
+                indices: [2],
+                steps: [{ type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_CANCELED' }],
+              },
+            },
+          },
+        });
+        stub.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_IDLE' } });
+        setTimeout(() => {
+          stub.pushFrame({
+            update: {
+              status: 'CASCADE_RUN_STATUS_RUNNING',
+              mainTrajectoryUpdate: {
+                stepsUpdate: {
+                  indices: [3, 4],
+                  steps: [
+                    { type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE' },
+                    {
+                      type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                      status: 'CORTEX_STEP_STATUS_DONE',
+                      plannerResponse: { response: 'EDGE1B_OK' },
+                    },
+                  ],
+                },
+              },
+            },
+          });
+          stub.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_IDLE' } });
+        }, 15);
+        return {};
+      },
+    });
+
+    // Baseline is 2 (simulating even the worst case where step 2 >= baselineStepCount arrives on CANCELING)
+    const coordinator = new TurnCoordinator({
+      client: stub.client,
+      cascadeId: 'cas-edge1b',
+      baselineStepCount: 2,
+      baselineMetaCount: 1,
+    });
+
+    const eventsPromise = collectEvents(
+      coordinator.start({
+        items: [{ text: 'continue' }],
+        modelEnum: 'MODEL_M18',
+      }),
+    );
+    await stub.streamStarted;
+    // Also emit a pre-open stale RUNNING snapshot carrying stepIndex >= baselineStepCount before onOpen resolves
+    stub.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: {
+            indices: [2],
+            steps: [{ type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_RUNNING' }],
+          },
+        },
+      },
+    });
+    stub.openStream();
+
+    const events = await eventsPromise;
+    assert.equal(events.some((e) => e.type === 'error'), false);
+    const done = events.find((e) => e.type === 'done');
+    assert.ok(done);
+    assert.equal(done.finalStepCount, 5);
+    assert.equal(done.finalMetaCount, 2);
+    const text = events
+      .filter((e) => e.type === 'text_delta')
+      .map((e) => e.delta)
+      .join('');
+    assert.equal(text, 'EDGE1B_OK');
+  });
+
+  it('settles promptly when an external CANCELING -> IDLE arrives after steps beyond baselineStepCount', async () => {
+    const steps = [
+      { type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE' },
+      {
+        type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+        status: 'CORTEX_STEP_STATUS_CANCELED',
+        plannerResponse: { response: 'partial before external cancel' },
+      },
+    ];
+    const stub = createStubClient({
+      steps,
+      async getCascadeTrajectoryGeneratorMetadata() {
+        return {
+          generatorMetadata: [{ chatModel: { usage: { inputTokens: 40, outputTokens: 5 } } }],
+        };
+      },
+    });
+    const coordinator = new TurnCoordinator({
+      client: stub.client,
+      cascadeId: 'cas-ext-cancel',
+      baselineStepCount: 0,
+      baselineMetaCount: 0,
+      inactivityTimeoutMs: 5_000,
+    });
+
+    const t0 = Date.now();
+    const eventsPromise = collectEvents(
+      coordinator.start({
+        items: [{ text: 'hello' }],
+        modelEnum: 'MODEL_M18',
+      }),
+    );
+    await stub.streamStarted;
+    stub.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: {
+            indices: [0, 1],
+            steps: [
+              { type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE' },
+              {
+                type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                status: 'CORTEX_STEP_STATUS_GENERATING',
+                plannerResponse: { response: 'partial before external cancel' },
+              },
+            ],
+          },
+        },
+      },
+    });
+    stub.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_CANCELING' } });
+    stub.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_IDLE' } });
+
+    const events = await eventsPromise;
+    assert.ok(Date.now() - t0 < 1_000, 'external CANCELING -> IDLE after new steps must not hang until inactivityTimeoutMs');
+    assert.equal(events.some((e) => e.type === 'done'), true);
+  });
 });

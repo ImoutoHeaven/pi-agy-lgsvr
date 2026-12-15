@@ -660,10 +660,21 @@ export interface QueuedCascadeUserMessage {
   media?: readonly CascadeMediaItem[];
 }
 
+export interface CancelTurnResult {
+  readonly settledIdle: boolean;
+  readonly finalStepCount?: number;
+  readonly finalMetaCount?: number;
+  readonly lastStepType?: CortexStepType;
+  readonly lastStepStatus?: CortexStepStatus;
+  readonly deltaSteps?: readonly CortexStep[];
+  readonly resumePlannerStepIndex?: number;
+}
+
 export interface ActiveTurnHandle {
   readonly cascadeId: string;
   readonly parkedCallCount: number;
   readonly parkedCallIds: readonly string[];
+  readonly resumedParkedCallsInCurrentPhase: boolean;
   expectedPreToolPrefixKeys: string[];
   handleToolCall: McpToolCallHandler;
   noteShortCircuitedToolCall(rawName: string, rawArgs: Record<string, unknown>): void;
@@ -673,6 +684,7 @@ export interface ActiveTurnHandle {
     queuedUserMessages?: readonly QueuedCascadeUserMessage[],
   ): AsyncIterable<TurnEvent>;
   cancel(options?: { skipRpc?: boolean }): Promise<void>;
+  cancelAndSettle(options?: { timeoutMs?: number }): Promise<CancelTurnResult>;
 }
 
 export interface CascadeSession {

@@ -342,6 +342,8 @@ export async function createFakeLgsvr(options = {}) {
   let failFork = options.failFork ?? false;
   let failNextSteerSend = false;
   const sendInitialIdle = options.sendInitialIdle ?? true;
+  let cancelSettleDelayMs = options.cancelSettleDelayMs ?? 0;
+  let suppressCancelIdle = options.suppressCancelIdle ?? false;
 
   const store = resolveStoreHandle(options.trajectoryStore);
 
@@ -816,6 +818,12 @@ export async function createFakeLgsvr(options = {}) {
             response: postText,
           },
         });
+        if (typeof scenario.postToolChunkDelayMs === 'number' && scenario.postToolChunkDelayMs > 0) {
+          await sleep(scenario.postToolChunkDelayMs, signal);
+        }
+      }
+      if (typeof scenario.postToolBeforeDoneDelayMs === 'number' && scenario.postToolBeforeDoneDelayMs > 0) {
+        await sleep(scenario.postToolBeforeDoneDelayMs, signal);
       }
 
       emitStep(finalPlannerIdx, {
@@ -863,6 +871,12 @@ export async function createFakeLgsvr(options = {}) {
             response: accText,
           },
         });
+        if (typeof scenario.textChunkDelayMs === 'number' && scenario.textChunkDelayMs > 0) {
+          await sleep(scenario.textChunkDelayMs, signal);
+        }
+      }
+      if (typeof scenario.beforeDoneDelayMs === 'number' && scenario.beforeDoneDelayMs > 0) {
+        await sleep(scenario.beforeDoneDelayMs, signal);
       }
 
       emitStep(plannerIdx, {
@@ -1190,12 +1204,67 @@ export async function createFakeLgsvr(options = {}) {
 
         case 'CancelCascadeInvocation': {
           const cascade = cascades.get(body.cascadeId);
+          const hadActiveTurn = Boolean(cascade && cascade.activeAbort !== null);
           if (cascade) {
             cascade.pendingSteerMessages = [];
             cascade.activeAbort?.abort();
             cascade.activeAbort = null;
           }
           sendConnectJson(res, 200, {});
+          if (cascade && hadActiveTurn && !suppressCancelIdle) {
+            const settleCanceledCascade = () => {
+              const updatedIndices = [];
+              const updatedSteps = [];
+              for (let i = 0; i < cascade.steps.length; i++) {
+                const st = cascade.steps[i];
+                if (!st || !NON_TERMINAL_STEP_STATUSES.has(st.status)) {
+                  continue;
+                }
+                const canceledStep = {
+                  ...structuredClone(st),
+                  status: 'CORTEX_STEP_STATUS_CANCELED',
+                };
+                cascade.steps[i] = canceledStep;
+                updatedIndices.push(i);
+                updatedSteps.push(structuredClone(canceledStep));
+                if (
+                  canceledStep.type === 'CORTEX_STEP_TYPE_PLANNER_RESPONSE' &&
+                  !cascade.metaStepIndices.includes(i)
+                ) {
+                  appendUsageEntry(
+                    cascade,
+                    {
+                      inputTokens: 100,
+                      outputTokens: 0,
+                      cacheReadTokens: 0,
+                      cacheCreationTokens: 0,
+                    },
+                    i,
+                  );
+                }
+              }
+              persistCascade(cascade);
+              pushUpdateToCascade(cascade, {
+                status: 'CASCADE_RUN_STATUS_CANCELING',
+                ...(updatedSteps.length > 0
+                  ? {
+                      mainTrajectoryUpdate: {
+                        stepsUpdate: {
+                          indices: updatedIndices,
+                          steps: updatedSteps,
+                        },
+                      },
+                    }
+                  : {}),
+              });
+              pushUpdateToCascade(cascade, { status: 'CASCADE_RUN_STATUS_IDLE' });
+            };
+            if (cancelSettleDelayMs > 0) {
+              setTimeout(settleCanceledCascade, cancelSettleDelayMs);
+            } else {
+              queueMicrotask(settleCanceledCascade);
+            }
+          }
           return;
         }
 
@@ -1288,7 +1357,8 @@ export async function createFakeLgsvr(options = {}) {
             const validBoundary =
               targetStep &&
               targetStep.type !== 'CORTEX_STEP_TYPE_USER_INPUT' &&
-              targetStep.status === 'CORTEX_STEP_STATUS_DONE' &&
+              (targetStep.status === 'CORTEX_STEP_STATUS_DONE' ||
+                targetStep.status === 'CORTEX_STEP_STATUS_CANCELED') &&
               (nextStep === null || nextStep.type === 'CORTEX_STEP_TYPE_USER_INPUT');
             if (!validBoundary) {
               sendConnectJson(res, 412, {
@@ -1301,10 +1371,17 @@ export async function createFakeLgsvr(options = {}) {
 
           const newCascadeId = allocateCascadeId();
           const { nextMeta, nextIndices } = sliceMetadataUpToStep(source, forkAt);
+          const forkedSteps = structuredClone(source.steps.slice(0, forkAt + 1));
+          if (source.steps[forkAt]?.status === 'CORTEX_STEP_STATUS_CANCELED') {
+            forkedSteps.push({
+              type: 'CORTEX_STEP_TYPE_SYSTEM_MESSAGE',
+              status: 'CORTEX_STEP_STATUS_DONE',
+            });
+          }
           const forkedRecord = {
             cascadeId: newCascadeId,
             model: source.model,
-            steps: structuredClone(source.steps.slice(0, forkAt + 1)),
+            steps: forkedSteps,
             generatorMetadata: nextMeta,
             metaStepIndices: nextIndices,
             subscribers: new Set(),
@@ -1491,6 +1568,12 @@ export async function createFakeLgsvr(options = {}) {
     },
     setFailNextSteerSend(val) {
       failNextSteerSend = Boolean(val);
+    },
+    setCancelSettleDelayMs(ms) {
+      cancelSettleDelayMs = Math.max(0, Number(ms) || 0);
+    },
+    setSuppressCancelIdle(val) {
+      suppressCancelIdle = Boolean(val);
     },
     enqueueScenario(scenario) {
       scenarioQueue.push(scenario);

@@ -28,6 +28,7 @@ import {
 } from './types.ts';
 import type {
   ActiveTurnHandle,
+  CancelTurnResult,
   CascadeMediaItem,
   CortexStep,
   CortexStepUsage,
@@ -49,6 +50,7 @@ const SYSTEM_MESSAGE_MARKER = 'The following is a <SYSTEM_MESSAGE>';
 const SYSTEM_MESSAGE_CLOSE = '</SYSTEM_MESSAGE>';
 const MAX_SYSTEM_MESSAGE_HOLDBACK_BYTES = 8_192;
 const NATIVE_SYSTEM_PROMPT_SECTION_TITLE = 'acp_system_prompt';
+const DEFAULT_CANCEL_SETTLE_TIMEOUT_MS = 2_000;
 
 export type TurnCoordinatorClient = Pick<
   ConnectClient,
@@ -70,6 +72,7 @@ export interface TurnCoordinatorOptions {
   cancelTimeoutMs?: number;
   inactivityTimeoutMs?: number;
   allowEmptyOutput?: boolean;
+  settleCancelOnAbort?: boolean;
   subscriberId?: string;
 }
 
@@ -687,6 +690,7 @@ export class TurnCoordinator implements ActiveTurnHandle {
   readonly #cancelTimeoutMs: number;
   readonly #inactivityTimeoutMs: number;
   readonly #allowEmptyOutput: boolean;
+  readonly #settleCancelOnAbort: boolean;
   readonly #subscriberId: string;
 
   // Per-step state tables (Spec §3.5)
@@ -717,13 +721,21 @@ export class TurnCoordinator implements ActiveTurnHandle {
   #started = false;
   #modelEnum = '';
   #systemPrompt: string | undefined = undefined;
+  #acceptingRunStatus = false;
+  #resumedParkedCallsInCurrentPhase = false;
+  #resumeBaselinePlannerStepIndex = -1;
+  #sawStepBeyondBaseline = false;
   #sawTurnActivity = false;
   #phaseSubstantiveOutput = false;
   #pendingIdle = false;
   #settlingIdle = false;
+  #settlingCancel = false;
   #terminated = false;
   #canceled = false;
   #cancelPromise: Promise<void> | null = null;
+  #cancelSettlePromise: Promise<CancelTurnResult> | null = null;
+  #cancelSettleAbortController: AbortController | null = null;
+  #resolveCancelIdleWaiter: ((idleObserved: boolean) => void) | null = null;
   #cancelRpcAbortController: AbortController | null = null;
   readonly #settleAbortController = new AbortController();
   #streamAbortController: AbortController | null = null;
@@ -762,6 +774,7 @@ export class TurnCoordinator implements ActiveTurnHandle {
         ? Math.max(0, Math.trunc(rawInactivity))
         : DEFAULT_CONFIG.turnInactivityTimeoutMs;
     this.#allowEmptyOutput = options.allowEmptyOutput === true;
+    this.#settleCancelOnAbort = options.settleCancelOnAbort === true;
     this.#subscriberId = options.subscriberId ?? `lgsvr-${randomUUID()}`;
   }
 
@@ -779,6 +792,10 @@ export class TurnCoordinator implements ActiveTurnHandle {
 
   get parkedCallIds(): readonly string[] {
     return Array.from(this.#parkedCalls.keys());
+  }
+
+  get resumedParkedCallsInCurrentPhase(): boolean {
+    return this.#resumedParkedCallsInCurrentPhase;
   }
 
   readonly handleToolCall: McpToolCallHandler = (
@@ -883,6 +900,7 @@ export class TurnCoordinator implements ActiveTurnHandle {
       }
 
       // 2. Non-blocking enqueue via SendUserCascadeMessage (blocking: false)
+      this.#acceptingRunStatus = true;
       const sendOpts: ConnectCallOptions = {
         signal: params.signal,
       };
@@ -968,6 +986,8 @@ export class TurnCoordinator implements ActiveTurnHandle {
     this.#phaseDone = false;
     this.#phaseSubstantiveOutput = false;
     this.#enqueuingMidTurnMessages = true;
+    this.#resumedParkedCallsInCurrentPhase = false;
+    this.#resumeBaselinePlannerStepIndex = this.#activePlannerStepIndex;
     const detachPhaseSignal = this.#attachPhaseSignal(signal);
 
     try {
@@ -1030,6 +1050,7 @@ export class TurnCoordinator implements ActiveTurnHandle {
           parked.resolve(result);
         }
       }
+      this.#resumedParkedCallsInCurrentPhase = true;
 
       this.#tryCloseRoundAfterShortCircuits();
 
@@ -1050,6 +1071,7 @@ export class TurnCoordinator implements ActiveTurnHandle {
 
   async cancel(options?: { skipRpc?: boolean }): Promise<void> {
     if (this.#canceled) {
+      this.#stopCancelSettleWaitSync();
       if (options?.skipRpc === true && this.#cancelRpcAbortController !== null) {
         this.#cancelRpcAbortController.abort();
       }
@@ -1059,32 +1081,10 @@ export class TurnCoordinator implements ActiveTurnHandle {
       return;
     }
 
-    this.#canceled = true;
-    this.#terminated = true;
-
-    // 1. Synchronously clear timers & unblock any pending onOpen await
-    this.#clearMicroSettleTimer();
-    this.#clearInactivityTimer();
-    this.#notifyStreamOpen();
-
-    // 2. Synchronously reject ALL parked and uncorrelated calls & zero parkedCallCount
-    const cancelError = new LgsvrError('canceled', 'Turn canceled', { retryable: false });
-    this.#rejectAllPendingCallsSync(cancelError);
-
-    // 3. Synchronously abort settle RPCs & destroy StreamAgentStateUpdates stream
-    if (!this.#settleAbortController.signal.aborted) {
-      this.#settleAbortController.abort(cancelError);
-    }
+    this.#beginCancelCleanupSync();
     this.#abortStreamSync();
 
-    // 4. Signal active phase consumer if not already ended
-    if (!this.#phaseDone) {
-      this.#pendingEvents.push({ type: 'error', error: cancelError });
-      this.#phaseDone = true;
-      this.#wakeEventWaiter();
-    }
-
-    // 5. Last: best-effort CancelCascadeInvocation unless skipRpc === true (dead server)
+    // Last: best-effort CancelCascadeInvocation unless skipRpc === true (dead server)
     if (options?.skipRpc === true) {
       if (this.#cancelRpcAbortController !== null) {
         this.#cancelRpcAbortController.abort();
@@ -1095,6 +1095,197 @@ export class TurnCoordinator implements ActiveTurnHandle {
 
     this.#cancelPromise = this.#bestEffortCancelRpc();
     await this.#cancelPromise;
+  }
+
+  async cancelAndSettle(options?: { timeoutMs?: number }): Promise<CancelTurnResult> {
+    if (this.#cancelSettlePromise !== null) {
+      return this.#cancelSettlePromise;
+    }
+    if (this.#canceled) {
+      if (this.#cancelPromise !== null) {
+        await this.#cancelPromise;
+      }
+      return { settledIdle: false };
+    }
+
+    const canObserveIdle =
+      !this.#settlingIdle &&
+      this.#streamOpened &&
+      this.#streamGenerator !== null &&
+      this.#streamAbortController !== null &&
+      !this.#streamAbortController.signal.aborted;
+
+    this.#beginCancelCleanupSync({ deferParkedCallRejection: true });
+
+    if (!canObserveIdle) {
+      this.#rejectAllPendingCallsSync(
+        new LgsvrError('canceled', 'Turn canceled', { retryable: false }),
+      );
+      this.#abortStreamSync();
+      this.#cancelPromise = this.#bestEffortCancelRpc();
+      this.#cancelSettlePromise = this.#cancelPromise.then(() => ({ settledIdle: false }));
+      return this.#cancelSettlePromise;
+    }
+
+    const defaultTimeout = Math.min(DEFAULT_CANCEL_SETTLE_TIMEOUT_MS, this.#cancelTimeoutMs);
+    const rawTimeout = options?.timeoutMs ?? defaultTimeout;
+    const timeoutMs =
+      typeof rawTimeout === 'number' && Number.isFinite(rawTimeout)
+        ? Math.max(0, Math.trunc(rawTimeout))
+        : defaultTimeout;
+
+    this.#settlingCancel = true;
+    this.#cancelPromise = this.#bestEffortCancelRpc();
+    this.#cancelSettlePromise = this.#runCancelAndSettle(timeoutMs);
+    return this.#cancelSettlePromise;
+  }
+
+  #beginCancelCleanupSync(options?: { deferParkedCallRejection?: boolean }): LgsvrError {
+    this.#canceled = true;
+    this.#terminated = true;
+
+    // 1. Synchronously clear timers & unblock any pending onOpen await
+    this.#clearMicroSettleTimer();
+    this.#clearInactivityTimer();
+    this.#notifyStreamOpen();
+
+    // 2. Synchronously reject ALL parked and uncorrelated calls unless deferring until
+    // CancelCascadeInvocation arrives (so the server marks GENERIC CANCELED rather than ERROR).
+    const cancelError = new LgsvrError('canceled', 'Turn canceled', { retryable: false });
+    if (options?.deferParkedCallRejection !== true) {
+      this.#rejectAllPendingCallsSync(cancelError);
+    }
+
+    // 3. Synchronously abort normal-idle settle RPCs
+    if (!this.#settleAbortController.signal.aborted) {
+      this.#settleAbortController.abort(cancelError);
+    }
+
+    // 4. Signal active phase consumer if not already ended
+    if (!this.#phaseDone) {
+      this.#pendingEvents.push({ type: 'error', error: cancelError });
+      this.#phaseDone = true;
+      this.#wakeEventWaiter();
+    }
+
+    return cancelError;
+  }
+
+  #notifyCancelIdleWaiter(idleObserved: boolean): void {
+    const waiter = this.#resolveCancelIdleWaiter;
+    if (waiter !== null) {
+      this.#resolveCancelIdleWaiter = null;
+      waiter(idleObserved);
+    }
+  }
+
+  #stopCancelSettleWaitSync(): void {
+    this.#settlingCancel = false;
+    if (
+      this.#cancelSettleAbortController !== null &&
+      !this.#cancelSettleAbortController.signal.aborted
+    ) {
+      this.#cancelSettleAbortController.abort();
+    }
+    this.#notifyCancelIdleWaiter(false);
+    this.#rejectAllPendingCallsSync(
+      new LgsvrError('canceled', 'Turn canceled', { retryable: false }),
+    );
+    this.#abortStreamSync();
+  }
+
+  async #runCancelAndSettle(timeoutMs: number): Promise<CancelTurnResult> {
+    const settleAbort = new AbortController();
+    this.#cancelSettleAbortController = settleAbort;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const idlePromise = new Promise<boolean>((resolve) => {
+      this.#resolveCancelIdleWaiter = resolve;
+    });
+
+    if (timeoutMs <= 0) {
+      settleAbort.abort();
+      this.#notifyCancelIdleWaiter(false);
+    } else {
+      timer = setTimeout(() => {
+        settleAbort.abort();
+        this.#notifyCancelIdleWaiter(false);
+      }, timeoutMs);
+    }
+
+    try {
+      const idleObserved = await idlePromise;
+      this.#settlingCancel = false;
+      this.#abortStreamSync();
+
+      if (!idleObserved || settleAbort.signal.aborted) {
+        return { settledIdle: false };
+      }
+
+      if (this.#cancelPromise !== null) {
+        await Promise.race([
+          this.#cancelPromise,
+          new Promise<void>((resolve) => {
+            if (settleAbort.signal.aborted) {
+              resolve();
+              return;
+            }
+            settleAbort.signal.addEventListener('abort', () => resolve(), { once: true });
+          }),
+        ]);
+      }
+      if (settleAbort.signal.aborted) {
+        return { settledIdle: false };
+      }
+
+      const callOpts: ConnectCallOptions = {
+        signal: settleAbort.signal,
+        timeoutMs: Math.max(100, timeoutMs),
+      };
+      const [deltaSteps, metaRes] = await Promise.all([
+        fetchTrajectoryStepsFrom(this.#client, this.cascadeId, this.#baselineStepCount, callOpts),
+        this.#client.getCascadeTrajectoryGeneratorMetadata(
+          { cascadeId: this.cascadeId },
+          callOpts,
+        ),
+      ]);
+      if (settleAbort.signal.aborted) {
+        return { settledIdle: false };
+      }
+      const lastStep = deltaSteps.length > 0 ? deltaSteps[deltaSteps.length - 1] : undefined;
+      return {
+        settledIdle: true,
+        finalStepCount: this.#baselineStepCount + deltaSteps.length,
+        finalMetaCount: (metaRes.generatorMetadata ?? []).length,
+        ...(lastStep?.type !== undefined ? { lastStepType: lastStep.type } : {}),
+        ...(lastStep?.status !== undefined ? { lastStepStatus: lastStep.status } : {}),
+        deltaSteps,
+        ...(this.#resumeBaselinePlannerStepIndex >= 0
+          ? { resumePlannerStepIndex: this.#resumeBaselinePlannerStepIndex }
+          : {}),
+      };
+    } catch {
+      return { settledIdle: false };
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+      this.#settlingCancel = false;
+      this.#notifyCancelIdleWaiter(false);
+      this.#rejectAllPendingCallsSync(
+        new LgsvrError('canceled', 'Turn canceled', { retryable: false }),
+      );
+      this.#abortStreamSync();
+      if (this.#cancelSettleAbortController === settleAbort) {
+        this.#cancelSettleAbortController = null;
+      }
+      // Always finish awaiting the bounded best-effort CancelCascadeInvocation RPC
+      // (unless aborted by cancel({ skipRpc: true })) so releasing the session lock
+      // cannot let a late cancel RPC abort the subsequent turn on the same cascadeId.
+      if (this.#cancelPromise !== null) {
+        await this.#cancelPromise;
+      }
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -1155,7 +1346,11 @@ export class TurnCoordinator implements ActiveTurnHandle {
       return () => {};
     }
     const onAbort = (): void => {
-      void this.cancel();
+      if (this.#settleCancelOnAbort && !this.#enqueuingMidTurnMessages && !this.#settlingIdle) {
+        void this.cancelAndSettle();
+      } else {
+        void this.cancel();
+      }
     };
     signal.addEventListener('abort', onAbort, { once: true });
     return () => {
@@ -1199,8 +1394,16 @@ export class TurnCoordinator implements ActiveTurnHandle {
   ): void {
     const pump = async (): Promise<void> => {
       try {
-        while (!this.#terminated && !this.#settlingIdle) {
+        while ((!this.#terminated && !this.#settlingIdle) || this.#settlingCancel) {
           const next = await stream.next();
+          if (this.#settlingCancel) {
+            if (next.done) {
+              this.#notifyCancelIdleWaiter(false);
+              return;
+            }
+            this.#handleStreamFrame(next.value);
+            continue;
+          }
           if (this.#terminated || this.#settlingIdle) {
             return;
           }
@@ -1219,6 +1422,10 @@ export class TurnCoordinator implements ActiveTurnHandle {
             this.#streamOpened = true;
             this.#notifyStreamOpen();
             await Promise.resolve();
+            if (this.#settlingCancel) {
+              this.#handleStreamFrame(next.value);
+              continue;
+            }
             if (this.#terminated || this.#settlingIdle) {
               return;
             }
@@ -1226,12 +1433,17 @@ export class TurnCoordinator implements ActiveTurnHandle {
           this.#handleStreamFrame(next.value);
         }
       } catch (err) {
+        if (this.#settlingCancel) {
+          this.#notifyCancelIdleWaiter(false);
+          return;
+        }
         if (this.#terminated || this.#settlingIdle) {
           return;
         }
         this.#failTurn(classifyCascadeError(err));
       } finally {
         this.#notifyStreamOpen();
+        this.#notifyCancelIdleWaiter(false);
       }
     };
 
@@ -1239,6 +1451,13 @@ export class TurnCoordinator implements ActiveTurnHandle {
   }
 
   #handleStreamFrame(frame: StreamAgentStateUpdatesResponse): void {
+    if (this.#settlingCancel) {
+      if (frame.update?.status === 'CASCADE_RUN_STATUS_IDLE') {
+        this.#notifyCancelIdleWaiter(true);
+      }
+      return;
+    }
+
     if (this.#terminated || this.#settlingIdle) {
       return;
     }
@@ -1246,11 +1465,20 @@ export class TurnCoordinator implements ActiveTurnHandle {
     this.#resetInactivityTimer();
 
     const update = frame.update;
-    if (!update) {
+    if (!update || !this.#acceptingRunStatus) {
       return;
     }
 
     const status = update.status;
+    if (status === 'CASCADE_RUN_STATUS_CANCELING' && !this.#sawStepBeyondBaseline) {
+      // A prior turn's RUNNING -> CANCELING -> IDLE tail can overlap a newly attached stream
+      // before this turn produces any step beyond baselineStepCount. Clear activity/pending-idle
+      // so the old turn's trailing IDLE never settles this turn early, while allowing an
+      // external mid-turn cancel (after #sawStepBeyondBaseline) to settle promptly on IDLE.
+      this.#sawTurnActivity = false;
+      this.#pendingIdle = false;
+      return;
+    }
     if (status === 'CASCADE_RUN_STATUS_RUNNING') {
       this.#sawTurnActivity = true;
       this.#pendingIdle = false;
@@ -1274,6 +1502,7 @@ export class TurnCoordinator implements ActiveTurnHandle {
         if (step.metadata?.usage !== undefined) {
           this.#stepUsageByIndex.set(stepIndex, step.metadata.usage);
         }
+        this.#sawStepBeyondBaseline = true;
         this.#sawTurnActivity = true;
         this.#processStep(stepIndex, step);
         if (this.#terminated) {
@@ -1284,8 +1513,8 @@ export class TurnCoordinator implements ActiveTurnHandle {
     }
 
     if (status === 'CASCADE_RUN_STATUS_IDLE') {
-      // Ignore initial IDLE snapshot before turn activity is observed
-      if (!this.#sawTurnActivity) {
+      // Ignore initial IDLE snapshot before SendUserCascadeMessage dispatch and turn activity
+      if (!this.#acceptingRunStatus || !this.#sawTurnActivity) {
         return;
       }
       this.#pendingIdle = true;

@@ -18,8 +18,9 @@ const CURATED_MOD_CHECKS = [
   { name: 'context-1m', patchCount: 3 },
   {
     name: 'no-tool-output-truncation',
-    patchCount: 4,
+    patchCount: 5,
     forbiddenSymbolSubstrings: ['newOutputTruncationDecoratorV2026_10'],
+    requiredSymbolSuffixes: ['tools.NewProviderTool'],
   },
   {
     name: 'no-sonar-monitoring',

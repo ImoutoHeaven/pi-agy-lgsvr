@@ -62,6 +62,7 @@ import {
 } from './types.ts';
 import type {
   ActiveTurnHandle,
+  CancelTurnResult,
   CascadeMediaItem,
   CascadeSession,
   CatalogModel,
@@ -183,11 +184,15 @@ interface TurnLease {
 interface TurnExecutionOutcome {
   yieldedToolUse: boolean;
   settledDone: boolean;
+  usedContinuation: boolean;
+  sawNonCancelError: boolean;
   finalStepCount: number;
   finalMetaCount: number;
   accumulatedText: string;
   accumulatedThinking: string;
 }
+
+type CancelAnchorOrigin = 'initial_turn' | 'step1_resume' | 'step0_parked';
 
 interface ToolDeltaResult {
   deltaText: string;
@@ -651,6 +656,18 @@ function computePrefixKeys(params: {
     keys.push(hashNormalizedMessage(msg));
   }
   return keys;
+}
+
+function areStringArraysEqual(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function isStrictPrefix(prefix: readonly string[], full: readonly string[]): boolean {
@@ -1193,10 +1210,142 @@ function isValidVerifiedAnchor(anchor: TurnAnchor, serverSteps: readonly CortexS
   if (finalStep.type === 'CORTEX_STEP_TYPE_USER_INPUT') {
     return false;
   }
-  if (finalStep.status !== 'CORTEX_STEP_STATUS_DONE') {
+  if (
+    finalStep.status !== 'CORTEX_STEP_STATUS_DONE' &&
+    finalStep.status !== 'CORTEX_STEP_STATUS_CANCELED'
+  ) {
     return false;
   }
   return true;
+}
+
+function isToolExecutionStepType(type: CortexStep['type']): boolean {
+  return type === 'CORTEX_STEP_TYPE_GENERIC' || type === 'CORTEX_STEP_TYPE_MCP_TOOL';
+}
+
+function isValidCanceledAnchorResult(
+  origin: CancelAnchorOrigin,
+  cancelResult: CancelTurnResult,
+  minExclusiveStepCount: number,
+): cancelResult is CancelTurnResult & {
+  readonly settledIdle: true;
+  readonly finalStepCount: number;
+  readonly finalMetaCount: number;
+} {
+  if (
+    !cancelResult.settledIdle ||
+    cancelResult.finalStepCount === undefined ||
+    cancelResult.finalMetaCount === undefined ||
+    cancelResult.finalStepCount < 2 ||
+    cancelResult.finalStepCount <= minExclusiveStepCount
+  ) {
+    return false;
+  }
+  const deltaSteps = cancelResult.deltaSteps;
+  if (!deltaSteps || deltaSteps.length === 0) {
+    return false;
+  }
+  const deltaStartIndex = cancelResult.finalStepCount - deltaSteps.length;
+  const lastStep = deltaSteps[deltaSteps.length - 1];
+  if (!lastStep || lastStep.type === 'CORTEX_STEP_TYPE_USER_INPUT') {
+    return false;
+  }
+
+  if (origin === 'initial_turn') {
+    // Before any tool_use is yielded to Pi, Pi's transcript only has [..., U_N].
+    // Require no tool steps, no completed planner replies, and no error steps in this turn's delta;
+    // the tail must be PLANNER_RESPONSE(CANCELED) (skipped by DefaultSerializer).
+    if (
+      lastStep.type !== 'CORTEX_STEP_TYPE_PLANNER_RESPONSE' ||
+      lastStep.status !== 'CORTEX_STEP_STATUS_CANCELED'
+    ) {
+      return false;
+    }
+    for (let i = 0; i < deltaSteps.length - 1; i++) {
+      const step = deltaSteps[i];
+      if (!step) {
+        return false;
+      }
+      if (
+        isToolExecutionStepType(step.type) ||
+        step.type === 'CORTEX_STEP_TYPE_ERROR_MESSAGE' ||
+        (step.type === 'CORTEX_STEP_TYPE_PLANNER_RESPONSE' &&
+          step.status === 'CORTEX_STEP_STATUS_DONE')
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  if (origin === 'step0_parked') {
+    // Parked tools were canceled before returning to the server.
+    // Find the last PLANNER_RESPONSE(DONE) in deltaSteps; every step after it must be a CANCELED tool step.
+    let lastDonePlannerOffset = -1;
+    for (let i = deltaSteps.length - 1; i >= 0; i--) {
+      const step = deltaSteps[i];
+      if (
+        step?.type === 'CORTEX_STEP_TYPE_PLANNER_RESPONSE' &&
+        step.status === 'CORTEX_STEP_STATUS_DONE'
+      ) {
+        lastDonePlannerOffset = i;
+        break;
+      }
+    }
+    if (lastDonePlannerOffset < 0 || lastDonePlannerOffset >= deltaSteps.length - 1) {
+      return false;
+    }
+    for (let i = lastDonePlannerOffset + 1; i < deltaSteps.length; i++) {
+      const step = deltaSteps[i];
+      if (
+        !step ||
+        !isToolExecutionStepType(step.type) ||
+        step.status !== 'CORTEX_STEP_STATUS_CANCELED'
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // step1_resume: tools from resumePlannerStepIndex were delivered; validate EVERY step
+  // after resumePlannerStepIndex so a half-canceled parallel batch or an unyielded Round-2
+  // PLANNER_RESPONSE(DONE) + short-circuited tool never passes.
+  const resumePlannerIdx = cancelResult.resumePlannerStepIndex;
+  if (resumePlannerIdx === undefined || resumePlannerIdx < deltaStartIndex) {
+    return false;
+  }
+  const resumePlannerOffset = resumePlannerIdx - deltaStartIndex;
+  if (resumePlannerOffset >= deltaSteps.length - 1) {
+    return false;
+  }
+
+  let sawDoneTool = false;
+  let sawCanceledPlanner = false;
+  for (let i = resumePlannerOffset + 1; i < deltaSteps.length; i++) {
+    const step = deltaSteps[i];
+    if (!step) {
+      return false;
+    }
+    if (isToolExecutionStepType(step.type)) {
+      if (sawCanceledPlanner || step.status !== 'CORTEX_STEP_STATUS_DONE') {
+        return false;
+      }
+      sawDoneTool = true;
+      continue;
+    }
+    if (
+      step.type === 'CORTEX_STEP_TYPE_PLANNER_RESPONSE' &&
+      step.status === 'CORTEX_STEP_STATUS_CANCELED' &&
+      i === deltaSteps.length - 1
+    ) {
+      sawCanceledPlanner = true;
+      continue;
+    }
+    // Reject any DONE planner step, ERROR_MESSAGE, USER_INPUT, or unexpected trailing step.
+    return false;
+  }
+  return sawDoneTool;
 }
 
 function assertSafePersistencePath(targetPath: string, label: string): void {
@@ -1731,7 +1880,44 @@ export class LgsvrRuntime {
         // -------------------------------------------------------------------
         if (request.signal?.aborted) {
           if (existingSession !== undefined && existingSession.activeTurn !== null) {
-            await this.#teardownParkedTurn(existingSession);
+            const step0PrefixKeys = computePrefixKeys({
+              systemPrompt: request.systemPrompt,
+              messages: request.messages,
+            });
+            const step0Lookup = this.#matchCachedParkedContinuation(
+              existingSession,
+              request,
+              step0PrefixKeys,
+              true,
+            );
+            const allParkedResultsAborted =
+              step0Lookup !== null &&
+              step0Lookup.matched.resultsById.size > 0 &&
+              Array.from(step0Lookup.matched.resultsById.values()).every(
+                (res) => res.isError === true,
+              );
+
+            if (allParkedResultsAborted && existingSession.cascadeId.length > 0) {
+              const anchorPrefixKeys =
+                step0Lookup.matched.trailingUsers.length > 0
+                  ? step0PrefixKeys.slice(
+                      0,
+                      step0PrefixKeys.length - step0Lookup.matched.trailingUsers.length,
+                    )
+                  : step0PrefixKeys;
+              await this.#settleInterruptedTurn({
+                session: existingSession,
+                turn: existingSession.activeTurn,
+                origin: 'step0_parked',
+                anchorPrefixKeys,
+                minExclusiveStepCount: existingSession.lastStepCount,
+                expectedEpoch: turnResetEpoch,
+                expectedHostGeneration: this.#hostGeneration,
+                canAttemptCancelAnchor: true,
+              });
+            } else {
+              await this.#teardownParkedTurn(existingSession);
+            }
           }
           throw new LgsvrError('canceled', 'Turn canceled', {
             retryable: false,
@@ -1754,33 +1940,19 @@ export class LgsvrRuntime {
           messages: request.messages,
         });
 
-        const normalizedEffort = normalizeThinkingLevel(request.reasoningEffort);
-
         // -------------------------------------------------------------------
         // Step 1: Parked tool continuation (synchronous cached model lookup)
         // -------------------------------------------------------------------
         if (existingSession !== undefined) {
-          const step1Model =
-            this.#catalogCache.peek() !== null
-              ? this.#catalogCache.findModel(request.modelId)
-              : undefined;
-          const step1ModelEnum =
-            step1Model !== undefined
-              ? resolveModelEnumForRequest(step1Model, request.modelId, normalizedEffort)
-              : undefined;
-          const matched =
-            step1Model !== undefined && step1ModelEnum !== undefined
-              ? matchParkedContinuation(
-                  existingSession,
-                  request.modelId,
-                  step1Model,
-                  step1ModelEnum,
-                  incomingPrefixKeys,
-                  request.messages,
-                )
-              : null;
+          const step1Lookup = this.#matchCachedParkedContinuation(
+            existingSession,
+            request,
+            incomingPrefixKeys,
+            false,
+          );
 
-          if (matched !== null && step1ModelEnum !== undefined) {
+          if (step1Lookup !== null) {
+            const { matched, modelEnum: step1ModelEnum } = step1Lookup;
             const expectedTurn = existingSession.activeTurn!;
             const step1Run = await this.#acquireStep1TurnLease(
               existingSession,
@@ -1791,18 +1963,22 @@ export class LgsvrRuntime {
             if (step1Run !== null) {
               step1HandedOff = true;
               const { host, lease } = step1Run;
+              const step1HostGeneration = this.#hostGeneration;
               const drainState = {
                 activeTurn: expectedTurn as ActiveTurnHandle,
                 parkedForContinuation: false,
                 outcome: {
                   yieldedToolUse: false,
                   settledDone: false,
+                  usedContinuation: false,
+                  sawNonCancelError: false,
                   finalStepCount: existingSession.lastStepCount,
                   finalMetaCount: existingSession.lastMetaCount,
                   accumulatedText: '',
                   accumulatedThinking: '',
                 } as TurnExecutionOutcome,
               };
+              let step1QueuedUserMessageCount = 0;
 
               try {
                 existingSession.allowedTools = buildAllowedToolsMap(clonedTools);
@@ -1811,6 +1987,7 @@ export class LgsvrRuntime {
                 const toolDelta = consumeToolDelta(existingSession, clonedTools);
                 const { embeddedSystemUpdateBlocks, queuedUserMessages } =
                   partitionStep1TrailingUsers(matched.trailingUsers);
+                step1QueuedUserMessageCount = queuedUserMessages.length;
                 const embeddedResults = embedUpdatesIntoParkedResults(
                   expectedTurn.parkedCallIds,
                   matched.resultsById,
@@ -1852,18 +2029,35 @@ export class LgsvrRuntime {
               } finally {
                 if (!drainState.parkedForContinuation) {
                   try {
-                    host.mcpBridge.unregisterCascadeHandler(existingSession.cascadeId);
-                    this.#parkedSessions.delete(existingSession.sessionId);
-                    if (
-                      existingSession.activeTurn === drainState.activeTurn ||
-                      existingSession.activeTurn === expectedTurn
-                    ) {
-                      existingSession.activeTurn = null;
-                    }
                     if (!drainState.outcome.settledDone) {
-                      existingSession.dirty = true;
-                      saveResidentIfCurrent(existingSession);
-                      await drainState.activeTurn.cancel();
+                      const canAttemptCancelAnchor =
+                        this.#canAttemptCancelAnchor({
+                          session: existingSession,
+                          expectedEpoch: turnResetEpoch,
+                          expectedHostGeneration: step1HostGeneration,
+                          signal: request.signal,
+                          outcome: drainState.outcome,
+                        }) &&
+                        step1QueuedUserMessageCount === 0 &&
+                        drainState.activeTurn.resumedParkedCallsInCurrentPhase;
+
+                      await this.#settleInterruptedTurn({
+                        session: existingSession,
+                        turn: drainState.activeTurn,
+                        alsoClearTurn: expectedTurn,
+                        origin: 'step1_resume',
+                        anchorPrefixKeys: incomingPrefixKeys,
+                        minExclusiveStepCount: existingSession.lastStepCount,
+                        expectedEpoch: turnResetEpoch,
+                        expectedHostGeneration: step1HostGeneration,
+                        canAttemptCancelAnchor,
+                      });
+                    } else {
+                      this.#clearSettledTurnTracking(
+                        existingSession,
+                        drainState.activeTurn,
+                        expectedTurn,
+                      );
                     }
                   } finally {
                     lease.releaseActive();
@@ -1921,12 +2115,17 @@ export class LgsvrRuntime {
         outcome: {
           yieldedToolUse: false,
           settledDone: false,
+          usedContinuation: false,
+          sawNonCancelError: false,
           finalStepCount: 0,
           finalMetaCount: 0,
           accumulatedText: '',
           accumulatedThinking: '',
         },
       };
+      let committedInitialDelta = false;
+      let baselineStepCount = 0;
+      const runHostGeneration = this.#hostGeneration;
 
       try {
         this.#ensurePersistedLoaded();
@@ -1978,7 +2177,7 @@ export class LgsvrRuntime {
           );
         }
 
-        let baselineStepCount = 0;
+        baselineStepCount = 0;
         let baselineMetaCount = 0;
         let payload: { text: string; media: CascadeMediaItem[] } | null = null;
         let pendingToolDelta: ToolDeltaResult | null = null;
@@ -2152,6 +2351,43 @@ export class LgsvrRuntime {
                 .slice(0, candidate.index + 1)
                 .map((a) => cloneTurnAnchor(a));
 
+              // Forking at a CANCELED step appends a trailing CORTEX_STEP_TYPE_SYSTEM_MESSAGE (DONE)
+              // on the forked trajectory (steps.length = forkAtStepIndex + 2). Query trailing steps
+              // beyond candidate.anchor.stepCount so baselineStepCount and verification stay exact.
+              let forkedStepCount = candidate.anchor.stepCount;
+              try {
+                const extraForkSteps = await fetchTrajectoryStepsFrom(
+                  host.client,
+                  forkRes.newCascadeId,
+                  candidate.anchor.stepCount,
+                  { signal: request.signal },
+                );
+                if (extraForkSteps.length > 0) {
+                  forkedStepCount = candidate.anchor.stepCount + extraForkSteps.length;
+                  const allExtraSystemDone = extraForkSteps.every(
+                    (step) =>
+                      step.type === 'CORTEX_STEP_TYPE_SYSTEM_MESSAGE' &&
+                      step.status === 'CORTEX_STEP_STATUS_DONE',
+                  );
+                  if (allExtraSystemDone && copiedAnchors.length > 0) {
+                    const lastCopied = copiedAnchors[copiedAnchors.length - 1]!;
+                    copiedAnchors[copiedAnchors.length - 1] = {
+                      ...lastCopied,
+                      stepCount: forkedStepCount,
+                    };
+                  }
+                }
+              } catch (extraErr) {
+                if (
+                  request.signal?.aborted ||
+                  (extraErr instanceof LgsvrError && extraErr.code === 'canceled')
+                ) {
+                  orphanedResetCascadeId = forkRes.newCascadeId;
+                  throw extraErr;
+                }
+                // Best-effort alignment; keep candidate.anchor.stepCount if trailing query fails.
+              }
+
               const forkedSession: CascadeSession = {
                 sessionId: sessionKey!,
                 cascadeId: forkRes.newCascadeId,
@@ -2159,7 +2395,7 @@ export class LgsvrRuntime {
                 modelEnum: resolvedModelEnum,
                 dirty: false,
                 verified: true,
-                lastStepCount: candidate.anchor.stepCount,
+                lastStepCount: forkedStepCount,
                 lastMetaCount: candidate.anchor.metaCount,
                 turnAnchors: copiedAnchors,
                 advertisedToolDigests: new Map(candidate.sourceSession.advertisedToolDigests),
@@ -2380,7 +2616,7 @@ export class LgsvrRuntime {
         }
 
         const committedDelta = pendingToolDelta;
-        let committedInitialDelta = false;
+        committedInitialDelta = false;
         const wrappedClient: TurnCoordinatorClient = {
           sendUserCascadeMessage: async (req, opts) => {
             const res = await host.client.sendUserCascadeMessage(req, opts);
@@ -2414,6 +2650,7 @@ export class LgsvrRuntime {
           microSettleMs: this.#config.microSettleMs,
           cancelTimeoutMs: this.#config.cancelTimeoutMs,
           inactivityTimeoutMs: this.#config.turnInactivityTimeoutMs,
+          settleCancelOnAbort: isPersistent,
         });
 
         drainState.activeTurn = initialTurn;
@@ -2459,22 +2696,41 @@ export class LgsvrRuntime {
             const currentActiveTurn = drainState.activeTurn;
             if (currentActiveTurn !== null) {
               this.#activeEphemeralTurns.delete(currentActiveTurn);
-              host.mcpBridge.unregisterCascadeHandler(currentActiveTurn.cascadeId);
             }
 
-            if (isPersistent && sessionForTurn !== null) {
-              this.#parkedSessions.delete(sessionForTurn.sessionId);
-              if (currentActiveTurn !== null && sessionForTurn.activeTurn === currentActiveTurn) {
-                sessionForTurn.activeTurn = null;
+            if (currentActiveTurn !== null && !drainState.outcome.settledDone) {
+              if (isPersistent && sessionForTurn !== null) {
+                const canAttemptCancelAnchor =
+                  this.#canAttemptCancelAnchor({
+                    session: sessionForTurn,
+                    expectedEpoch: turnResetEpoch,
+                    expectedHostGeneration: runHostGeneration,
+                    signal: request.signal,
+                    outcome: drainState.outcome,
+                  }) && committedInitialDelta;
+
+                await this.#settleInterruptedTurn({
+                  session: sessionForTurn,
+                  turn: currentActiveTurn,
+                  origin: 'initial_turn',
+                  anchorPrefixKeys: incomingPrefixKeys,
+                  minExclusiveStepCount: baselineStepCount,
+                  expectedEpoch: turnResetEpoch,
+                  expectedHostGeneration: runHostGeneration,
+                  canAttemptCancelAnchor,
+                });
+              } else {
+                host.mcpBridge.unregisterCascadeHandler(currentActiveTurn.cascadeId);
+                await currentActiveTurn.cancel();
               }
+            } else if (isPersistent && sessionForTurn !== null) {
+              this.#clearSettledTurnTracking(sessionForTurn, currentActiveTurn);
               if (!drainState.outcome.settledDone && sessionForTurn.cascadeId.length > 0) {
                 sessionForTurn.dirty = true;
                 saveResidentIfCurrent(sessionForTurn);
               }
-            }
-
-            if (currentActiveTurn !== null && !drainState.outcome.settledDone) {
-              await currentActiveTurn.cancel();
+            } else if (currentActiveTurn !== null) {
+              host.mcpBridge.unregisterCascadeHandler(currentActiveTurn.cascadeId);
             }
 
             const deleteCid =
@@ -4831,7 +5087,9 @@ export class LgsvrRuntime {
         this.#recordTurnEvent(state.outcome, rawEvent);
         if (rawEvent.type === 'error') {
           if (isPersistent) {
-            if (boundSession.activeTurn === currentTurn) {
+            const keepActiveTurnForCancelSettle =
+              rawEvent.error.code === 'canceled' && signal?.aborted === true;
+            if (!keepActiveTurnForCancelSettle && boundSession.activeTurn === currentTurn) {
               boundSession.activeTurn = null;
             }
             this.#parkedSessions.delete(boundSession.sessionId);
@@ -4852,6 +5110,7 @@ export class LgsvrRuntime {
         hasThinkingOutput = true;
       }
       continuationCount += 1;
+      state.outcome.usedContinuation = true;
 
       if (!isPersistent) {
         this.#activeEphemeralTurns.delete(currentTurn);
@@ -4923,8 +5182,87 @@ export class LgsvrRuntime {
         outcome.finalMetaCount = event.finalMetaCount;
         break;
       case 'error':
+        if (event.error.code !== 'canceled') {
+          outcome.sawNonCancelError = true;
+        }
         break;
     }
+  }
+
+  #matchCachedParkedContinuation(
+    session: CascadeSession,
+    request: Pick<RuntimeTurnRequest, 'modelId' | 'reasoningEffort' | 'messages'>,
+    incomingPrefixKeys: readonly string[],
+    swallowErrors: boolean,
+  ): { matched: MatchedParkedContinuation; modelEnum: string } | null {
+    const cachedModel =
+      this.#catalogCache.peek() !== null
+        ? this.#catalogCache.findModel(request.modelId)
+        : undefined;
+    if (cachedModel === undefined) {
+      return null;
+    }
+    const modelEnum = resolveModelEnumForRequest(
+      cachedModel,
+      request.modelId,
+      normalizeThinkingLevel(request.reasoningEffort),
+    );
+    try {
+      const matched = matchParkedContinuation(
+        session,
+        request.modelId,
+        cachedModel,
+        modelEnum,
+        incomingPrefixKeys,
+        request.messages,
+      );
+      return matched !== null ? { matched, modelEnum } : null;
+    } catch (err) {
+      if (swallowErrors) {
+        return null;
+      }
+      throw err;
+    }
+  }
+
+  #commitSessionAnchor(
+    session: CascadeSession,
+    anchorPrefixKeys: readonly string[],
+    stepCount: number,
+    metaCount: number,
+    replaceIfSamePrefix: boolean,
+  ): void {
+    session.activeTurn = null;
+    session.dirty = false;
+    session.verified = true;
+    session.lastStepCount = stepCount;
+    session.lastMetaCount = metaCount;
+    session.lastUsedAt = Date.now();
+    this.#parkedSessions.delete(session.sessionId);
+
+    const nextAnchor: TurnAnchor = {
+      prefixKeys: [...anchorPrefixKeys],
+      stepCount,
+      metaCount,
+      knownTools: Object.fromEntries(session.knownTools),
+      routedViaCallTool: Array.from(session.routedViaCallTool),
+    };
+
+    const prevAnchor =
+      session.turnAnchors.length > 0
+        ? session.turnAnchors[session.turnAnchors.length - 1]
+        : undefined;
+    if (
+      replaceIfSamePrefix &&
+      prevAnchor !== undefined &&
+      areStringArraysEqual(prevAnchor.prefixKeys, nextAnchor.prefixKeys)
+    ) {
+      session.turnAnchors[session.turnAnchors.length - 1] = nextAnchor;
+    } else {
+      session.turnAnchors.push(nextAnchor);
+    }
+
+    this.#syncResidentToPersistedAndSave(session);
   }
 
   #finalizeSessionDone(
@@ -4932,14 +5270,6 @@ export class LgsvrRuntime {
     incomingPrefixKeys: readonly string[],
     outcome: TurnExecutionOutcome,
   ): void {
-    session.activeTurn = null;
-    session.dirty = false;
-    session.verified = true;
-    session.lastStepCount = outcome.finalStepCount;
-    session.lastMetaCount = outcome.finalMetaCount;
-    session.lastUsedAt = Date.now();
-    this.#parkedSessions.delete(session.sessionId);
-
     const finalAssistantMsg: NormalizedAssistantMessage = {
       role: 'assistant',
       text: outcome.accumulatedText,
@@ -4950,16 +5280,135 @@ export class LgsvrRuntime {
       ...incomingPrefixKeys,
       hashNormalizedMessage(finalAssistantMsg),
     ];
+    this.#commitSessionAnchor(
+      session,
+      anchorPrefixKeys,
+      outcome.finalStepCount,
+      outcome.finalMetaCount,
+      false,
+    );
+  }
 
-    session.turnAnchors.push({
-      prefixKeys: anchorPrefixKeys,
-      stepCount: outcome.finalStepCount,
-      metaCount: outcome.finalMetaCount,
-      knownTools: Object.fromEntries(session.knownTools),
-      routedViaCallTool: Array.from(session.routedViaCallTool),
-    });
+  #finalizeSessionCanceled(
+    session: CascadeSession,
+    anchorPrefixKeys: readonly string[],
+    cancelResult: { finalStepCount: number; finalMetaCount: number },
+  ): void {
+    this.#commitSessionAnchor(
+      session,
+      anchorPrefixKeys,
+      cancelResult.finalStepCount,
+      cancelResult.finalMetaCount,
+      true,
+    );
+  }
 
-    this.#syncResidentToPersistedAndSave(session);
+  #canAttemptCancelAnchor(params: {
+    session: CascadeSession;
+    expectedEpoch: number;
+    expectedHostGeneration: number;
+    signal?: AbortSignal;
+    outcome: TurnExecutionOutcome;
+  }): boolean {
+    const { session, expectedEpoch, expectedHostGeneration, signal, outcome } = params;
+    return (
+      !this.#disposed &&
+      this.#resetEpoch === expectedEpoch &&
+      this.#hostGeneration === expectedHostGeneration &&
+      this.#sessions.get(session.sessionId) === session &&
+      session.cascadeId.length > 0 &&
+      signal?.aborted === true &&
+      !outcome.usedContinuation &&
+      !outcome.sawNonCancelError &&
+      !outcome.yieldedToolUse
+    );
+  }
+
+  #clearSettledTurnTracking(
+    session: CascadeSession,
+    turn: ActiveTurnHandle | null,
+    alsoClearTurn?: ActiveTurnHandle,
+  ): void {
+    const cascadeId = turn?.cascadeId ?? session.cascadeId;
+    if (cascadeId.length > 0) {
+      this.#mcpBridge?.unregisterCascadeHandler(cascadeId);
+    }
+    this.#parkedSessions.delete(session.sessionId);
+    if (
+      (turn !== null && session.activeTurn === turn) ||
+      (alsoClearTurn !== undefined && session.activeTurn === alsoClearTurn)
+    ) {
+      session.activeTurn = null;
+    }
+  }
+
+  async #settleInterruptedTurn(params: {
+    session: CascadeSession;
+    turn: ActiveTurnHandle;
+    alsoClearTurn?: ActiveTurnHandle;
+    origin: CancelAnchorOrigin;
+    anchorPrefixKeys: readonly string[];
+    minExclusiveStepCount: number;
+    expectedEpoch: number;
+    expectedHostGeneration: number;
+    canAttemptCancelAnchor: boolean;
+  }): Promise<void> {
+    const {
+      session,
+      turn,
+      alsoClearTurn,
+      origin,
+      anchorPrefixKeys,
+      minExclusiveStepCount,
+      expectedEpoch,
+      expectedHostGeneration,
+      canAttemptCancelAnchor,
+    } = params;
+
+    // Prevent any new MCP tool dispatches while canceling, and pre-persist dirty=true
+    // BEFORE awaiting cancel/settle so dispose()/onExit/crash never leaves a falsely clean disk record.
+    // Keep session.activeTurn and #parkedSessions intact during await so #toolRefreshMutex
+    // never fires mid-cancel and dispose()/onExit/resetSession() can abort the settle wait immediately.
+    const cascadeId = turn.cascadeId || session.cascadeId;
+    if (cascadeId.length > 0) {
+      this.#mcpBridge?.unregisterCascadeHandler(cascadeId);
+    }
+    if (session.cascadeId.length > 0) {
+      session.dirty = true;
+      if (
+        !this.#disposed &&
+        this.#resetEpoch === expectedEpoch &&
+        this.#sessions.get(session.sessionId) === session
+      ) {
+        this.#syncResidentToPersistedAndSave(session);
+      }
+    }
+
+    try {
+      if (canAttemptCancelAnchor) {
+        const cancelResult = await turn.cancelAndSettle();
+        if (
+          !this.#disposed &&
+          this.#resetEpoch === expectedEpoch &&
+          this.#hostGeneration === expectedHostGeneration &&
+          this.#sessions.get(session.sessionId) === session &&
+          session.activeTurn === turn &&
+          isValidCanceledAnchorResult(origin, cancelResult, minExclusiveStepCount)
+        ) {
+          this.#finalizeSessionCanceled(session, anchorPrefixKeys, cancelResult);
+        }
+      } else {
+        await turn.cancel();
+      }
+    } finally {
+      this.#parkedSessions.delete(session.sessionId);
+      if (
+        session.activeTurn === turn ||
+        (alsoClearTurn !== undefined && session.activeTurn === alsoClearTurn)
+      ) {
+        session.activeTurn = null;
+      }
+    }
   }
 
   async #teardownParkedTurn(session: CascadeSession): Promise<void> {

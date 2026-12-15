@@ -2215,9 +2215,15 @@ describe('L5 Pi Coding Agent Extension Lifecycle & /agy-lgsvr Suite (100% offlin
       assert.equal(uiPi.providerHistory.length, historyBefore + 1);
       assert.equal(uiPi.providers.get(PROVIDER_ID).models.length, 3);
 
-      // In-place session replacement ('new') must keep subscription active
+      // Session replacement ('new') unsubscribes the outgoing ExtensionRunner mount cleanly
+      // (Pi 1.9.1 disposes & invalidates the outgoing runner immediately after session_shutdown).
       await uiPi.emit('session_shutdown', { type: 'session_shutdown', reason: 'new' }, uiCtx);
       const historyAfterNew = uiPi.providerHistory.length;
+      await sharedState.runtime.listModels({ force: true });
+      assert.equal(uiPi.providerHistory.length, historyAfterNew);
+
+      // If a legacy in-place host reuses the same mount and emits session_start('new'), it re-subscribes.
+      await uiPi.emit('session_start', { type: 'session_start', reason: 'new' }, uiCtx);
       await sharedState.runtime.listModels({ force: true });
       assert.equal(uiPi.providerHistory.length, historyAfterNew + 1);
 
@@ -2529,6 +2535,104 @@ describe('L5 Pi Coding Agent Extension Lifecycle & /agy-lgsvr Suite (100% offlin
     } finally {
       if (pi) await pi.emit('session_shutdown', { type: 'session_shutdown', reason: 'quit' }, uiCtx);
       if (fake) await fake.close();
+    }
+  });
+
+  it('prevents stale/invalidated ExtensionRunner mounts from throwing on catalog refresh after session switch or direct dispose', async () => {
+    await cleanupGlobalSingleton();
+    let fake = null;
+    const origConsoleError = console.error;
+    const consoleErrors = [];
+    console.error = (...args) => {
+      consoleErrors.push(args.map((a) => String(a)).join(' '));
+    };
+
+    try {
+      const seedPi = createMockPi();
+      agyLgsvrExtension(seedPi.api);
+      const sharedState = globalThis[SINGLETON_KEY];
+      await sharedState.runtime.dispose();
+
+      const { LgsvrRuntime } = await import('../src/runtime.ts');
+      sharedState.runtime = new LgsvrRuntime(undefined, {
+        async startServer(mcpUrl, mcpToken) {
+          fake = await createFakeLgsvr({ mcpUrl, mcpToken });
+          return fake.toServerHandle();
+        },
+      });
+
+      // 1. Outgoing runner on /resume is disposed & invalidated by Pi 1.9.1 right after session_shutdown
+      for (const reason of ['new', 'resume', 'fork']) {
+        const oldPi = createMockPi();
+        let invalidated = false;
+        const origRegister = oldPi.api.registerProvider;
+        oldPi.api.registerProvider = (name, config) => {
+          if (invalidated) {
+            throw new Error(
+              'This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx.',
+            );
+          }
+          return origRegister(name, config);
+        };
+        agyLgsvrExtension(oldPi.api);
+        const oldCtx = createSessionCtx(`switch-${reason}-sid`, true, PROVIDER_ID);
+        await oldPi.emit('session_start', { type: 'session_start', reason: 'startup' }, oldCtx);
+        await oldPi.emit('session_shutdown', { type: 'session_shutdown', reason }, oldCtx);
+        invalidated = true;
+
+        // Fresh mount after replacement
+        const newPi = createMockPi();
+        agyLgsvrExtension(newPi.api);
+        const newCtx = createSessionCtx(`switch-${reason}-next-sid`, true, PROVIDER_ID);
+        await newPi.emit('session_start', { type: 'session_start', reason }, newCtx);
+
+        await sharedState.runtime.listModels({ force: true });
+        assert.equal(newPi.providers.get(PROVIDER_ID).models.length, 3);
+        assert.deepEqual(consoleErrors, [], `stale listener must not error after ${reason}`);
+        await newPi.emit('session_shutdown', { type: 'session_shutdown', reason: 'reload' }, newCtx);
+      }
+
+      // 2. Direct SDK AgentSession.dispose() WITHOUT session_shutdown:
+      //    (a) onModelsChanged fires before any other mount prunes stale runners -> self-unsubscribes cleanly
+      const sdkPi = createMockPi();
+      let sdkInvalidated = false;
+      let sdkRegisterCallsAfterInvalidation = 0;
+      const origSdkRegister = sdkPi.api.registerProvider;
+      sdkPi.api.registerProvider = (name, config) => {
+        if (sdkInvalidated) {
+          sdkRegisterCallsAfterInvalidation += 1;
+          throw new Error(
+            'This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx.',
+          );
+        }
+        return origSdkRegister(name, config);
+      };
+      agyLgsvrExtension(sdkPi.api);
+      const sdkCtx = {
+        get hasUI() {
+          if (sdkInvalidated) throw new Error('This extension ctx is stale after session replacement or reload.');
+          return false;
+        },
+        sessionManager: { getSessionId: () => 'sdk-direct-dispose-sid' },
+      };
+      await sdkPi.emit('session_start', { type: 'session_start', reason: 'startup' }, sdkCtx);
+      sdkInvalidated = true;
+
+      // First refresh catches the stale API error, self-unsubscribes, and logs nothing
+      await sharedState.runtime.listModels({ force: true });
+      assert.equal(sdkRegisterCallsAfterInvalidation, 1);
+      assert.deepEqual(consoleErrors, []);
+
+      // Second refresh never invokes the unsubscribed stale listener again
+      await sharedState.runtime.listModels({ force: true });
+      assert.equal(sdkRegisterCallsAfterInvalidation, 1);
+      assert.deepEqual(consoleErrors, []);
+    } finally {
+      console.error = origConsoleError;
+      await cleanupGlobalSingleton();
+      if (fake) {
+        await fake.close();
+      }
     }
   });
 });

@@ -574,7 +574,7 @@ static void test_parse_curated_mods_dir(const char *dir_utf8) {
             assert(spec->patch_count == 3);
             saw_no_sonar_monitoring = true;
         } else if (strcmp(spec->name, "no-tool-output-truncation") == 0) {
-            assert(spec->patch_count == 4);
+            assert(spec->patch_count == 5);
             saw_no_tool_output_truncation = true;
         } else if (strcmp(spec->name, "parallel-mcp-tools") == 0) {
             assert(spec->patch_count == 2);

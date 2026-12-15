@@ -77,6 +77,7 @@ interface LgsvrSingletonState {
   activeSessions: Set<string>;
   uiSessions: Set<string>;
   mountedInstances: Set<symbol>;
+  mountTeardowns: Map<symbol, () => void>;
   runners: Map<symbol, RunnerState>;
   uiOwnerByRawSessionId: Map<string, symbol>;
   rawSessionOwners: Map<string, Set<symbol>>;
@@ -95,6 +96,7 @@ function createSingletonState(testHost?: TestHostOverrides): LgsvrSingletonState
     activeSessions: new Set<string>(),
     uiSessions: new Set<string>(),
     mountedInstances: new Set<symbol>(),
+    mountTeardowns: new Map<symbol, () => void>(),
     runners: new Map<symbol, RunnerState>(),
     uiOwnerByRawSessionId: new Map<string, symbol>(),
     rawSessionOwners: new Map<string, Set<symbol>>(),
@@ -155,6 +157,17 @@ function isRunnerContextInvalidated(probe: Partial<ExtensionContext> | undefined
   } catch {
     return true;
   }
+}
+
+function isInvalidatedExtensionApiError(err: unknown): boolean {
+  if (!(err instanceof Error)) {
+    return false;
+  }
+  const msg = err.message;
+  return (
+    msg.includes('stale after session replacement or reload') ||
+    msg.includes('API is no longer active')
+  );
 }
 
 function readCtxHasUI(ctx: Partial<ExtensionContext> | undefined): boolean | undefined {
@@ -376,6 +389,11 @@ function syncMountLiveness(state: LgsvrSingletonState, targetMountId: symbol): v
     }
   }
   state.mountedInstances.delete(targetMountId);
+  const teardown = state.mountTeardowns.get(targetMountId);
+  if (teardown !== undefined) {
+    state.mountTeardowns.delete(targetMountId);
+    teardown();
+  }
 }
 
 function detachRunnerFromState(
@@ -473,6 +491,11 @@ function pruneStaleRunners(state: LgsvrSingletonState): Promise<void> {
 }
 
 function clearAllSingletonTracking(state: LgsvrSingletonState): void {
+  const teardowns = Array.from(state.mountTeardowns.values());
+  state.mountTeardowns.clear();
+  for (const teardown of teardowns) {
+    teardown();
+  }
   state.activeSessions.clear();
   state.uiSessions.clear();
   state.mountedInstances.clear();
@@ -766,25 +789,54 @@ export default function agyLgsvrExtension(
 
   pi.registerProvider(PROVIDER_ID, baseProviderConfig);
 
-  let unsubscribeModels: (() => void) | undefined = initialState.runtime.onModelsChanged(
-    (models) => {
-      if (mountShutDown) {
-        return;
-      }
-      pi.registerProvider(PROVIDER_ID, {
-        ...baseProviderConfig,
-        models: toProviderModelConfigs(models),
-      });
-    },
-  );
+  let unsubscribeModels: (() => void) | undefined;
+  let subscribedState: LgsvrSingletonState | undefined;
 
   const teardownModelSubscription = (): void => {
+    const prevState = subscribedState;
+    subscribedState = undefined;
+    if (prevState !== undefined && prevState.mountTeardowns.get(mountId) === teardownModelSubscription) {
+      prevState.mountTeardowns.delete(mountId);
+    }
     if (unsubscribeModels !== undefined) {
       const fn = unsubscribeModels;
       unsubscribeModels = undefined;
       fn();
     }
   };
+
+  const ensureModelSubscription = (targetState: LgsvrSingletonState): void => {
+    if (mountShutDown) {
+      return;
+    }
+    if (unsubscribeModels !== undefined && subscribedState === targetState) {
+      targetState.mountTeardowns.set(mountId, teardownModelSubscription);
+      return;
+    }
+    teardownModelSubscription();
+    subscribedState = targetState;
+    targetState.mountTeardowns.set(mountId, teardownModelSubscription);
+    unsubscribeModels = targetState.runtime.onModelsChanged((models) => {
+      if (mountShutDown || unsubscribeModels === undefined) {
+        teardownModelSubscription();
+        return;
+      }
+      try {
+        pi.registerProvider(PROVIDER_ID, {
+          ...baseProviderConfig,
+          models: toProviderModelConfigs(models),
+        });
+      } catch (err) {
+        if (isInvalidatedExtensionApiError(err)) {
+          teardownModelSubscription();
+          return;
+        }
+        throw err;
+      }
+    });
+  };
+
+  ensureModelSubscription(initialState);
 
   const updateQuotaStatus = (ctx: Partial<ExtensionContext> | undefined): void => {
     if (!ctx || typeof ctx !== 'object' || isRunnerContextInvalidated(ctx)) {
@@ -823,6 +875,7 @@ export default function agyLgsvrExtension(
 
     mountShutDown = false;
     state.mountedInstances.add(mountId);
+    ensureModelSubscription(state);
     const runner = getOrCreateRunner(state, mountId, ctx);
     const hasUI = readCtxHasUI(ctx);
     const isEphemeral = payload['ephemeral'] === true;
@@ -867,6 +920,7 @@ export default function agyLgsvrExtension(
 
     mountShutDown = false;
     state.mountedInstances.add(mountId);
+    ensureModelSubscription(state);
     const runner = getOrCreateRunner(state, mountId, ctx);
     const hasUI = readCtxHasUI(ctx);
 
@@ -1008,7 +1062,7 @@ export default function agyLgsvrExtension(
       mountShutDown = true;
     }
 
-    if (reason === 'reload' || mountShutDown) {
+    if (reason === 'reload' || mountShutDown || !state.mountedInstances.has(mountId)) {
       teardownModelSubscription();
     }
 
