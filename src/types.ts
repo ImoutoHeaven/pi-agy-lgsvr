@@ -588,7 +588,7 @@ export interface TurnToolCall {
 export type TurnEvent =
   | { type: 'thinking_delta'; delta: string }
   | { type: 'text_delta'; delta: string }
-  | { type: 'tool_use'; toolCalls: TurnToolCall[] }
+  | { type: 'tool_use'; toolCalls: TurnToolCall[]; usage: TurnUsage }
   | {
       type: 'done';
       stopReason: 'stop' | 'length';

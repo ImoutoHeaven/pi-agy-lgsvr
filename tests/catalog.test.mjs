@@ -8,6 +8,9 @@ import * as catalogModule from '../src/catalog.ts';
 import {
   DEFAULT_CONTEXT_WINDOW,
   DEFAULT_MAX_OUTPUT_TOKENS,
+  MAX_MODEL_CATALOG_DISK_BYTES,
+  MAX_PERSISTED_CATALOG_MODELS,
+  MODEL_CATALOG_DISK_VERSION,
   ModelCatalogCache,
   fetchModelCatalog,
   formatQuotaReport,
@@ -15,6 +18,9 @@ import {
   formatQuotaSummary,
   formatRelativeReset,
   normalizeThinkingLevel,
+  parsePersistedModelCatalog,
+  serializeModelCatalogForDisk,
+  stripModelQuota,
 } from '../src/catalog.ts';
 import {
   ConnectClient,
@@ -1014,5 +1020,282 @@ describe('fake-lgsvr binary wire contract alignment (pagination, revert, fork, s
       if (fake2) await fake2.close();
       await bridge.close();
     }
+  });
+});
+
+describe('Persisted model catalog schema, sanitization & disk seeding (Cold-Start Spec §3.1)', () => {
+  it('stripModelQuota and serializeModelCatalogForDisk strip quota, clone nested maps, and cap at 256 models', () => {
+    assert.equal(MODEL_CATALOG_DISK_VERSION, 1);
+    assert.equal(MAX_MODEL_CATALOG_DISK_BYTES, 2 * 1024 * 1024);
+    assert.equal(MAX_PERSISTED_CATALOG_MODELS, 256);
+
+    const original = {
+      id: 'claude-sonnet-4-6',
+      modelEnum: 'MODEL_CLAUDE_SONNET_HIGH',
+      name: 'Claude Sonnet 4.6',
+      contextWindow: 1_000_000,
+      maxOutputTokens: 65_536,
+      supportsImages: true,
+      supportsThinking: true,
+      thinkingLevel: 'high',
+      effortVariants: { low: 'MODEL_CLAUDE_SONNET_LOW', high: 'MODEL_CLAUDE_SONNET_HIGH' },
+      defaultEffort: 'high',
+      rawVariantsById: {
+        'claude-sonnet-4-6-low': { tier: 'low', modelEnum: 'MODEL_CLAUDE_SONNET_LOW' },
+        'claude-sonnet-4-6-high': { tier: 'high', modelEnum: 'MODEL_CLAUDE_SONNET_HIGH' },
+      },
+      quota: { remainingFraction: 0.42, resetTime: '2026-12-15T00:00:00Z' },
+    };
+
+    const stripped = stripModelQuota(original);
+    assert.equal('quota' in stripped, false);
+    assert.deepEqual(stripped.effortVariants, original.effortVariants);
+    assert.equal(stripped.defaultEffort, 'high');
+    assert.deepEqual(stripped.rawVariantsById, original.rawVariantsById);
+
+    // Mutating returned nested objects must not mutate original
+    stripped.effortVariants.low = 'MUTATED';
+    stripped.rawVariantsById['claude-sonnet-4-6-low'].modelEnum = 'MUTATED';
+    assert.equal(original.effortVariants.low, 'MODEL_CLAUDE_SONNET_LOW');
+    assert.equal(original.rawVariantsById['claude-sonnet-4-6-low'].modelEnum, 'MODEL_CLAUDE_SONNET_LOW');
+
+    const manyModels = Array.from({ length: 300 }, (_, i) => ({
+      ...original,
+      id: `model-${i}`,
+      modelEnum: `MODEL_ENUM_${i}`,
+      name: `Model ${i}`,
+    }));
+    const payload = serializeModelCatalogForDisk(manyModels, { savedAt: 1_700_000_000_123.9 });
+    assert.equal(payload.version, 1);
+    assert.equal(payload.savedAt, 1_700_000_000_123);
+    assert.equal(payload.models.length, MAX_PERSISTED_CATALOG_MODELS);
+    assert.equal(payload.models[0]?.id, 'model-0');
+    assert.equal(payload.models[255]?.id, 'model-255');
+    for (const m of payload.models) {
+      assert.equal('quota' in m, false);
+    }
+  });
+
+  it('parsePersistedModelCatalog round-trips valid v1 JSON (with BOM), strips hand-injected quota, and rejects malformed envelopes', () => {
+    const validPayload = {
+      version: 1,
+      savedAt: 1_700_000_000_000,
+      models: [
+        {
+          id: 'gemini-3-pro',
+          modelEnum: 'MODEL_GEMINI_3_PRO_HIGH',
+          name: 'Gemini 3 Pro',
+          contextWindow: 1_048_576,
+          maxOutputTokens: 65_536,
+          supportsImages: true,
+          supportsThinking: true,
+          thinkingLevel: 'high',
+          effortVariants: { low: 'MODEL_GEMINI_3_PRO_LOW', high: 'MODEL_GEMINI_3_PRO_HIGH' },
+          defaultEffort: 'high',
+          rawVariantsById: {
+            'gemini-3-pro-low': { tier: 'low', modelEnum: 'MODEL_GEMINI_3_PRO_LOW' },
+            'gemini-3-pro-high': { tier: 'high', modelEnum: 'MODEL_GEMINI_3_PRO_HIGH' },
+          },
+          // Hand-injected quota on disk must be stripped unconditionally
+          quota: { remainingFraction: 0.99, resetTime: '2026-12-31T00:00:00Z' },
+        },
+      ],
+    };
+
+    const parsed = parsePersistedModelCatalog(`\uFEFF${JSON.stringify(validPayload)}`);
+    assert.ok(Array.isArray(parsed));
+    assert.equal(parsed.length, 1);
+    assert.equal(parsed[0].id, 'gemini-3-pro');
+    assert.equal('quota' in parsed[0], false);
+    assert.equal(parsed[0].contextWindow, 1_048_576);
+    assert.equal(parsed[0].maxOutputTokens, 65_536);
+    assert.equal(parsed[0].defaultEffort, 'high');
+    assert.deepEqual(parsed[0].effortVariants, validPayload.models[0].effortVariants);
+    assert.deepEqual(parsed[0].rawVariantsById, validPayload.models[0].rawVariantsById);
+
+    // Malformed outer envelopes return null
+    assert.equal(parsePersistedModelCatalog('{not valid json'), null);
+    assert.equal(parsePersistedModelCatalog('[]'), null);
+    assert.equal(parsePersistedModelCatalog('null'), null);
+    assert.equal(parsePersistedModelCatalog(JSON.stringify({ version: 2, savedAt: 1, models: [] })), null);
+    assert.equal(parsePersistedModelCatalog(JSON.stringify({ version: 1, savedAt: '100', models: [] })), null);
+    assert.equal(parsePersistedModelCatalog(JSON.stringify({ version: 1, savedAt: -1, models: [] })), null);
+    assert.equal(parsePersistedModelCatalog(JSON.stringify({ version: 1, models: [] })), null);
+    assert.equal(parsePersistedModelCatalog(JSON.stringify({ version: 1, savedAt: 0, models: {} })), null);
+  });
+
+  it('parsePersistedModelCatalog sanitizes malformed entries, clamps limits, filters variants, deduplicates by id, and caps at 256', () => {
+    const raw = JSON.stringify({
+      version: 1,
+      savedAt: 0,
+      models: [
+        null,
+        { id: '', modelEnum: 'MODEL_A' },
+        { id: 'MODEL_UNSPECIFIED', modelEnum: 'MODEL_A' },
+        { id: 'm-bad-enum', modelEnum: 'MODEL_UNKNOWN' },
+        {
+          id: '  m-clean  ',
+          modelEnum: '  MODEL_CLEAN  ',
+          name: '   ',
+          contextWindow: 500, // below 1024 -> DEFAULT_CONTEXT_WINDOW
+          maxOutputTokens: 9_999_999, // clamped to contextWindow
+          supportsImages: 'yes', // strict boolean -> false
+          supportsThinking: true,
+          effortVariants: {
+            bogus: 'MODEL_BOGUS',
+            low: '  MODEL_CLEAN_LOW  ',
+            high: '   ',
+          },
+          defaultEffort: 'high', // not in filtered effortVariants -> dropped
+          rawVariantsById: {
+            '': { tier: 'low', modelEnum: 'MODEL_X' },
+            'v-bad': { tier: 'invalid', modelEnum: 'MODEL_X' },
+            'v-good': { tier: 'low', modelEnum: 'MODEL_CLEAN_LOW' },
+          },
+          quota: { remainingFraction: 0.5 },
+        },
+        // Duplicate id -> dropped (keep first-seen)
+        {
+          id: 'm-clean',
+          modelEnum: 'MODEL_CLEAN_DUP',
+          name: 'Duplicate',
+          contextWindow: 200_000,
+          maxOutputTokens: 4_096,
+          supportsImages: true,
+          supportsThinking: false,
+        },
+        // Valid entry with small valid contextWindow to test maxOutputTokens clamp
+        {
+          id: 'm-small',
+          modelEnum: 'MODEL_SMALL',
+          name: 'Small Model',
+          contextWindow: 4_096,
+          maxOutputTokens: 8_192,
+          supportsImages: false,
+          supportsThinking: false,
+        },
+      ],
+    });
+
+    const parsed = parsePersistedModelCatalog(raw);
+    assert.ok(Array.isArray(parsed));
+    assert.equal(parsed.length, 2);
+
+    assert.deepEqual(parsed[0], {
+      id: 'm-clean',
+      modelEnum: 'MODEL_CLEAN',
+      name: 'm-clean',
+      contextWindow: DEFAULT_CONTEXT_WINDOW,
+      maxOutputTokens: DEFAULT_CONTEXT_WINDOW,
+      supportsImages: false,
+      supportsThinking: true,
+      effortVariants: { low: 'MODEL_CLEAN_LOW' },
+      rawVariantsById: { 'v-good': { tier: 'low', modelEnum: 'MODEL_CLEAN_LOW' } },
+    });
+
+    assert.deepEqual(parsed[1], {
+      id: 'm-small',
+      modelEnum: 'MODEL_SMALL',
+      name: 'Small Model',
+      contextWindow: 4_096,
+      maxOutputTokens: 4_096,
+      supportsImages: false,
+      supportsThinking: false,
+    });
+
+    // Verify 256-model cap even when input has >256 unique models
+    const oversized = JSON.stringify({
+      version: 1,
+      savedAt: 10,
+      models: Array.from({ length: 280 }, (_, i) => ({
+        id: `cap-${i}`,
+        modelEnum: `MODEL_CAP_${i}`,
+        name: `Cap ${i}`,
+        contextWindow: 100_000,
+        maxOutputTokens: 8_192,
+        supportsImages: false,
+        supportsThinking: false,
+      })),
+    });
+    const capped = parsePersistedModelCatalog(oversized);
+    assert.equal(capped?.length, 256);
+    assert.equal(capped?.[255]?.id, 'cap-255');
+  });
+
+  it('ModelCatalogCache.seedFromDisk and hasLiveSnapshot preserve non-fresh state even at now=0 and refresh on live get()', async () => {
+    let nowMs = 0;
+    const cache = new ModelCatalogCache({ ttlMs: 120_000, now: () => nowMs });
+
+    assert.equal(cache.peek(), null);
+    assert.equal(cache.isFresh(), false);
+    assert.equal(cache.hasLiveSnapshot(), false);
+
+    // Empty array is ignored
+    assert.equal(cache.seedFromDisk([]), false);
+    assert.equal(cache.peek(), null);
+
+    const seededInput = [
+      {
+        id: 'gemini-3-pro',
+        modelEnum: 'MODEL_GEMINI_3_PRO',
+        name: 'Gemini 3 Pro',
+        contextWindow: 1_000_000,
+        maxOutputTokens: 65_536,
+        supportsImages: true,
+        supportsThinking: true,
+        quota: { remainingFraction: 0.77, resetTime: '2026-12-15T00:00:00Z' },
+      },
+    ];
+    assert.equal(cache.seedFromDisk(seededInput), true);
+    assert.equal(cache.peek()?.length, 1);
+    assert.equal(cache.peek()?.[0]?.quota, undefined);
+    // Non-fresh even when fake clock is at 0
+    assert.equal(cache.isFresh(), false);
+    assert.equal(cache.hasLiveSnapshot(), false);
+
+    // Cannot overwrite already-populated cache
+    assert.equal(cache.seedFromDisk([{ ...seededInput[0], id: 'other' }]), false);
+    assert.equal(cache.peek()?.[0]?.id, 'gemini-3-pro');
+
+    // Live get() with force: false still fetches from server
+    nowMs = 1_000;
+    let fetchCalls = 0;
+    const fakeClient = {
+      async getAvailableModels() {
+        fetchCalls += 1;
+        return {
+          response: {
+            models: {
+              'gemini-3-pro': {
+                model: 'MODEL_GEMINI_3_PRO',
+                displayName: 'Gemini 3 Pro Live',
+                maxTokens: 1_000_000,
+                maxOutputTokens: 65_536,
+                supportsImages: true,
+                supportsThinking: true,
+                quotaInfo: { remainingFraction: 0.85 },
+              },
+            },
+          },
+        };
+      },
+    };
+
+    const live = await cache.get(fakeClient, { force: false });
+    assert.equal(fetchCalls, 1);
+    assert.equal(live.length, 1);
+    assert.equal(live[0]?.name, 'Gemini 3 Pro Live');
+    assert.equal(live[0]?.quota?.remainingFraction, 0.85);
+    assert.equal(cache.isFresh(), true);
+    assert.equal(cache.hasLiveSnapshot(), true);
+
+    // seedFromDisk does not overwrite live cache
+    assert.equal(cache.seedFromDisk(seededInput), false);
+    assert.equal(cache.peek()?.[0]?.name, 'Gemini 3 Pro Live');
+
+    // After TTL expiry: isFresh() becomes false while hasLiveSnapshot() stays true
+    nowMs = 121_001;
+    assert.equal(cache.isFresh(), false);
+    assert.equal(cache.hasLiveSnapshot(), true);
   });
 });

@@ -136,7 +136,7 @@ function resolveHomeDir(baseEnv: NodeJS.ProcessEnv, hasCustomEnv: boolean): stri
   return homedir();
 }
 
-function resolveCandidateIsolatedHome(
+export function resolveCandidateIsolatedHome(
   config: LgsvrConfig,
   baseEnv: NodeJS.ProcessEnv,
   hasCustomEnv: boolean,

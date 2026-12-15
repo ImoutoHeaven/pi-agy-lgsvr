@@ -4621,11 +4621,11 @@ export class LgsvrRuntime {
             state.outcome.yieldedToolUse = true;
             state.parkedForContinuation = true;
             lease.transferToParked(boundSession.sessionId);
-            yield { type: 'tool_use', toolCalls: unwrappedCalls };
+            yield { type: 'tool_use', toolCalls: unwrappedCalls, usage: rawEvent.usage };
             continue;
           }
           state.outcome.yieldedToolUse = true;
-          yield { type: 'tool_use', toolCalls: unwrappedCalls };
+          yield { type: 'tool_use', toolCalls: unwrappedCalls, usage: rawEvent.usage };
           continue;
         }
 

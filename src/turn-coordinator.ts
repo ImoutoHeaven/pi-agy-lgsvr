@@ -26,6 +26,7 @@ import type {
   CortexStep,
   CortexStepUsage,
   CortexToolCall,
+  GeneratorMetadataEntry,
   LgsvrErrorCode,
   McpToolCallHandler,
   McpToolResult,
@@ -664,6 +665,13 @@ export class TurnCoordinator implements ActiveTurnHandle {
   #shortCircuitedInBatchCount = 0;
   #lastStopReason: 'stop' | 'length' = 'stop';
 
+  // Per-phase usage watermark & step usage cache (Spec §3.2.B)
+  #phaseMetaWatermark: number;
+  #consumedThroughStepIndex: number;
+  readonly #stepUsageByIndex = new Map<number, CortexStepUsage>();
+  readonly #emittedUsageStepIndices = new Set<number>();
+  #yieldingToolBatch = false;
+
   // Turn lifecycle & stream state
   #started = false;
   #sawTurnActivity = false;
@@ -697,6 +705,8 @@ export class TurnCoordinator implements ActiveTurnHandle {
     this.cascadeId = options.cascadeId;
     this.#baselineStepCount = Math.max(0, Math.floor(options.baselineStepCount));
     this.#baselineMetaCount = Math.max(0, Math.floor(options.baselineMetaCount ?? 0));
+    this.#phaseMetaWatermark = this.#baselineMetaCount;
+    this.#consumedThroughStepIndex = this.#baselineStepCount - 1;
     this.expectedPreToolPrefixKeys = options.expectedPreToolPrefixKeys
       ? [...options.expectedPreToolPrefixKeys]
       : [];
@@ -1141,6 +1151,9 @@ export class TurnCoordinator implements ActiveTurnHandle {
         if (stepIndex < this.#baselineStepCount) {
           continue;
         }
+        if (step.metadata?.usage !== undefined) {
+          this.#stepUsageByIndex.set(stepIndex, step.metadata.usage);
+        }
         this.#sawTurnActivity = true;
         this.#processStep(stepIndex, step);
         if (this.#terminated) {
@@ -1239,6 +1252,7 @@ export class TurnCoordinator implements ActiveTurnHandle {
       this.#plannerResponseDone = false;
       this.#activePlannerPopulatedTools = false;
       this.#remainingExpectedToolCalls = [];
+      this.#lastStopReason = 'stop';
     }
 
     const isDone = step.status === 'CORTEX_STEP_STATUS_DONE';
@@ -1426,7 +1440,7 @@ export class TurnCoordinator implements ActiveTurnHandle {
   }
 
   #evaluateYield(_trigger: 'tool_call' | 'planner_done' | 'mcp_running' | 'mcp_status'): void {
-    if (this.#terminated || this.#settlingIdle || this.#phaseDone) {
+    if (this.#terminated || this.#settlingIdle || this.#phaseDone || this.#yieldingToolBatch) {
       return;
     }
     if (!this.#plannerResponseDone) {
@@ -1447,7 +1461,7 @@ export class TurnCoordinator implements ActiveTurnHandle {
       arrivedCount >= this.#remainingExpectedToolCalls.length
     ) {
       this.#clearMicroSettleTimer();
-      this.#triggerToolBatchYield();
+      void this.#triggerToolBatchYield();
       return;
     }
 
@@ -1469,13 +1483,14 @@ export class TurnCoordinator implements ActiveTurnHandle {
         this.#terminated ||
         this.#settlingIdle ||
         this.#phaseDone ||
+        this.#yieldingToolBatch ||
         !this.#plannerResponseDone ||
         this.#arrivedCalls.length === 0 ||
         this.#getRunningMcpCount() === 0
       ) {
         return;
       }
-      this.#triggerToolBatchYield();
+      void this.#triggerToolBatchYield();
     }, this.#microSettleMs);
   }
 
@@ -1527,9 +1542,97 @@ export class TurnCoordinator implements ActiveTurnHandle {
     }
   }
 
-  #triggerToolBatchYield(): void {
+  #collectPhaseUsage(options: {
+    allMeta?: readonly GeneratorMetadataEntry[];
+    stepsWithIndices?: ReadonlyArray<{ stepIndex: number; step: CortexStep }>;
+  }): TurnUsage {
+    if (options.stepsWithIndices !== undefined) {
+      for (const { stepIndex, step } of options.stepsWithIndices) {
+        if (stepIndex >= this.#baselineStepCount && step.metadata?.usage !== undefined) {
+          this.#stepUsageByIndex.set(stepIndex, step.metadata.usage);
+        }
+      }
+    }
+
+    const prevWatermark = this.#phaseMetaWatermark;
+
+    // Primary path (generatorMetadata)
+    if (options.allMeta !== undefined) {
+      const phaseMeta = options.allMeta.slice(prevWatermark);
+      const generatorUsages: CortexStepUsage[] = [];
+      for (const entry of phaseMeta) {
+        if (entry.chatModel?.usage) {
+          generatorUsages.push(entry.chatModel.usage);
+        }
+      }
+      this.#phaseMetaWatermark = Math.max(prevWatermark, options.allMeta.length);
+
+      if (generatorUsages.length > 0) {
+        let maxKnownStepIndex = -1;
+        for (const stepIdx of this.#stepUsageByIndex.keys()) {
+          if (stepIdx > maxKnownStepIndex) {
+            maxKnownStepIndex = stepIdx;
+          }
+          this.#emittedUsageStepIndices.add(stepIdx);
+        }
+        this.#consumedThroughStepIndex = Math.max(
+          this.#consumedThroughStepIndex,
+          this.#activePlannerStepIndex,
+          maxKnownStepIndex,
+        );
+        return computeTurnUsage(generatorUsages);
+      }
+    }
+
+    // Fallback path (step.metadata.usage)
+    const unemitted: Array<[number, CortexStepUsage]> = [];
+    for (const [stepIndex, usage] of this.#stepUsageByIndex.entries()) {
+      if (
+        stepIndex > this.#consumedThroughStepIndex &&
+        !this.#emittedUsageStepIndices.has(stepIndex)
+      ) {
+        unemitted.push([stepIndex, usage]);
+      }
+    }
+    unemitted.sort((a, b) => a[0] - b[0]);
+
+    if (unemitted.length > 0) {
+      let maxConsumedStepIndex = -1;
+      const unemittedUsages: CortexStepUsage[] = [];
+      for (const [stepIndex, usage] of unemitted) {
+        this.#emittedUsageStepIndices.add(stepIndex);
+        if (stepIndex > maxConsumedStepIndex) {
+          maxConsumedStepIndex = stepIndex;
+        }
+        unemittedUsages.push(usage);
+      }
+      this.#consumedThroughStepIndex = Math.max(
+        this.#consumedThroughStepIndex,
+        this.#activePlannerStepIndex,
+        maxConsumedStepIndex,
+      );
+      this.#phaseMetaWatermark = Math.max(
+        this.#phaseMetaWatermark,
+        prevWatermark + unemitted.length,
+      );
+      return computeTurnUsage(unemittedUsages);
+    }
+
+    return computeTurnUsage([]);
+  }
+
+  async #triggerToolBatchYield(): Promise<void> {
+    if (this.#yieldingToolBatch || this.#terminated || this.#canceled || this.#phaseDone) {
+      return;
+    }
+
+    this.#yieldingToolBatch = true;
+    this.#clearMicroSettleTimer();
+    this.#clearInactivityTimer();
+
     const batch = this.#arrivedCalls.splice(0, this.#arrivedCalls.length);
     if (batch.length === 0) {
+      this.#yieldingToolBatch = false;
       return;
     }
 
@@ -1582,15 +1685,55 @@ export class TurnCoordinator implements ActiveTurnHandle {
     }
 
     if (yieldedCalls.length === 0) {
+      this.#yieldingToolBatch = false;
+      this.#resetInactivityTimer();
+      this.#maybeSettlePendingIdle();
+      this.#evaluateYield('tool_call');
       return;
     }
 
-    // Pause inactivity watchdog while tools are parked in Pi (#parkedCalls.size > 0)
-    this.#clearInactivityTimer();
-    this.#phaseSubstantiveOutput = true;
-    this.#pendingEvents.push({ type: 'tool_use', toolCalls: yieldedCalls });
-    this.#phaseDone = true;
-    this.#wakeEventWaiter();
+    try {
+      let allMeta: readonly GeneratorMetadataEntry[] | undefined;
+      try {
+        const metaRes = await this.#client.getCascadeTrajectoryGeneratorMetadata(
+          { cascadeId: this.cascadeId },
+          { signal: this.#settleAbortController.signal },
+        );
+        allMeta = metaRes?.generatorMetadata;
+      } catch (err) {
+        if (
+          this.#terminated ||
+          this.#canceled ||
+          this.#settleAbortController.signal.aborted
+        ) {
+          return;
+        }
+        reportError('turn: fetch tool_use usage metadata', err);
+        allMeta = undefined;
+      }
+
+      if (this.#terminated || this.#canceled) {
+        return;
+      }
+
+      // Filter aborted parked calls BEFORE advancing usage watermarks
+      const stillParked = yieldedCalls.filter((tc) => this.#parkedCalls.has(tc.id));
+      if (stillParked.length === 0) {
+        this.#yieldingToolBatch = false;
+        this.#resetInactivityTimer();
+        this.#maybeSettlePendingIdle();
+        this.#evaluateYield('tool_call');
+        return;
+      }
+
+      const usage = this.#collectPhaseUsage({ allMeta });
+      this.#phaseSubstantiveOutput = true;
+      this.#pendingEvents.push({ type: 'tool_use', toolCalls: stillParked, usage });
+      this.#phaseDone = true;
+      this.#wakeEventWaiter();
+    } finally {
+      this.#yieldingToolBatch = false;
+    }
   }
 
   #findAndConsumeExpectedToolCall(
@@ -1641,7 +1784,8 @@ export class TurnCoordinator implements ActiveTurnHandle {
       this.parkedCallCount === 0 &&
       !this.#phaseDone &&
       !this.#terminated &&
-      !this.#settlingIdle
+      !this.#settlingIdle &&
+      !this.#yieldingToolBatch
     ) {
       this.#settlingIdle = true;
       this.#clearMicroSettleTimer();
@@ -1677,14 +1821,26 @@ export class TurnCoordinator implements ActiveTurnHandle {
       const finalMetaCount = allMeta.length;
 
       // Flush any unstreamed final cleaned thinking/text using absolute step index
+      const stepsWithIndices: Array<{ stepIndex: number; step: CortexStep }> = [];
       for (let j = 0; j < newSteps.length; j++) {
         const step = newSteps[j];
-        if (step?.type !== 'CORTEX_STEP_TYPE_PLANNER_RESPONSE') {
+        if (!step) {
           continue;
         }
         const absStepIndex = this.#baselineStepCount + j;
+        stepsWithIndices.push({ stepIndex: absStepIndex, step });
+        if (step.type !== 'CORTEX_STEP_TYPE_PLANNER_RESPONSE') {
+          continue;
+        }
+        if (absStepIndex > this.#activePlannerStepIndex) {
+          this.#activePlannerStepIndex = absStepIndex;
+          this.#lastStopReason = 'stop';
+        }
         this.#emitPlannerDeltas(absStepIndex, step, true);
-        if (step.plannerResponse?.stopReason !== undefined) {
+        if (
+          absStepIndex === this.#activePlannerStepIndex &&
+          step.plannerResponse?.stopReason !== undefined
+        ) {
           this.#lastStopReason = mapStopReason(step.plannerResponse.stopReason);
         }
       }
@@ -1704,28 +1860,11 @@ export class TurnCoordinator implements ActiveTurnHandle {
           ? 'stop'
           : this.#lastStopReason;
 
-      // Per-turn watermark & occupancy usage calculation (Spec §3.5 item 4)
-      const newMeta = allMeta.slice(this.#baselineMetaCount);
-      const generatorUsages: CortexStepUsage[] = [];
-      for (const entry of newMeta) {
-        if (entry.chatModel?.usage) {
-          generatorUsages.push(entry.chatModel.usage);
-        }
-      }
-
-      let usage: TurnUsage;
-      if (generatorUsages.length > 0) {
-        usage = computeTurnUsage(generatorUsages);
-      } else {
-        const stepUsages: CortexStepUsage[] = [];
-        for (const step of newSteps) {
-          const stepUsage = step?.metadata?.usage;
-          if (stepUsage) {
-            stepUsages.push(stepUsage);
-          }
-        }
-        usage = computeTurnUsage(stepUsages);
-      }
+      // Per-phase watermark & occupancy usage calculation (Spec §3.2.B)
+      const usage = this.#collectPhaseUsage({
+        allMeta,
+        stepsWithIndices,
+      });
 
       this.#terminated = true;
       this.#clearInactivityTimer();

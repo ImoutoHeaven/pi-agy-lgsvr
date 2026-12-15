@@ -31,6 +31,16 @@ import type {
 
 export { DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS };
 
+export const MODEL_CATALOG_DISK_VERSION = 1;
+export const MAX_MODEL_CATALOG_DISK_BYTES = 2 * 1024 * 1024; // 2 MiB
+export const MAX_PERSISTED_CATALOG_MODELS = 256;
+
+export interface PersistedModelCatalog {
+  version: 1;
+  savedAt: number;
+  models: CatalogModel[];
+}
+
 const MIN_VALID_CONTEXT_WINDOW = 1_024;
 
 export type QuotaDisplayMode = 'remaining' | 'used';
@@ -496,6 +506,217 @@ export function formatQuotaReport(
   return { text: lines.join('\n'), level };
 }
 
+/**
+ * Returns a shallow-cloned `CatalogModel` with live `quota` omitted and nested
+ * maps cloned so callers cannot mutate cached entries.
+ */
+export function stripModelQuota(model: CatalogModel): CatalogModel {
+  const stripped: CatalogModel = {
+    id: model.id,
+    modelEnum: model.modelEnum,
+    name: model.name,
+    contextWindow: model.contextWindow,
+    maxOutputTokens: model.maxOutputTokens,
+    supportsImages: model.supportsImages,
+    supportsThinking: model.supportsThinking,
+  };
+  if (model.thinkingLevel !== undefined) {
+    stripped.thinkingLevel = model.thinkingLevel;
+  }
+  if (model.effortVariants !== undefined) {
+    stripped.effortVariants = { ...model.effortVariants };
+  }
+  if (model.defaultEffort !== undefined) {
+    stripped.defaultEffort = model.defaultEffort;
+  }
+  if (model.rawVariantsById !== undefined) {
+    const clonedRaw: Record<string, { tier: ThinkingLevelName; modelEnum: string }> = {};
+    for (const [key, value] of Object.entries(model.rawVariantsById)) {
+      clonedRaw[key] = { tier: value.tier, modelEnum: value.modelEnum };
+    }
+    stripped.rawVariantsById = clonedRaw;
+  }
+  return stripped;
+}
+
+/**
+ * Serializes a sanitized, quota-free model catalog payload for disk persistence.
+ */
+export function serializeModelCatalogForDisk(
+  models: readonly CatalogModel[],
+  options?: { savedAt?: number },
+): PersistedModelCatalog {
+  const rawSavedAt = options?.savedAt;
+  const savedAt =
+    typeof rawSavedAt === 'number' && Number.isFinite(rawSavedAt) && rawSavedAt >= 0
+      ? Math.floor(rawSavedAt)
+      : Math.floor(Date.now());
+  return {
+    version: MODEL_CATALOG_DISK_VERSION,
+    savedAt,
+    models: models.slice(0, MAX_PERSISTED_CATALOG_MODELS).map(stripModelQuota),
+  };
+}
+
+function parseStrictPositiveInt(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    return undefined;
+  }
+  return Math.floor(value);
+}
+
+function parseExactThinkingLevel(value: unknown): ThinkingLevelName | undefined {
+  if (typeof value !== 'string') {
+    return undefined;
+  }
+  return THINKING_LEVEL_SET.has(value) ? (value as ThinkingLevelName) : undefined;
+}
+
+/**
+ * Parses and sanitizes a v1 `model-catalog.json` payload. Returns `null` if the
+ * outer envelope is malformed, or a sanitized `CatalogModel[]` with live `quota`
+ * unconditionally stripped.
+ */
+export function parsePersistedModelCatalog(rawText: string): CatalogModel[] | null {
+  const text = rawText.startsWith('\uFEFF') ? rawText.slice(1) : rawText;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!isPlainRecord(parsed)) {
+    return null;
+  }
+  if (parsed['version'] !== MODEL_CATALOG_DISK_VERSION) {
+    return null;
+  }
+  const savedAt = parsed['savedAt'];
+  if (typeof savedAt !== 'number' || !Number.isFinite(savedAt) || savedAt < 0) {
+    return null;
+  }
+  const rawModels = parsed['models'];
+  if (!Array.isArray(rawModels)) {
+    return null;
+  }
+
+  const models: CatalogModel[] = [];
+  const seenIds = new Set<string>();
+
+  for (const rawEntry of rawModels) {
+    if (models.length >= MAX_PERSISTED_CATALOG_MODELS) {
+      break;
+    }
+    if (!isPlainRecord(rawEntry)) {
+      continue;
+    }
+    const id = parseNonEmptyString(rawEntry['id']);
+    const modelEnum = parseNonEmptyString(rawEntry['modelEnum']);
+    if (id === undefined || modelEnum === undefined) {
+      continue;
+    }
+    if (UNSUPPORTED_MODEL_ENUMS.has(id) || UNSUPPORTED_MODEL_ENUMS.has(modelEnum)) {
+      continue;
+    }
+    if (seenIds.has(id)) {
+      continue;
+    }
+    seenIds.add(id);
+
+    const name = parseNonEmptyString(rawEntry['name']) ?? id;
+    const parsedContext = parseStrictPositiveInt(rawEntry['contextWindow']);
+    const contextWindow =
+      parsedContext !== undefined && parsedContext >= MIN_VALID_CONTEXT_WINDOW
+        ? parsedContext
+        : DEFAULT_CONTEXT_WINDOW;
+    const parsedMaxOutput = parseStrictPositiveInt(rawEntry['maxOutputTokens']);
+    const maxOutputTokens = Math.min(
+      parsedMaxOutput ?? DEFAULT_MAX_OUTPUT_TOKENS,
+      contextWindow,
+    );
+    const supportsImages = rawEntry['supportsImages'] === true;
+    const supportsThinking = rawEntry['supportsThinking'] === true;
+    const thinkingLevel = parseNonEmptyString(rawEntry['thinkingLevel']);
+
+    let effortVariants: Partial<Record<ThinkingLevelName, string>> | undefined;
+    const rawEffortVariants = rawEntry['effortVariants'];
+    if (isPlainRecord(rawEffortVariants)) {
+      const filtered: Partial<Record<ThinkingLevelName, string>> = {};
+      let count = 0;
+      for (const [k, v] of Object.entries(rawEffortVariants)) {
+        const tier = parseExactThinkingLevel(k);
+        const variantEnum = parseNonEmptyString(v);
+        if (tier !== undefined && variantEnum !== undefined) {
+          filtered[tier] = variantEnum;
+          count += 1;
+        }
+      }
+      if (count > 0) {
+        effortVariants = filtered;
+      }
+    }
+
+    let defaultEffort = parseExactThinkingLevel(rawEntry['defaultEffort']);
+    if (
+      defaultEffort !== undefined &&
+      effortVariants !== undefined &&
+      effortVariants[defaultEffort] === undefined
+    ) {
+      defaultEffort = undefined;
+    }
+
+    let rawVariantsById:
+      | Record<string, { tier: ThinkingLevelName; modelEnum: string }>
+      | undefined;
+    const rawVariants = rawEntry['rawVariantsById'];
+    if (isPlainRecord(rawVariants)) {
+      const filtered: Record<string, { tier: ThinkingLevelName; modelEnum: string }> = {};
+      let count = 0;
+      for (const [k, v] of Object.entries(rawVariants)) {
+        const variantId = parseNonEmptyString(k);
+        if (variantId === undefined || !isPlainRecord(v)) {
+          continue;
+        }
+        const tier = parseExactThinkingLevel(v['tier']);
+        const variantEnum = parseNonEmptyString(v['modelEnum']);
+        if (tier !== undefined && variantEnum !== undefined) {
+          filtered[variantId] = { tier, modelEnum: variantEnum };
+          count += 1;
+        }
+      }
+      if (count > 0) {
+        rawVariantsById = filtered;
+      }
+    }
+
+    const sanitized: CatalogModel = {
+      id,
+      modelEnum,
+      name,
+      contextWindow,
+      maxOutputTokens,
+      supportsImages,
+      supportsThinking,
+    };
+    if (thinkingLevel !== undefined) {
+      sanitized.thinkingLevel = thinkingLevel;
+    }
+    if (effortVariants !== undefined) {
+      sanitized.effortVariants = effortVariants;
+    }
+    if (defaultEffort !== undefined) {
+      sanitized.defaultEffort = defaultEffort;
+    }
+    if (rawVariantsById !== undefined) {
+      sanitized.rawVariantsById = rawVariantsById;
+    }
+
+    models.push(sanitized);
+  }
+
+  return models;
+}
+
 export interface ModelCatalogCacheOptions {
   ttlMs?: number;
   now?: () => number;
@@ -521,10 +742,23 @@ export class ModelCatalogCache {
   }
 
   isFresh(): boolean {
-    if (this.#models === null) {
+    if (this.#models === null || this.#fetchedAt <= 0) {
       return false;
     }
     return this.#now() - this.#fetchedAt < this.#ttlMs;
+  }
+
+  hasLiveSnapshot(): boolean {
+    return this.#models !== null && this.#fetchedAt > 0;
+  }
+
+  seedFromDisk(models: readonly CatalogModel[]): boolean {
+    if (this.#models !== null || models.length === 0) {
+      return false;
+    }
+    this.#models = models.map(stripModelQuota);
+    this.#fetchedAt = 0;
+    return true;
   }
 
   invalidate(): void {

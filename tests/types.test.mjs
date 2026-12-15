@@ -147,4 +147,29 @@ describe('L0 types & shared helpers', () => {
     assert.match(match[0], /\breadonly persistentHomeDir\?:\s*string;/);
     assert.doesNotMatch(match[0], /\bgeminiDir\b/);
   });
+
+  it('requires usage: TurnUsage on TurnEvent tool_use variant', () => {
+    const source = readFileSync(new URL('../src/types.ts', import.meta.url), 'utf8');
+    const match = source.match(/export type TurnEvent =[\s\S]*?\r?\n\r?\n/);
+    assert.ok(match, 'TurnEvent union must exist in src/types.ts');
+    assert.match(
+      match[0],
+      /\{\s*type:\s*'tool_use';\s*toolCalls:\s*TurnToolCall\[\];\s*usage:\s*TurnUsage\s*\}/,
+    );
+
+    const sampleEvent = {
+      type: 'tool_use',
+      toolCalls: [{ id: 'tc-1', name: 'read_file', arguments: { path: 'README.md' } }],
+      usage: {
+        input: 120,
+        output: 30,
+        cacheRead: 40,
+        cacheWrite: 10,
+        thinkingOutput: 12,
+        totalTokens: 200,
+      },
+    };
+    assert.equal(sampleEvent.type, 'tool_use');
+    assert.equal(sampleEvent.usage.totalTokens, 200);
+  });
 });

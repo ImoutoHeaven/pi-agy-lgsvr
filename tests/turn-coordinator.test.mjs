@@ -927,6 +927,7 @@ describe('TurnCoordinator (L2)', () => {
           { id: 'tc-second', name: 'read_file', arguments: { path: 'b.txt', a: 2 } },
           { id: 'tc-first', name: 'read_file', arguments: { path: 'a.txt', a: 1 } },
         ],
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
       },
     ]);
 
@@ -1085,6 +1086,7 @@ describe('TurnCoordinator (L2)', () => {
       {
         type: 'tool_use',
         toolCalls: [{ id: 'id-B', name: 'toolB', arguments: { y: 2 } }],
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
       },
     ]);
 
@@ -1196,6 +1198,7 @@ describe('TurnCoordinator (L2)', () => {
       {
         type: 'tool_use',
         toolCalls: [{ id: 'id-allowed', name: 'allowed_tool', arguments: { ok: 1 } }],
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
       },
     ]);
 
@@ -1300,6 +1303,7 @@ describe('TurnCoordinator (L2)', () => {
       {
         type: 'tool_use',
         toolCalls: [{ id: 'sc-v1', name: 'v1', arguments: {} }],
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
       },
     ]);
     await coordStaggerSc.cancel({ skipRpc: true });
@@ -1542,6 +1546,7 @@ describe('TurnCoordinator (L2)', () => {
       {
         type: 'tool_use',
         toolCalls: [{ id: 'id-good-r2', name: 'good_r2', arguments: { k: 1 } }],
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
       },
     ]);
 
@@ -2618,5 +2623,750 @@ describe('TurnCoordinator (L2)', () => {
     // Calling cancel() in finally must reuse the in-flight cancel promise, not send a second RPC
     await coord.cancel();
     assert.equal(cancelCalls, 1);
+  });
+
+  it('emits per-phase usage on mid-loop tool_use and done across sequential rounds without double-counting and preserves finalMetaCount', async () => {
+    let generatorMetadata = [
+      {
+        chatModel: {
+          usage: {
+            inputTokens: 1_000,
+            outputTokens: 120,
+            thinkingOutputTokens: 30,
+            cacheReadTokens: 400,
+            cacheCreationTokens: 50,
+          },
+        },
+      },
+    ];
+    const stub = createStubClient({
+      steps: [
+        { type: 'CORTEX_STEP_TYPE_USER_INPUT' },
+        { type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', status: 'CORTEX_STEP_STATUS_DONE' },
+        { type: 'CORTEX_STEP_TYPE_MCP_TOOL', status: 'CORTEX_STEP_STATUS_DONE' },
+        {
+          type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+          status: 'CORTEX_STEP_STATUS_DONE',
+          plannerResponse: { response: 'Final answer' },
+        },
+      ],
+      async getCascadeTrajectoryGeneratorMetadata() {
+        return { generatorMetadata };
+      },
+    });
+
+    const coord = new TurnCoordinator({
+      client: stub.client,
+      cascadeId: 'cascade-seq-usage',
+      baselineStepCount: 0,
+      baselineMetaCount: 0,
+      microSettleMs: 5_000,
+    });
+
+    const p1 = collectEvents(
+      coord.start({
+        items: [{ text: 'Call tool then answer' }],
+        modelEnum: 'MODEL_PLACEHOLDER_M18',
+      }),
+    );
+    await stub.streamStarted;
+    await new Promise((r) => setTimeout(r, 10));
+
+    stub.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: {
+            indices: [1, 2],
+            steps: [
+              {
+                type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                status: 'CORTEX_STEP_STATUS_DONE',
+                plannerResponse: {
+                  toolCalls: [{ id: 'tc-r1', name: 'read_file', argumentsJson: '{"path":"a.ts"}' }],
+                },
+              },
+              { type: 'CORTEX_STEP_TYPE_MCP_TOOL', status: 'CORTEX_STEP_STATUS_RUNNING' },
+            ],
+          },
+        },
+      },
+    });
+
+    const call1 = coord.handleToolCall('read_file', { path: 'a.ts' }, new AbortController().signal);
+    const ev1 = await p1;
+    assert.deepEqual(ev1, [
+      {
+        type: 'tool_use',
+        toolCalls: [{ id: 'tc-r1', name: 'read_file', arguments: { path: 'a.ts' } }],
+        usage: {
+          input: 1_000,
+          output: 120,
+          cacheRead: 400,
+          cacheWrite: 50,
+          thinkingOutput: 30,
+          totalTokens: 1_570,
+        },
+      },
+    ]);
+
+    // Round 2 adds a second generatorMetadata entry
+    generatorMetadata = [
+      ...generatorMetadata,
+      {
+        chatModel: {
+          usage: {
+            inputTokens: 1_400,
+            outputTokens: 80,
+            thinkingOutputTokens: 15,
+            cacheReadTokens: 900,
+            cacheCreationTokens: 0,
+          },
+        },
+      },
+    ];
+
+    const p2 = collectEvents(
+      coord.resumeWithToolResults(
+        new Map([['tc-r1', { content: [{ type: 'text', text: 'file body' }] }]]),
+      ),
+    );
+    await call1;
+
+    stub.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: {
+            indices: [2, 3],
+            steps: [
+              { type: 'CORTEX_STEP_TYPE_MCP_TOOL', status: 'CORTEX_STEP_STATUS_DONE' },
+              {
+                type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                status: 'CORTEX_STEP_STATUS_DONE',
+                plannerResponse: { response: 'Final answer' },
+              },
+            ],
+          },
+        },
+      },
+    });
+    stub.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_IDLE' } });
+
+    const ev2 = await p2;
+    assert.deepEqual(ev2, [
+      { type: 'text_delta', delta: 'Final answer' },
+      {
+        type: 'done',
+        stopReason: 'stop',
+        finalStepCount: 4,
+        finalMetaCount: 2,
+        usage: {
+          input: 1_400,
+          output: 80,
+          cacheRead: 900,
+          cacheWrite: 0,
+          thinkingOutput: 15,
+          totalTokens: 2_380,
+        },
+      },
+    ]);
+  });
+
+  it('emits real usage on Batch 1 and zero usage on Batch 2 for serialized multi-tool batches from a single PLANNER_RESPONSE', async () => {
+    let generatorMetadata = [
+      {
+        chatModel: {
+          usage: { inputTokens: 500, outputTokens: 60, cacheReadTokens: 100 },
+        },
+      },
+    ];
+    const stub = createStubClient({
+      steps: [
+        { type: 'CORTEX_STEP_TYPE_USER_INPUT' },
+        { type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', status: 'CORTEX_STEP_STATUS_DONE' },
+        { type: 'CORTEX_STEP_TYPE_MCP_TOOL', status: 'CORTEX_STEP_STATUS_DONE' },
+        { type: 'CORTEX_STEP_TYPE_MCP_TOOL', status: 'CORTEX_STEP_STATUS_DONE' },
+        {
+          type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+          status: 'CORTEX_STEP_STATUS_DONE',
+          plannerResponse: { response: 'Both tools complete' },
+        },
+      ],
+      async getCascadeTrajectoryGeneratorMetadata() {
+        return { generatorMetadata };
+      },
+    });
+
+    const coord = new TurnCoordinator({
+      client: stub.client,
+      cascadeId: 'cascade-serialized-batches',
+      baselineStepCount: 0,
+      baselineMetaCount: 0,
+      microSettleMs: 15,
+    });
+
+    const p1 = collectEvents(
+      coord.start({
+        items: [{ text: 'Run two tools sequentially' }],
+        modelEnum: 'MODEL_PLACEHOLDER_M18',
+      }),
+    );
+    await stub.streamStarted;
+    await new Promise((r) => setTimeout(r, 10));
+
+    stub.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: {
+            indices: [1, 2, 3],
+            steps: [
+              {
+                type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                status: 'CORTEX_STEP_STATUS_DONE',
+                plannerResponse: {
+                  toolCalls: [
+                    { id: 'ser-A', name: 'toolA', argumentsJson: '{"n":1}' },
+                    { id: 'ser-B', name: 'toolB', argumentsJson: '{"n":2}' },
+                  ],
+                },
+              },
+              { type: 'CORTEX_STEP_TYPE_MCP_TOOL', status: 'CORTEX_STEP_STATUS_RUNNING' },
+              { type: 'CORTEX_STEP_TYPE_MCP_TOOL', status: 'CORTEX_STEP_STATUS_PENDING' },
+            ],
+          },
+        },
+      },
+    });
+
+    const callA = coord.handleToolCall('toolA', { n: 1 }, new AbortController().signal);
+    const ev1 = await p1;
+    assert.deepEqual(ev1, [
+      {
+        type: 'tool_use',
+        toolCalls: [{ id: 'ser-A', name: 'toolA', arguments: { n: 1 } }],
+        usage: { input: 500, output: 60, cacheRead: 100, cacheWrite: 0, totalTokens: 660 },
+      },
+    ]);
+
+    const p2 = collectEvents(
+      coord.resumeWithToolResults(new Map([['ser-A', { content: [{ type: 'text', text: 'ok A' }] }]])),
+    );
+    await callA;
+
+    stub.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: {
+            indices: [2, 3],
+            steps: [
+              { type: 'CORTEX_STEP_TYPE_MCP_TOOL', status: 'CORTEX_STEP_STATUS_DONE' },
+              { type: 'CORTEX_STEP_TYPE_MCP_TOOL', status: 'CORTEX_STEP_STATUS_RUNNING' },
+            ],
+          },
+        },
+      },
+    });
+
+    const callB = coord.handleToolCall('toolB', { n: 2 }, new AbortController().signal);
+    const ev2 = await p2;
+    assert.deepEqual(ev2, [
+      {
+        type: 'tool_use',
+        toolCalls: [{ id: 'ser-B', name: 'toolB', arguments: { n: 2 } }],
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
+      },
+    ]);
+
+    // Post-tool generation adds a second metadata entry
+    generatorMetadata = [
+      ...generatorMetadata,
+      { chatModel: { usage: { inputTokens: 800, outputTokens: 45, cacheReadTokens: 300 } } },
+    ];
+    const p3 = collectEvents(
+      coord.resumeWithToolResults(new Map([['ser-B', { content: [{ type: 'text', text: 'ok B' }] }]])),
+    );
+    await callB;
+
+    stub.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: {
+            indices: [3, 4],
+            steps: [
+              { type: 'CORTEX_STEP_TYPE_MCP_TOOL', status: 'CORTEX_STEP_STATUS_DONE' },
+              {
+                type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                status: 'CORTEX_STEP_STATUS_DONE',
+                plannerResponse: { response: 'Both tools complete' },
+              },
+            ],
+          },
+        },
+      },
+    });
+    stub.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_IDLE' } });
+
+    const ev3 = await p3;
+    assert.equal(ev3.at(-1)?.type, 'done');
+    assert.deepEqual(ev3.at(-1)?.usage, {
+      input: 800,
+      output: 45,
+      cacheRead: 300,
+      cacheWrite: 0,
+      totalTokens: 1_145,
+    });
+    assert.equal(ev3.at(-1)?.finalMetaCount, 2);
+  });
+
+  it('maintains bidirectional Fallback->Primary and Primary->Fallback watermark consistency without double-counting', async (t) => {
+    t.mock.method(console, 'error', () => {});
+
+    // Subcase A: Fallback -> Primary
+    let metaCallsA = 0;
+    const stubA = createStubClient({
+      steps: [
+        { type: 'CORTEX_STEP_TYPE_USER_INPUT' },
+        {
+          type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+          metadata: { usage: { inputTokens: 300, outputTokens: 40 } },
+        },
+        { type: 'CORTEX_STEP_TYPE_MCP_TOOL' },
+        {
+          type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+          status: 'CORTEX_STEP_STATUS_DONE',
+          plannerResponse: { response: 'Done FP' },
+        },
+      ],
+      async getCascadeTrajectoryGeneratorMetadata() {
+        metaCallsA += 1;
+        if (metaCallsA === 1) {
+          throw new LgsvrError('unavailable', 'transient metadata error', { retryable: true });
+        }
+        // Round 2 catches up and returns BOTH Round 1 and Round 2 metadata entries
+        return {
+          generatorMetadata: [
+            { chatModel: { usage: { inputTokens: 300, outputTokens: 40 } } },
+            { chatModel: { usage: { inputTokens: 450, outputTokens: 55 } } },
+          ],
+        };
+      },
+    });
+
+    const coordA = new TurnCoordinator({
+      client: stubA.client,
+      cascadeId: 'cascade-fp',
+      baselineStepCount: 0,
+      baselineMetaCount: 0,
+      microSettleMs: 5_000,
+    });
+    const pA1 = collectEvents(
+      coordA.start({ items: [{ text: 'FP' }], modelEnum: 'MODEL_PLACEHOLDER_M18' }),
+    );
+    await stubA.streamStarted;
+    await new Promise((r) => setTimeout(r, 10));
+
+    stubA.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: {
+            indices: [1, 2],
+            steps: [
+              {
+                type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                status: 'CORTEX_STEP_STATUS_DONE',
+                metadata: { usage: { inputTokens: 300, outputTokens: 40 } },
+                plannerResponse: {
+                  toolCalls: [{ id: 'fp-1', name: 'ping', argumentsJson: '{}' }],
+                },
+              },
+              { type: 'CORTEX_STEP_TYPE_MCP_TOOL', status: 'CORTEX_STEP_STATUS_RUNNING' },
+            ],
+          },
+        },
+      },
+    });
+
+    const callA = coordA.handleToolCall('ping', {}, new AbortController().signal);
+    const evA1 = await pA1;
+    assert.deepEqual(evA1[0]?.usage, {
+      input: 300,
+      output: 40,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 340,
+    });
+
+    const pA2 = collectEvents(
+      coordA.resumeWithToolResults(new Map([['fp-1', { content: [{ type: 'text', text: 'pong' }] }]])),
+    );
+    await callA;
+    stubA.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_IDLE' } });
+    const evA2 = await pA2;
+    assert.equal(evA2.at(-1)?.type, 'done');
+    assert.deepEqual(evA2.at(-1)?.usage, {
+      input: 450,
+      output: 55,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 505,
+    });
+    assert.equal(evA2.at(-1)?.finalMetaCount, 2);
+
+    // Subcase B: Primary -> Fallback
+    let metaCallsB = 0;
+    const stubB = createStubClient({
+      steps: [
+        { type: 'CORTEX_STEP_TYPE_USER_INPUT' },
+        {
+          type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+          // Round 1 step.metadata.usage only appears later in fetchTrajectoryStepsFrom!
+          metadata: { usage: { inputTokens: 600, outputTokens: 70 } },
+        },
+        { type: 'CORTEX_STEP_TYPE_MCP_TOOL' },
+        {
+          type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+          status: 'CORTEX_STEP_STATUS_DONE',
+          metadata: { usage: { inputTokens: 750, outputTokens: 35 } },
+          plannerResponse: { response: 'Done PF' },
+        },
+      ],
+      async getCascadeTrajectoryGeneratorMetadata() {
+        metaCallsB += 1;
+        if (metaCallsB === 1) {
+          return {
+            generatorMetadata: [
+              { chatModel: { usage: { inputTokens: 600, outputTokens: 70 } } },
+            ],
+          };
+        }
+        // Round 2 returns no new generatorMetadata -> falls back to step.metadata.usage
+        return { generatorMetadata: [] };
+      },
+    });
+
+    const coordB = new TurnCoordinator({
+      client: stubB.client,
+      cascadeId: 'cascade-pf',
+      baselineStepCount: 0,
+      baselineMetaCount: 0,
+      microSettleMs: 5_000,
+    });
+    const pB1 = collectEvents(
+      coordB.start({ items: [{ text: 'PF' }], modelEnum: 'MODEL_PLACEHOLDER_M18' }),
+    );
+    await stubB.streamStarted;
+    await new Promise((r) => setTimeout(r, 10));
+
+    stubB.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: {
+            indices: [1, 2],
+            steps: [
+              {
+                type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                status: 'CORTEX_STEP_STATUS_DONE',
+                plannerResponse: {
+                  toolCalls: [{ id: 'pf-1', name: 'ping', argumentsJson: '{}' }],
+                },
+              },
+              { type: 'CORTEX_STEP_TYPE_MCP_TOOL', status: 'CORTEX_STEP_STATUS_RUNNING' },
+            ],
+          },
+        },
+      },
+    });
+
+    const callB = coordB.handleToolCall('ping', {}, new AbortController().signal);
+    const evB1 = await pB1;
+    assert.deepEqual(evB1[0]?.usage, {
+      input: 600,
+      output: 70,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 670,
+    });
+
+    const pB2 = collectEvents(
+      coordB.resumeWithToolResults(new Map([['pf-1', { content: [{ type: 'text', text: 'pong' }] }]])),
+    );
+    await callB;
+    stubB.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_IDLE' } });
+    const evB2 = await pB2;
+    assert.equal(evB2.at(-1)?.type, 'done');
+    // Must include ONLY Round 2 step usage (750/35), not Round 1 (600/70)
+    assert.deepEqual(evB2.at(-1)?.usage, {
+      input: 750,
+      output: 35,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 785,
+    });
+  });
+
+  it('handles cancel and individual parked-call abort during tool_use metadata fetch without stray tool_use or lost usage', async () => {
+    // Subcase A: Turn canceled mid-flight while awaiting getCascadeTrajectoryGeneratorMetadata
+    let resolveMetaA;
+    const stubA = createStubClient({
+      async getCascadeTrajectoryGeneratorMetadata(_req, opts) {
+        return new Promise((resolve, reject) => {
+          resolveMetaA = resolve;
+          opts?.signal?.addEventListener(
+            'abort',
+            () => reject(new LgsvrError('canceled', 'aborted', { retryable: false })),
+            { once: true },
+          );
+        });
+      },
+    });
+    const coordA = new TurnCoordinator({
+      client: stubA.client,
+      cascadeId: 'cascade-cancel-meta',
+      baselineStepCount: 0,
+      microSettleMs: 5_000,
+    });
+    const pA = collectEvents(
+      coordA.start({ items: [{ text: 'Cancel mid-meta' }], modelEnum: 'MODEL_PLACEHOLDER_M18' }),
+    );
+    await stubA.streamStarted;
+    await new Promise((r) => setTimeout(r, 10));
+
+    stubA.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: {
+            indices: [1, 2],
+            steps: [
+              {
+                type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                status: 'CORTEX_STEP_STATUS_DONE',
+                plannerResponse: {
+                  toolCalls: [{ id: 'cm-1', name: 'toolX', argumentsJson: '{}' }],
+                },
+              },
+              { type: 'CORTEX_STEP_TYPE_MCP_TOOL', status: 'CORTEX_STEP_STATUS_RUNNING' },
+            ],
+          },
+        },
+      },
+    });
+    const callA = coordA.handleToolCall('toolX', {}, new AbortController().signal);
+    await new Promise((r) => setTimeout(r, 15));
+    await coordA.cancel({ skipRpc: true });
+    resolveMetaA?.({ generatorMetadata: [] });
+
+    await assert.rejects(callA, (err) => err instanceof LgsvrError && err.code === 'canceled');
+    const evA = await pA;
+    assert.equal(evA.some((e) => e.type === 'tool_use'), false);
+    assert.equal(evA.at(-1)?.type, 'error');
+    assert.equal(evA.at(-1)?.error.code, 'canceled');
+
+    // Subcase B: Individual parked MCP call aborts during metadata fetch (stillParked.length === 0)
+    // Must clear #yieldingToolBatch before recovery and NOT consume #phaseMetaWatermark
+    let releaseFirstMetaB;
+    let metaCallCountB = 0;
+    const metaPayloadB = [
+      { chatModel: { usage: { inputTokens: 250, outputTokens: 42 } } },
+    ];
+    const stubB = createStubClient({
+      steps: [
+        { type: 'CORTEX_STEP_TYPE_USER_INPUT' },
+        {
+          type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+          status: 'CORTEX_STEP_STATUS_DONE',
+          plannerResponse: { response: 'Recovered after aborted tool' },
+        },
+      ],
+      async getCascadeTrajectoryGeneratorMetadata() {
+        metaCallCountB += 1;
+        if (metaCallCountB === 1) {
+          await new Promise((resolve) => {
+            releaseFirstMetaB = resolve;
+          });
+        }
+        return { generatorMetadata: metaPayloadB };
+      },
+    });
+
+    const coordB = new TurnCoordinator({
+      client: stubB.client,
+      cascadeId: 'cascade-abort-parked-meta',
+      baselineStepCount: 0,
+      microSettleMs: 5_000,
+    });
+    const pB = collectEvents(
+      coordB.start({ items: [{ text: 'Abort parked tool' }], modelEnum: 'MODEL_PLACEHOLDER_M18' }),
+    );
+    await stubB.streamStarted;
+    await new Promise((r) => setTimeout(r, 10));
+
+    stubB.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: {
+            indices: [1, 2],
+            steps: [
+              {
+                type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                status: 'CORTEX_STEP_STATUS_DONE',
+                plannerResponse: {
+                  toolCalls: [{ id: 'ab-1', name: 'toolY', argumentsJson: '{}' }],
+                },
+              },
+              { type: 'CORTEX_STEP_TYPE_MCP_TOOL', status: 'CORTEX_STEP_STATUS_RUNNING' },
+            ],
+          },
+        },
+      },
+    });
+
+    const toolAc = new AbortController();
+    const callB = coordB.handleToolCall('toolY', {}, toolAc.signal);
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Abort the individual MCP call and send IDLE while #triggerToolBatchYield is awaiting metadata
+    toolAc.abort(new Error('client closed'));
+    await assert.rejects(callB, (err) => err instanceof LgsvrError && err.code === 'canceled');
+    stubB.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_IDLE' } });
+
+    // Now release the first metadata fetch: stillParked.length === 0 must recover to #settleIdle()
+    // with the unemitted usage preserved!
+    releaseFirstMetaB();
+    const evB = await pB;
+    assert.equal(evB.some((e) => e.type === 'tool_use'), false);
+    assert.equal(evB.at(-1)?.type, 'done');
+    assert.deepEqual(evB.at(-1)?.usage, {
+      input: 250,
+      output: 42,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 292,
+    });
+  });
+
+  it('resets stale #lastStopReason to stop on strictly newer PLANNER_RESPONSE steps (both live-streamed and settle-flushed)', async () => {
+    // Subcase A: Streamed live (Step 1 has MAX_TOKENS + tool, Step 3 has undefined stopReason + final text)
+    const stubLive = createStubClient({
+      steps: [
+        { type: 'CORTEX_STEP_TYPE_USER_INPUT' },
+        {
+          type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+          status: 'CORTEX_STEP_STATUS_DONE',
+          plannerResponse: {
+            stopReason: 'MAX_TOKENS',
+            toolCalls: [{ id: 'sr-1', name: 'toolZ', argumentsJson: '{}' }],
+          },
+        },
+        { type: 'CORTEX_STEP_TYPE_MCP_TOOL', status: 'CORTEX_STEP_STATUS_DONE' },
+        {
+          type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+          status: 'CORTEX_STEP_STATUS_DONE',
+          plannerResponse: { response: 'Clean finish' },
+        },
+      ],
+    });
+
+    const coordLive = new TurnCoordinator({
+      client: stubLive.client,
+      cascadeId: 'cascade-stop-reason-live',
+      baselineStepCount: 0,
+      microSettleMs: 5_000,
+    });
+    const p1 = collectEvents(
+      coordLive.start({ items: [{ text: 'Stop reason live' }], modelEnum: 'MODEL_PLACEHOLDER_M18' }),
+    );
+    await stubLive.streamStarted;
+    await new Promise((r) => setTimeout(r, 10));
+
+    stubLive.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: {
+            indices: [1, 2],
+            steps: [
+              {
+                type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                status: 'CORTEX_STEP_STATUS_DONE',
+                plannerResponse: {
+                  stopReason: 'MAX_TOKENS',
+                  toolCalls: [{ id: 'sr-1', name: 'toolZ', argumentsJson: '{}' }],
+                },
+              },
+              { type: 'CORTEX_STEP_TYPE_MCP_TOOL', status: 'CORTEX_STEP_STATUS_RUNNING' },
+            ],
+          },
+        },
+      },
+    });
+    const call1 = coordLive.handleToolCall('toolZ', {}, new AbortController().signal);
+    await p1;
+
+    const p2 = collectEvents(
+      coordLive.resumeWithToolResults(new Map([['sr-1', { content: [{ type: 'text', text: 'ok' }] }]])),
+    );
+    await call1;
+    stubLive.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: {
+            indices: [3],
+            steps: [
+              {
+                type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                status: 'CORTEX_STEP_STATUS_DONE',
+                plannerResponse: { response: 'Clean finish' },
+              },
+            ],
+          },
+        },
+      },
+    });
+    stubLive.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_IDLE' } });
+    const ev2 = await p2;
+    assert.equal(ev2.at(-1)?.type, 'done');
+    assert.equal(ev2.at(-1)?.stopReason, 'stop');
+
+    // Subcase B: Flushed only in #settleIdle() (Step 1 has MAX_TOKENS, Step 3 has undefined stopReason)
+    const stubSettle = createStubClient({
+      steps: [
+        { type: 'CORTEX_STEP_TYPE_USER_INPUT' },
+        {
+          type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+          status: 'CORTEX_STEP_STATUS_DONE',
+          plannerResponse: { response: 'Truncated draft', stopReason: 'MAX_TOKENS' },
+        },
+        { type: 'CORTEX_STEP_TYPE_MCP_TOOL', status: 'CORTEX_STEP_STATUS_DONE' },
+        {
+          type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+          status: 'CORTEX_STEP_STATUS_DONE',
+          plannerResponse: { response: 'Flushed clean finish' },
+        },
+      ],
+    });
+    const coordSettle = new TurnCoordinator({
+      client: stubSettle.client,
+      cascadeId: 'cascade-stop-reason-settle',
+      baselineStepCount: 0,
+    });
+    const pS = collectEvents(
+      coordSettle.start({ items: [{ text: 'Stop reason settle' }], modelEnum: 'MODEL_PLACEHOLDER_M18' }),
+    );
+    await stubSettle.streamStarted;
+    await new Promise((r) => setTimeout(r, 10));
+    stubSettle.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_RUNNING' } });
+    stubSettle.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_IDLE' } });
+    const evS = await pS;
+    assert.equal(evS.at(-1)?.type, 'done');
+    assert.equal(evS.at(-1)?.stopReason, 'stop');
   });
 });
