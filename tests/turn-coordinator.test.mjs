@@ -3454,4 +3454,167 @@ describe('TurnCoordinator (L2)', () => {
       },
     );
   });
+
+  it('tracks CORTEX_STEP_TYPE_GENERIC tool steps and sends AUTO_INTERACTION_BEHAVIOR_ALLOW_ALL', async () => {
+    const stub = createStubClient({
+      steps: [
+        { type: 'CORTEX_STEP_TYPE_USER_INPUT' },
+        {
+          type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+          status: 'CORTEX_STEP_STATUS_DONE',
+          plannerResponse: {
+            toolCalls: [{ id: 'tc-generic-1', name: 'echo', argumentsJson: '{"msg":"hi"}' }],
+          },
+        },
+        { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_DONE' },
+        {
+          type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+          status: 'CORTEX_STEP_STATUS_DONE',
+          plannerResponse: { response: 'Echoed hi' },
+        },
+      ],
+    });
+    const coordinator = new TurnCoordinator({
+      client: stub.client,
+      cascadeId: 'cascade-generic-tool',
+      baselineStepCount: 0,
+      inactivityTimeoutMs: 500,
+    });
+
+    const phase1Promise = collectEvents(
+      coordinator.start({
+        items: [{ text: 'Call echo' }],
+        modelEnum: 'MODEL_PLACEHOLDER_M18',
+      }),
+    );
+
+    await stub.streamStarted;
+    await new Promise((r) => setTimeout(r, 10));
+
+    assert.deepEqual(stub.sentMessages[0]?.req.cascadeConfig.plannerConfig.toolConfig, {
+      autoInteractionBehavior: 'AUTO_INTERACTION_BEHAVIOR_ALLOW_ALL',
+    });
+
+    stub.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: {
+            indices: [1, 2],
+            steps: [
+              {
+                type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                status: 'CORTEX_STEP_STATUS_DONE',
+                plannerResponse: {
+                  toolCalls: [{ id: 'tc-generic-1', name: 'echo', argumentsJson: '{"msg":"hi"}' }],
+                },
+              },
+              { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_RUNNING' },
+            ],
+          },
+        },
+      },
+    });
+
+    const ac = new AbortController();
+    const callPromise = coordinator.handleToolCall('echo', { msg: 'hi' }, ac.signal);
+
+    const phase1Events = await phase1Promise;
+    assert.equal(phase1Events.length, 1);
+    assert.equal(phase1Events[0]?.type, 'tool_use');
+    assert.deepEqual(phase1Events[0]?.toolCalls, [
+      { id: 'tc-generic-1', name: 'echo', arguments: { msg: 'hi' } },
+    ]);
+
+    const phase2Promise = collectEvents(
+      coordinator.resumeWithToolResults(
+        new Map([['tc-generic-1', { content: [{ type: 'text', text: 'hi' }] }]]),
+      ),
+    );
+    assert.deepEqual(await callPromise, { content: [{ type: 'text', text: 'hi' }] });
+
+    stub.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: {
+            indices: [2, 3],
+            steps: [
+              { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_DONE' },
+              {
+                type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                status: 'CORTEX_STEP_STATUS_DONE',
+                plannerResponse: { response: 'Echoed hi' },
+              },
+            ],
+          },
+        },
+      },
+    });
+    stub.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_IDLE' } });
+
+    const phase2Events = await phase2Promise;
+    assert.deepEqual(
+      phase2Events.filter((ev) => ev.type === 'text_delta'),
+      [{ type: 'text_delta', delta: 'Echoed hi' }],
+    );
+    assert.equal(phase2Events.at(-1)?.type, 'done');
+  });
+
+  it('fails fast and cancels when an active step enters CORTEX_STEP_STATUS_WAITING', async () => {
+    const stub = createStubClient();
+    const coordinator = new TurnCoordinator({
+      client: stub.client,
+      cascadeId: 'cascade-step-waiting',
+      baselineStepCount: 0,
+      inactivityTimeoutMs: 1_500,
+    });
+
+    const t0 = Date.now();
+    const runPromise = collectEvents(
+      coordinator.start({
+        items: [{ text: 'Trigger waiting step' }],
+        modelEnum: 'MODEL_PLACEHOLDER_M18',
+      }),
+    );
+
+    await stub.streamStarted;
+    await new Promise((r) => setTimeout(r, 10));
+
+    stub.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: {
+            indices: [1, 2],
+            steps: [
+              {
+                type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                status: 'CORTEX_STEP_STATUS_DONE',
+                plannerResponse: {
+                  toolCalls: [{ id: 'tc-wait-1', name: 'exec', argumentsJson: '{}' }],
+                },
+              },
+              { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_WAITING' },
+            ],
+          },
+        },
+      },
+    });
+
+    const events = await runPromise;
+    const elapsedMs = Date.now() - t0;
+    assert.ok(elapsedMs < 1_000, `WAITING step should fail fast (took ${elapsedMs}ms)`);
+    assert.equal(events.length, 1);
+    assert.equal(events[0]?.type, 'error');
+    assert.ok(events[0]?.error instanceof LgsvrError);
+    assert.equal(events[0].error.code, 'failed_precondition');
+    assert.equal(events[0].error.retryable, false);
+    assert.match(events[0].error.message, /CORTEX_STEP_STATUS_WAITING/);
+    assert.equal(stub.cancelCalls.length, 1);
+    assert.equal(stub.cancelCalls[0]?.req.cascadeId, 'cascade-step-waiting');
+
+    await coordinator.cancel();
+    assert.equal(stub.cancelCalls.length, 1);
+  });
 });

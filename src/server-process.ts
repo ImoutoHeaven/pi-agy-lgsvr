@@ -608,6 +608,23 @@ function acquireOwnerLockOrFallback(params: {
   };
 }
 
+function writePrivateJsonFileSync(filePath: string, label: string, value: unknown): void {
+  const content = `${JSON.stringify(value, null, 2)}\n`;
+  assertSafePathNoSymlinks(filePath, label);
+  writeFileSync(filePath, content, {
+    flag: 'wx',
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+  if (process.platform !== 'win32') {
+    try {
+      chmodSync(filePath, 0o600);
+    } catch (err) {
+      reportError(`server: set ${label} permissions`, err);
+    }
+  }
+}
+
 function prepareSpawnIsolation(params: {
   config: LgsvrConfig;
   baseEnv: NodeJS.ProcessEnv;
@@ -654,35 +671,24 @@ function prepareSpawnIsolation(params: {
       }
     }
 
+    const userConfigPath = join(perSpawnConfigDir, 'config.json');
+    writePrivateJsonFileSync(userConfigPath, 'user config', {
+      userSettings: {
+        permissionPreset: 'AGENT_PERMISSION_PRESET_TURBO',
+      },
+    });
+
     const mcpConfigPath = join(perSpawnConfigDir, 'mcp_config.json');
-    const mcpConfigContent = JSON.stringify(
-      {
-        mcpServers: {
-          host: {
-            serverUrl: params.mcpUrl,
-            headers: {
-              Authorization: `Bearer ${params.mcpToken}`,
-            },
+    writePrivateJsonFileSync(mcpConfigPath, 'MCP config', {
+      mcpServers: {
+        host: {
+          serverUrl: params.mcpUrl,
+          headers: {
+            Authorization: `Bearer ${params.mcpToken}`,
           },
         },
       },
-      null,
-      2,
-    );
-
-    assertSafePathNoSymlinks(mcpConfigPath, 'MCP config');
-    writeFileSync(mcpConfigPath, `${mcpConfigContent}\n`, {
-      flag: 'wx',
-      encoding: 'utf8',
-      mode: 0o600,
     });
-    if (process.platform !== 'win32') {
-      try {
-        chmodSync(mcpConfigPath, 0o600);
-      } catch (err) {
-        reportError('server: set MCP config permissions', err);
-      }
-    }
 
     return {
       rootHomeDir: resolvedHome,
@@ -1752,7 +1758,7 @@ async function launchSingleAttempt(params: {
 
 /**
  * Starts an isolated `language_server.exe` process with fail-closed 19-mod doorstop
- * verification, private per-spawn `--config_dir` (`mcp_config.json`), `<isolatedHome>/owner.lock`
+ * verification, private per-spawn `--config_dir` (`mcp_config.json`, `config.json`), `<isolatedHome>/owner.lock`
  * durable home locking (with stale dead-PID reclamation and ephemeral contention fallback),
  * up to 4 launch attempts (`1 + 3` retries), `GetAuthStatus` readiness polling, post-launch
  * `doorstop.log` verification, and a synchronous `process.once('exit')` cleanup safety net.

@@ -860,6 +860,9 @@ export class TurnCoordinator implements ActiveTurnHandle {
                 requestedModel: {
                   model: params.modelEnum,
                 },
+                toolConfig: {
+                  autoInteractionBehavior: 'AUTO_INTERACTION_BEHAVIOR_ALLOW_ALL',
+                },
                 ...(params.systemPrompt !== undefined && params.systemPrompt.trim().length > 0
                   ? {
                       promptSectionCustomizationConfig: {
@@ -1186,13 +1189,32 @@ export class TurnCoordinator implements ActiveTurnHandle {
     }
   }
 
+  #isStaleStepIndex(stepIndex: number): boolean {
+    return (
+      this.#retiredMcpStepIndices.has(stepIndex) ||
+      (this.#activePlannerStepIndex >= 0 && stepIndex < this.#activePlannerStepIndex)
+    );
+  }
+
   #processStep(stepIndex: number, step: CortexStep): void {
+    if (step.status === 'CORTEX_STEP_STATUS_WAITING' && !this.#isStaleStepIndex(stepIndex)) {
+      this.#failAndCancelTurn(
+        new LgsvrError(
+          'failed_precondition',
+          `Cascade step ${stepIndex} (${step.type ?? 'unknown'}) entered CORTEX_STEP_STATUS_WAITING and requires manual user interaction`,
+          { retryable: false },
+        ),
+      );
+      return;
+    }
+
     switch (step.type) {
       case 'CORTEX_STEP_TYPE_PLANNER_RESPONSE': {
         this.#processPlannerResponseStep(stepIndex, step);
         break;
       }
-      case 'CORTEX_STEP_TYPE_MCP_TOOL': {
+      case 'CORTEX_STEP_TYPE_MCP_TOOL':
+      case 'CORTEX_STEP_TYPE_GENERIC': {
         this.#processMcpToolStep(stepIndex, step);
         break;
       }
@@ -1318,10 +1340,7 @@ export class TurnCoordinator implements ActiveTurnHandle {
   }
 
   #processMcpToolStep(stepIndex: number, step: CortexStep): void {
-    if (
-      this.#retiredMcpStepIndices.has(stepIndex) ||
-      (this.#activePlannerStepIndex >= 0 && stepIndex < this.#activePlannerStepIndex)
-    ) {
+    if (this.#isStaleStepIndex(stepIndex)) {
       return;
     }
 
@@ -1542,11 +1561,18 @@ export class TurnCoordinator implements ActiveTurnHandle {
         'Cascade turn stalled due to inactivity',
         { retryable: true },
       );
-      this.#failTurn(stallErr);
-      this.#canceled = true;
-      this.#cancelPromise ??= this.#bestEffortCancelRpc();
-      void this.#cancelPromise;
+      this.#failAndCancelTurn(stallErr);
     }, this.#inactivityTimeoutMs);
+  }
+
+  #failAndCancelTurn(error: LgsvrError): void {
+    if (this.#terminated) {
+      return;
+    }
+    this.#failTurn(error);
+    this.#canceled = true;
+    this.#cancelPromise ??= this.#bestEffortCancelRpc();
+    void this.#cancelPromise;
   }
 
   #clearInactivityTimer(): void {

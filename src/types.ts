@@ -341,6 +341,16 @@ export interface PromptSectionCustomizationConfig {
   appendPromptSections: CascadePromptSection[];
 }
 
+export type AutoInteractionBehavior =
+  | 'AUTO_INTERACTION_BEHAVIOR_UNSPECIFIED'
+  | 'AUTO_INTERACTION_BEHAVIOR_ALLOW_ALL'
+  | 'AUTO_INTERACTION_BEHAVIOR_DENY_ALL'
+  | (string & {});
+
+export interface CascadeToolConfig {
+  autoInteractionBehavior?: AutoInteractionBehavior;
+}
+
 export interface SendUserCascadeMessageRequest {
   cascadeId: string;
   items: Array<{ text: string }>;
@@ -350,6 +360,7 @@ export interface SendUserCascadeMessageRequest {
       requestedModel: {
         model: string;
       };
+      toolConfig?: CascadeToolConfig;
       promptSectionCustomizationConfig?: PromptSectionCustomizationConfig;
     };
   };
@@ -377,6 +388,7 @@ export type CortexStepStatus =
   | 'CORTEX_STEP_STATUS_GENERATING'
   | 'CORTEX_STEP_STATUS_PENDING'
   | 'CORTEX_STEP_STATUS_RUNNING'
+  | 'CORTEX_STEP_STATUS_WAITING'
   | 'CORTEX_STEP_STATUS_DONE'
   | 'CORTEX_STEP_STATUS_ERROR'
   | 'CORTEX_STEP_STATUS_CANCELED'
@@ -386,6 +398,7 @@ export type CortexStepType =
   | 'CORTEX_STEP_TYPE_USER_INPUT'
   | 'CORTEX_STEP_TYPE_PLANNER_RESPONSE'
   | 'CORTEX_STEP_TYPE_MCP_TOOL'
+  | 'CORTEX_STEP_TYPE_GENERIC'
   | 'CORTEX_STEP_TYPE_ERROR_MESSAGE'
   | (string & {});
 

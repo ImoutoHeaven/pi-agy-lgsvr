@@ -66,9 +66,18 @@ if (dumpPath) {
   } catch {
     mcpConfig = null;
   }
+  let userConfig = null;
+  try {
+    userConfig = JSON.parse(readFileSync(join(configDir, 'config.json'), 'utf8'));
+  } catch {
+    userConfig = null;
+  }
   const geminiHasMcpConfig =
     existsSync(join(geminiDir, 'mcp_config.json')) ||
     existsSync(join(geminiDir, 'antigravity', 'mcp_config.json'));
+  const geminiHasUserConfig =
+    existsSync(join(geminiDir, 'config.json')) ||
+    existsSync(join(geminiDir, 'antigravity', 'config.json'));
   const envSnapshot = {};
   for (const key of [
     'AGY_DOORSTOP_LOG',
@@ -86,7 +95,17 @@ if (dumpPath) {
   writeFileSync(
     dumpPath,
     JSON.stringify(
-      { pid: process.pid, argv, geminiDir, configDir, geminiHasMcpConfig, env: envSnapshot, mcpConfig },
+      {
+        pid: process.pid,
+        argv,
+        geminiDir,
+        configDir,
+        geminiHasMcpConfig,
+        geminiHasUserConfig,
+        env: envSnapshot,
+        mcpConfig,
+        userConfig,
+      },
       null,
       2,
     ),
@@ -432,17 +451,27 @@ test('isolates mcp_config.json in per-spawn --config_dir, locks default <USERPRO
     assert.match(configName, /^agy-lgsvr-cfg-[a-zA-Z0-9]+$/);
     const perSpawnConfigDir = join(expectedDurableHome, configName);
     assert.equal(existsSync(join(perSpawnConfigDir, 'mcp_config.json')), true);
+    assert.equal(existsSync(join(perSpawnConfigDir, 'config.json')), true);
 
     // The persistent config locations must stay untouched.
     assert.equal(dump.geminiHasMcpConfig, false);
+    assert.equal(dump.geminiHasUserConfig, false);
     assert.equal(existsSync(join(expectedDurableHome, 'mcp_config.json')), false);
     assert.equal(existsSync(join(expectedDurableHome, 'antigravity', 'mcp_config.json')), false);
+    assert.equal(existsSync(join(expectedDurableHome, 'config.json')), false);
+    assert.equal(existsSync(join(expectedDurableHome, 'antigravity', 'config.json')), false);
 
     // Owner lock exists with current PID
     const lockPath = join(expectedDurableHome, 'owner.lock');
     assert.equal(existsSync(lockPath), true);
     const lockJson = JSON.parse(readFileSync(lockPath, 'utf8'));
     assert.equal(lockJson.pid, process.pid);
+
+    assert.deepEqual(dump.userConfig, {
+      userSettings: {
+        permissionPreset: 'AGENT_PERMISSION_PRESET_TURBO',
+      },
+    });
 
     assert.deepEqual(dump.mcpConfig, {
       mcpServers: {
@@ -1794,6 +1823,11 @@ test('Bug #4: startLanguageServer sweeps orphaned agy-lgsvr-cfg-* directories on
     mkdirSync(orphan2, { recursive: true });
     mkdirSync(unrelatedDir, { recursive: true });
     writeFileSync(join(orphan1, 'mcp_config.json'), '{"secret":"old-bearer-token"}\n', 'utf8');
+    writeFileSync(
+      join(orphan1, 'config.json'),
+      '{"userSettings":{"permissionPreset":"AGENT_PERMISSION_PRESET_TURBO"}}\n',
+      'utf8',
+    );
     writeFileSync(join(orphan2, 'mcp_config.json'), '{"secret":"old-bearer-token-2"}\n', 'utf8');
     writeFileSync(join(unrelatedDir, 'keep.txt'), 'keep-me', 'utf8');
     writeFileSync(symTargetFile, '{"untouched":true}\n', 'utf8');
