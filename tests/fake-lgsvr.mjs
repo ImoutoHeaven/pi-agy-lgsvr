@@ -340,6 +340,7 @@ export async function createFakeLgsvr(options = {}) {
   let modelsMap = structuredClone(options.models ?? DEFAULT_FAKE_MODELS);
   let failRevert = options.failRevert ?? false;
   let failFork = options.failFork ?? false;
+  let failNextSteerSend = false;
   const sendInitialIdle = options.sendInitialIdle ?? true;
 
   const store = resolveStoreHandle(options.trajectoryStore);
@@ -770,6 +771,21 @@ export async function createFakeLgsvr(options = {}) {
         return;
       }
 
+      if (cascade.pendingSteerMessages && cascade.pendingSteerMessages.length > 0) {
+        const queued = cascade.pendingSteerMessages.splice(0, cascade.pendingSteerMessages.length);
+        for (const msg of queued) {
+          const steerIdx = cascade.steps.length;
+          emitStep(steerIdx, {
+            type: 'CORTEX_STEP_TYPE_USER_INPUT',
+            status: 'CORTEX_STEP_STATUS_DONE',
+            userInput: {
+              items: msg.items,
+              ...(msg.media ? { media: msg.media } : {}),
+            },
+          });
+        }
+      }
+
       // Post-tool planner response
       const finalPlannerIdx = cascade.steps.length;
       let postThinking = '';
@@ -885,6 +901,7 @@ export async function createFakeLgsvr(options = {}) {
     if (cascade.activeAbort) {
       cascade.activeAbort.abort();
     }
+    cascade.pendingSteerMessages = [];
     const abortController = new AbortController();
     cascade.activeAbort = abortController;
 
@@ -1095,6 +1112,25 @@ export async function createFakeLgsvr(options = {}) {
             });
             return;
           }
+          if (
+            cascade.activeAbort !== null &&
+            body.deliveryStrategy === 'MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION'
+          ) {
+            if (failNextSteerSend) {
+              failNextSteerSend = false;
+              sendConnectJson(res, 503, {
+                code: 'unavailable',
+                message: 'Simulated mid-turn steer enqueue failure',
+              });
+              return;
+            }
+            (cascade.pendingSteerMessages ??= []).push({
+              items: structuredClone(body.items ?? []),
+              ...(body.media ? { media: structuredClone(body.media) } : {}),
+            });
+            sendConnectJson(res, 200, {});
+            return;
+          }
           sendConnectJson(res, 200, {});
           runCascadeTurn(cascade, body);
           return;
@@ -1149,6 +1185,7 @@ export async function createFakeLgsvr(options = {}) {
         case 'CancelCascadeInvocation': {
           const cascade = cascades.get(body.cascadeId);
           if (cascade) {
+            cascade.pendingSteerMessages = [];
             cascade.activeAbort?.abort();
             cascade.activeAbort = null;
           }
@@ -1445,6 +1482,9 @@ export async function createFakeLgsvr(options = {}) {
     },
     setFailFork(val) {
       failFork = Boolean(val);
+    },
+    setFailNextSteerSend(val) {
+      failNextSteerSend = Boolean(val);
     },
     enqueueScenario(scenario) {
       scenarioQueue.push(scenario);

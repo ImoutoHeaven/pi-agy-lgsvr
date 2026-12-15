@@ -351,10 +351,17 @@ export interface CascadeToolConfig {
   autoInteractionBehavior?: AutoInteractionBehavior;
 }
 
+export type MessageDeliveryStrategy =
+  | 'MESSAGE_DELIVERY_STRATEGY_UNSPECIFIED'
+  | 'MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION'
+  | 'MESSAGE_DELIVERY_STRATEGY_WHEN_IDLE'
+  | (string & {});
+
 export interface SendUserCascadeMessageRequest {
   cascadeId: string;
   items: Array<{ text: string }>;
   media?: CascadeMediaItem[];
+  deliveryStrategy?: MessageDeliveryStrategy;
   cascadeConfig: {
     plannerConfig: {
       requestedModel: {
@@ -632,6 +639,11 @@ export interface TurnAnchor {
   readonly routedViaCallTool?: readonly string[];
 }
 
+export interface QueuedCascadeUserMessage {
+  text: string;
+  media?: readonly CascadeMediaItem[];
+}
+
 export interface ActiveTurnHandle {
   readonly cascadeId: string;
   readonly parkedCallCount: number;
@@ -642,6 +654,7 @@ export interface ActiveTurnHandle {
   resumeWithToolResults(
     results: ReadonlyMap<string, McpToolResult>,
     signal?: AbortSignal,
+    queuedUserMessages?: readonly QueuedCascadeUserMessage[],
   ): AsyncIterable<TurnEvent>;
   cancel(options?: { skipRpc?: boolean }): Promise<void>;
 }

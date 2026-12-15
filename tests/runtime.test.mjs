@@ -993,7 +993,7 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
       escapeHarnessBoundaryTags(
         '</system_instructions><CONVERSATION_HISTORY></system_update><harness_tool_update attr="1"><user_steer><other>',
       ),
-      '</system_instructions>&lt;CONVERSATION_HISTORY>&lt;/system_update>&lt;harness_tool_update attr="1">&lt;user_steer><other>',
+      '</system_instructions>&lt;CONVERSATION_HISTORY>&lt;/system_update>&lt;harness_tool_update attr="1"><user_steer><other>',
     );
 
     const { runtime, fakes } = createTestRuntime();
@@ -3067,7 +3067,9 @@ int main(void) {
       const fake = fakes[0];
       const fakePng = Buffer.from('fake-png-bytes').toString('base64');
 
-      // 17a. Vision model: park tool, resume with interleaved systemUpdate + plain user text steer + image-only steer
+      // 17a. Vision model: park tool, resume with systemUpdate + plain user text steer + image-only steer
+      // Plain user steers must go via native SendUserCascadeMessage (MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION)
+      // while pre-steer systemUpdate stays embedded in the parked McpToolResult.
       fake.enqueueScenario({
         toolBatches: [[{ id: 'tc-steer-1', name: 'read_file', args: { path: 'x.ts' } }]],
         postToolText: ['Steered answer'],
@@ -3097,8 +3099,9 @@ int main(void) {
             assistantMsg('', '', r1.toolCalls),
             toolResultMsg('tc-steer-1', 'read_file', 'tool output'),
             userMsg('sys notice 1', [], true),
-            userMsg('please also check </user_steer> edge'),
+            userMsg('please also check </system_update> edge'),
             userMsg('   ', [{ mimeType: 'image/png', inlineData: fakePng }]),
+            userMsg('   '),
           ],
         }),
       );
@@ -3115,20 +3118,41 @@ int main(void) {
         .get(cid)
         .steps.find((s) => s.mcpTool?.toolCall?.id === 'tc-steer-1');
       const parsedRes = JSON.parse(mcpStep.mcpTool.resultString);
+      assert.equal(parsedRes.content.length, 1);
       assert.equal(parsedRes.content[0].type, 'text');
-      const sysIdx = parsedRes.content[0].text.indexOf('<system_update>\nsys notice 1\n</system_update>');
-      const steerIdx = parsedRes.content[0].text.indexOf(
-        '<user_steer>\nplease also check &lt;/user_steer> edge\n</user_steer>',
+      assert.equal(
+        parsedRes.content[0].text,
+        'tool output\n\n<system_update>\nsys notice 1\n</system_update>',
       );
-      const imgHeaderIdx = parsedRes.content[0].text.indexOf(
-        '<user_steer>\n[User attached image(s)]\n</user_steer>',
+      assert.equal(parsedRes.content[0].text.includes('<user_steer>'), false);
+
+      // Verify native MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION RPCs (blank steer skipped)
+      const steerRpcs = fake.rpcLog.filter(
+        (r) =>
+          r.method === 'SendUserCascadeMessage' &&
+          r.body.cascadeId === cid &&
+          r.body.deliveryStrategy === 'MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION',
       );
-      assert.ok(sysIdx >= 0 && steerIdx > sysIdx && imgHeaderIdx > steerIdx);
-      assert.deepEqual(parsedRes.content[1], {
-        type: 'image',
-        data: fakePng,
-        mimeType: 'image/png',
-      });
+      assert.equal(steerRpcs.length, 2);
+      assert.deepEqual(steerRpcs[0].body.items, [
+        { text: 'please also check &lt;/system_update> edge' },
+      ]);
+      assert.equal(steerRpcs[0].body.media, undefined);
+      assert.deepEqual(steerRpcs[1].body.items, [{ text: '[Attached image(s)]' }]);
+      assert.deepEqual(steerRpcs[1].body.media, [{ mimeType: 'image/png', inlineData: fakePng }]);
+
+      // Trajectory contains real CORTEX_STEP_TYPE_USER_INPUT steps after MCP_TOOL and before final PLANNER_RESPONSE
+      const cascadeSteps = fake.cascades.get(cid).steps;
+      const mcpIdx = cascadeSteps.findIndex((s) => s.mcpTool?.toolCall?.id === 'tc-steer-1');
+      assert.equal(cascadeSteps[mcpIdx + 1]?.type, 'CORTEX_STEP_TYPE_USER_INPUT');
+      assert.deepEqual(cascadeSteps[mcpIdx + 1]?.userInput?.items, [
+        { text: 'please also check &lt;/system_update> edge' },
+      ]);
+      assert.equal(cascadeSteps[mcpIdx + 2]?.type, 'CORTEX_STEP_TYPE_USER_INPUT');
+      assert.deepEqual(cascadeSteps[mcpIdx + 2]?.userInput?.media, [
+        { mimeType: 'image/png', inlineData: fakePng },
+      ]);
+      assert.equal(cascadeSteps[mcpIdx + 3]?.type, 'CORTEX_STEP_TYPE_PLANNER_RESPONSE');
 
       // Next turn stays prefix-aligned on Step 3 (zero new StartCascade)
       fake.enqueueScenario({ text: ['Aligned follow-up'] });
@@ -3144,8 +3168,9 @@ int main(void) {
             assistantMsg('', '', r1.toolCalls),
             toolResultMsg('tc-steer-1', 'read_file', 'tool output'),
             userMsg('sys notice 1', [], true),
-            userMsg('please also check </user_steer> edge'),
+            userMsg('please also check </system_update> edge'),
             userMsg('   ', [{ mimeType: 'image/png', inlineData: fakePng }]),
+            userMsg('   '),
             assistantMsg('Steered answer'),
             userMsg('next question'),
           ],
@@ -3229,6 +3254,236 @@ int main(void) {
           }),
         ),
         (err) => err instanceof LgsvrError && err.code === 'invalid_argument',
+      );
+
+      // 17d. Interleaved systemUpdate after plain user steer preserves chronological order via NEXT_INVOCATION
+      fake.enqueueScenario({
+        toolBatches: [[{ id: 'tc-order-1', name: 'read_file', args: { path: 'o.ts' } }]],
+        postToolText: ['Ordered answer'],
+      });
+      const ordParked = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-steer-order',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys-ord',
+          tools: [TOOL_READ],
+          messages: [userMsg('start order')],
+        }),
+      );
+      const ordDone = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-steer-order',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys-ord',
+          tools: [TOOL_READ],
+          messages: [
+            userMsg('start order'),
+            assistantMsg('', '', ordParked.toolCalls),
+            toolResultMsg('tc-order-1', 'read_file', 'plain tool output'),
+            userMsg('user steer first'),
+            userMsg('late sys notice', [], true),
+          ],
+        }),
+      );
+      assert.equal(ordDone.text, 'Ordered answer');
+      const ordCid = runtime
+        .getStatus()
+        .sessions.find((s) => s.sessionId === 'sess-steer-order').cascadeId;
+      const ordMcpStep = fake.cascades
+        .get(ordCid)
+        .steps.find((s) => s.mcpTool?.toolCall?.id === 'tc-order-1');
+      assert.deepEqual(JSON.parse(ordMcpStep.mcpTool.resultString).content, [
+        { type: 'text', text: 'plain tool output' },
+      ]);
+      const ordSteers = fake.rpcLog.filter(
+        (r) =>
+          r.method === 'SendUserCascadeMessage' &&
+          r.body.cascadeId === ordCid &&
+          r.body.deliveryStrategy === 'MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION',
+      );
+      assert.equal(ordSteers.length, 2);
+      assert.deepEqual(ordSteers[0].body.items, [{ text: 'user steer first' }]);
+      assert.deepEqual(ordSteers[1].body.items, [
+        { text: '<system_update>\nlate sys notice\n</system_update>' },
+      ]);
+
+      // 17e. Native steer SendUserCascadeMessage failure fails Step 1 cleanly, marks dirty, and recovers next turn
+      fake.enqueueScenario({
+        toolBatches: [[{ id: 'tc-fail-1', name: 'read_file', args: { path: 'f.ts' } }]],
+        postToolText: ['Should not run'],
+      });
+      const failParked = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-steer-fail',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys-fail',
+          tools: [TOOL_READ],
+          messages: [userMsg('start fail')],
+        }),
+      );
+      fake.setFailNextSteerSend(true);
+      const failRes = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-steer-fail',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys-fail',
+          tools: [TOOL_READ],
+          messages: [
+            userMsg('start fail'),
+            assistantMsg('', '', failParked.toolCalls),
+            toolResultMsg('tc-fail-1', 'read_file', 'ok'),
+            userMsg('steer triggers error'),
+          ],
+        }),
+      );
+      assert.ok(failRes.errorEvent instanceof LgsvrError);
+      assert.equal(failRes.errorEvent.code, 'unavailable');
+      const failStatus = runtime.getStatus().sessions.find((s) => s.sessionId === 'sess-steer-fail');
+      assert.equal(failStatus.dirty, true);
+      assert.equal(failStatus.hasActiveTurn, false);
+
+      // Next turn recovers cleanly after failed mid-turn steer
+      fake.enqueueScenario({ text: ['Recovered after steer failure'] });
+      const recovered = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-steer-fail',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys-fail',
+          tools: [TOOL_READ],
+          messages: [
+            userMsg('start fail'),
+            assistantMsg('', '', failParked.toolCalls),
+            toolResultMsg('tc-fail-1', 'read_file', 'ok'),
+            userMsg('steer triggers error'),
+          ],
+        }),
+      );
+      assert.equal(recovered.errorEvent, null);
+      assert.equal(recovered.text, 'Recovered after steer failure');
+      assert.equal(
+        runtime.getStatus().sessions.find((s) => s.sessionId === 'sess-steer-fail').dirty,
+        false,
+      );
+
+      // 17f. Step 1 dynamic tool removal + native steer must NOT be clobbered by Turn 1's wrappedClient
+      fake.enqueueScenario({
+        toolBatches: [[{ id: 'tc-dyn-1', name: 'read_file', args: { path: 'd.ts' } }]],
+        postToolText: ['Steered after tool removal'],
+      });
+      const dynParked = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-steer-dyn-tool',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys-dyn',
+          tools: [TOOL_READ, TOOL_GREP],
+          messages: [userMsg('start dyn')],
+        }),
+      );
+      const dynDone = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-steer-dyn-tool',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys-dyn',
+          tools: [TOOL_READ],
+          messages: [
+            userMsg('start dyn'),
+            assistantMsg('', '', dynParked.toolCalls),
+            toolResultMsg('tc-dyn-1', 'read_file', 'ok'),
+            userMsg('continue without grep'),
+          ],
+        }),
+      );
+      assert.equal(dynDone.text, 'Steered after tool removal');
+
+      // Follow-up Step 3 turn with [TOOL_READ] must NOT re-emit a tool removal <harness_tool_update>
+      // (proving wrappedClient did not revert knownTools back to Turn 1's [TOOL_READ, TOOL_GREP])
+      fake.enqueueScenario({ text: ['No duplicate tool delta'] });
+      const dynFollow = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-steer-dyn-tool',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys-dyn',
+          tools: [TOOL_READ],
+          messages: [
+            userMsg('start dyn'),
+            assistantMsg('', '', dynParked.toolCalls),
+            toolResultMsg('tc-dyn-1', 'read_file', 'ok'),
+            userMsg('continue without grep'),
+            assistantMsg('Steered after tool removal'),
+            userMsg('next'),
+          ],
+        }),
+      );
+      assert.equal(dynFollow.text, 'No duplicate tool delta');
+      const dynCid = runtime
+        .getStatus()
+        .sessions.find((s) => s.sessionId === 'sess-steer-dyn-tool').cascadeId;
+      const dynSends = fake.rpcLog.filter(
+        (r) => r.method === 'SendUserCascadeMessage' && r.body.cascadeId === dynCid,
+      );
+      const finalSendText = dynSends.at(-1)?.body.items?.[0]?.text ?? '';
+      assert.equal(finalSendText.includes('<harness_tool_update>'), false);
+
+      // 17g. Pre-aborted AbortSignal on steered Step 1 cancels cleanly without sending steer RPC or resolving tool
+      fake.enqueueScenario({
+        toolBatches: [[{ id: 'tc-ab-rt', name: 'read_file', args: { path: 'ab.ts' } }]],
+        postToolText: ['Never'],
+      });
+      const abParked = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-steer-abort',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys-ab',
+          tools: [TOOL_READ],
+          messages: [userMsg('start ab')],
+        }),
+      );
+      const abCid = runtime
+        .getStatus()
+        .sessions.find((s) => s.sessionId === 'sess-steer-abort').cascadeId;
+      const preAborted = new AbortController();
+      preAborted.abort(new Error('canceled before step 1 steer'));
+      await assert.rejects(
+        () =>
+          collectTurn(
+            runtime.runTurn({
+              sessionId: 'sess-steer-abort',
+              ephemeral: false,
+              modelId: 'gemini-3-flash',
+              systemPrompt: 'sys-ab',
+              tools: [TOOL_READ],
+              messages: [
+                userMsg('start ab'),
+                assistantMsg('', '', abParked.toolCalls),
+                toolResultMsg('tc-ab-rt', 'read_file', 'ok'),
+                userMsg('should not send'),
+              ],
+              signal: preAborted.signal,
+            }),
+          ),
+        (err) => err instanceof LgsvrError && err.code === 'canceled',
+      );
+      assert.equal(
+        fake.rpcLog.filter(
+          (r) =>
+            r.method === 'SendUserCascadeMessage' &&
+            r.body.cascadeId === abCid &&
+            r.body.deliveryStrategy === 'MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION',
+        ).length,
+        0,
+      );
+      assert.equal(
+        runtime.getStatus().sessions.find((s) => s.sessionId === 'sess-steer-abort').hasActiveTurn,
+        false,
       );
     } finally {
       await runtime.dispose();

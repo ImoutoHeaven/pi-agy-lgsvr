@@ -3617,4 +3617,373 @@ describe('TurnCoordinator (L2)', () => {
     await coordinator.cancel();
     assert.equal(stub.cancelCalls.length, 1);
   });
+
+  it('queues native mid-turn user messages via MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION before resolving parked tool results, and handles enqueue errors, mid-enqueue aborts, and staggered sibling calls safely', async () => {
+    async function startParkedTurn({
+      stub,
+      cascadeId,
+      initialText = 'go',
+      systemPrompt,
+      toolCalls,
+      firstCallArgs,
+    }) {
+      const coordinator = new TurnCoordinator({
+        client: stub.client,
+        cascadeId,
+        baselineStepCount: 0,
+        inactivityTimeoutMs: 500,
+      });
+      const phase1Promise = collectEvents(
+        coordinator.start({
+          items: [{ text: initialText }],
+          modelEnum: 'MODEL_PLACEHOLDER_M18',
+          ...(systemPrompt !== undefined ? { systemPrompt } : {}),
+        }),
+      );
+      await stub.streamStarted;
+      await new Promise((r) => setTimeout(r, 10));
+      stub.pushFrame({
+        update: {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [1, 2],
+              steps: [
+                {
+                  type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                  status: 'CORTEX_STEP_STATUS_DONE',
+                  plannerResponse: { toolCalls },
+                },
+                { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_RUNNING' },
+              ],
+            },
+          },
+        },
+      });
+      const ac = new AbortController();
+      const firstCallPromise = coordinator.handleToolCall('echo', firstCallArgs, ac.signal);
+      const phase1Events = await phase1Promise;
+      assert.equal(phase1Events[0]?.type, 'tool_use');
+      return { coordinator, firstCallPromise, phase1Events };
+    }
+
+    // Subcase A: Queued user messages send with NEXT_INVOCATION before parked tool result resolves
+    const order = [];
+    const stub = createStubClient({
+      steps: [
+        { type: 'CORTEX_STEP_TYPE_USER_INPUT' },
+        {
+          type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+          status: 'CORTEX_STEP_STATUS_DONE',
+          plannerResponse: {
+            toolCalls: [{ id: 'tc-steer-1', name: 'echo', argumentsJson: '{"msg":"a"}' }],
+          },
+        },
+        { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_DONE' },
+        { type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE' },
+        {
+          type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+          status: 'CORTEX_STEP_STATUS_DONE',
+          plannerResponse: { response: 'Steered ok' },
+        },
+      ],
+      async sendUserCascadeMessage(req) {
+        order.push(`send:${req.deliveryStrategy ?? 'initial'}:${req.items[0]?.text ?? ''}`);
+        return {};
+      },
+    });
+    const { coordinator, firstCallPromise } = await startParkedTurn({
+      stub,
+      cascadeId: 'cascade-native-steer',
+      initialText: 'initial',
+      systemPrompt: 'keep-system-prompt',
+      toolCalls: [{ id: 'tc-steer-1', name: 'echo', argumentsJson: '{"msg":"a"}' }],
+      firstCallArgs: { msg: 'a' },
+    });
+    const trackedCallPromise = firstCallPromise.then((res) => {
+      order.push('tool_resolved');
+      return res;
+    });
+
+    const phase2Promise = collectEvents(
+      coordinator.resumeWithToolResults(
+        new Map([['tc-steer-1', { content: [{ type: 'text', text: 'tool-out' }] }]]),
+        undefined,
+        [
+          {
+            text: 'steer now',
+            media: [{ mimeType: 'image/png', inlineData: 'ZmFrZQ==' }],
+          },
+        ],
+      ),
+    );
+
+    assert.deepEqual(await trackedCallPromise, { content: [{ type: 'text', text: 'tool-out' }] });
+    assert.deepEqual(order, [
+      'send:initial:initial',
+      'send:MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION:steer now',
+      'tool_resolved',
+    ]);
+    assert.equal(stub.sentMessages.length, 2);
+    assert.equal(
+      stub.sentMessages[1].req.deliveryStrategy,
+      'MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION',
+    );
+    assert.deepEqual(stub.sentMessages[1].req.media, [
+      { mimeType: 'image/png', inlineData: 'ZmFrZQ==' },
+    ]);
+    assert.deepEqual(stub.sentMessages[1].req.cascadeConfig.plannerConfig.toolConfig, {
+      autoInteractionBehavior: 'AUTO_INTERACTION_BEHAVIOR_ALLOW_ALL',
+    });
+    assert.deepEqual(
+      stub.sentMessages[1].req.cascadeConfig.plannerConfig.promptSectionCustomizationConfig,
+      { appendPromptSections: [{ title: 'acp_system_prompt', content: 'keep-system-prompt' }] },
+    );
+
+    stub.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: {
+            indices: [2, 3, 4],
+            steps: [
+              { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_DONE' },
+              { type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE' },
+              {
+                type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                status: 'CORTEX_STEP_STATUS_DONE',
+                plannerResponse: { response: 'Steered ok' },
+              },
+            ],
+          },
+        },
+      },
+    });
+    stub.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_IDLE' } });
+
+    const phase2Events = await phase2Promise;
+    assert.equal(phase2Events.at(-1)?.type, 'done');
+    assert.equal(phase2Events.at(-1)?.finalStepCount, 5);
+
+    // Subcase B: Enqueue error fails, invokes CancelCascadeInvocation once, and rejects parked call without resolving
+    let sendCount = 0;
+    const errStub = createStubClient({
+      async sendUserCascadeMessage() {
+        sendCount += 1;
+        if (sendCount === 2) {
+          throw new LgsvrError('unavailable', 'steer enqueue failed', { retryable: true });
+        }
+        return {};
+      },
+    });
+    const { coordinator: errCoord, firstCallPromise: parkedCallP } = await startParkedTurn({
+      stub: errStub,
+      cascadeId: 'cascade-steer-err',
+      toolCalls: [{ id: 'tc-err-1', name: 'echo', argumentsJson: '{}' }],
+      firstCallArgs: {},
+    });
+
+    const p2Events = await collectEvents(
+      errCoord.resumeWithToolResults(
+        new Map([['tc-err-1', { content: [{ type: 'text', text: 'never-delivered' }] }]]),
+        undefined,
+        [{ text: 'will fail' }],
+      ),
+    );
+    assert.equal(p2Events.length, 1);
+    assert.equal(p2Events[0]?.type, 'error');
+    assert.equal(p2Events[0]?.error?.code, 'unavailable');
+    assert.equal(errStub.cancelCalls.length, 1);
+    await assert.rejects(parkedCallP, (err) => err instanceof LgsvrError && err.code === 'unavailable');
+
+    // Subcase C: Aborting resume signal mid-enqueue propagates opts.signal and cancels cleanly without resolving parked calls
+    let abortSteerEntered = null;
+    const abortSteerEnteredP = new Promise((r) => {
+      abortSteerEntered = r;
+    });
+    let abortSendCount = 0;
+    const abortStub = createStubClient({
+      async sendUserCascadeMessage(_req, opts) {
+        abortSendCount += 1;
+        if (abortSendCount === 2) {
+          abortSteerEntered?.();
+          await new Promise((_resolve, reject) => {
+            opts?.signal?.addEventListener(
+              'abort',
+              () => reject(new LgsvrError('canceled', 'aborted via signal')),
+              { once: true },
+            );
+          });
+        }
+        return {};
+      },
+    });
+    const { coordinator: abortCoord, firstCallPromise: parkedAb1 } = await startParkedTurn({
+      stub: abortStub,
+      cascadeId: 'cascade-steer-abort',
+      toolCalls: [{ id: 'tc-ab-1', name: 'echo', argumentsJson: '{"n":1}' }],
+      firstCallArgs: { n: 1 },
+    });
+
+    const resumeAc = new AbortController();
+    const ap2 = collectEvents(
+      abortCoord.resumeWithToolResults(
+        new Map([['tc-ab-1', { content: [{ type: 'text', text: 'never' }] }]]),
+        resumeAc.signal,
+        [{ text: 'steer while aborting' }],
+      ),
+    );
+    await abortSteerEnteredP;
+    resumeAc.abort(new Error('user aborted mid-steer'));
+
+    const abPhase2 = await ap2;
+    assert.equal(abPhase2.length, 1);
+    assert.equal(abPhase2[0]?.type, 'error');
+    assert.equal(abPhase2[0]?.error?.code, 'canceled');
+    assert.equal(abortStub.cancelCalls.length, 1);
+    await assert.rejects(parkedAb1, (err) => err instanceof LgsvrError && err.code === 'canceled');
+
+    // Subcase D: Staggered sibling tool arriving mid-enqueue stays suppressed while enqueue is in flight,
+    // is NOT resolved with undefined when enqueue succeeds, and yields in the next tool_use phase.
+    let stagSteerEntered = null;
+    const stagSteerEnteredP = new Promise((r) => {
+      stagSteerEntered = r;
+    });
+    let releaseStagSteer = null;
+    let stagSendCount = 0;
+    const stagStub = createStubClient({
+      steps: [
+        { type: 'CORTEX_STEP_TYPE_USER_INPUT' },
+        {
+          type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+          status: 'CORTEX_STEP_STATUS_DONE',
+          plannerResponse: {
+            toolCalls: [
+              { id: 'tc-stag-1', name: 'echo', argumentsJson: '{"n":1}' },
+              { id: 'tc-stag-2', name: 'echo', argumentsJson: '{"n":2}' },
+            ],
+          },
+        },
+        { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_DONE' },
+        { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_DONE' },
+        { type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE' },
+        {
+          type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+          status: 'CORTEX_STEP_STATUS_DONE',
+          plannerResponse: { response: 'Staggered steer ok' },
+        },
+      ],
+      async sendUserCascadeMessage() {
+        stagSendCount += 1;
+        if (stagSendCount === 2) {
+          stagSteerEntered?.();
+          await new Promise((resolve) => {
+            releaseStagSteer = resolve;
+          });
+        }
+        return {};
+      },
+    });
+    const {
+      coordinator: stagCoord,
+      firstCallPromise: parkedStag1,
+      phase1Events: stagPhase1,
+    } = await startParkedTurn({
+      stub: stagStub,
+      cascadeId: 'cascade-steer-stagger',
+      toolCalls: [
+        { id: 'tc-stag-1', name: 'echo', argumentsJson: '{"n":1}' },
+        { id: 'tc-stag-2', name: 'echo', argumentsJson: '{"n":2}' },
+      ],
+      firstCallArgs: { n: 1 },
+    });
+    assert.deepEqual(
+      stagPhase1[0]?.toolCalls.map((tc) => tc.id),
+      ['tc-stag-1'],
+    );
+
+    const stagP2 = collectEvents(
+      stagCoord.resumeWithToolResults(
+        new Map([['tc-stag-1', { content: [{ type: 'text', text: 'res-1' }] }]]),
+        undefined,
+        [{ text: 'steer before sibling' }],
+      ),
+    );
+    await stagSteerEnteredP;
+
+    // Sibling tc-stag-2 arrives while NEXT_INVOCATION enqueue is still awaiting RPC response
+    stagStub.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: {
+            indices: [3],
+            steps: [{ type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_RUNNING' }],
+          },
+        },
+      },
+    });
+    const acStag2 = new AbortController();
+    const parkedStag2 = stagCoord.handleToolCall('echo', { n: 2 }, acStag2.signal);
+    let stag2Settled = false;
+    void parkedStag2.then(
+      () => {
+        stag2Settled = true;
+      },
+      () => {
+        stag2Settled = true;
+      },
+    );
+
+    // Flush microtasks and exceed microSettleMs while enqueue is still pending:
+    // #enqueuingMidTurnMessages must suppress yielding tc-stag-2 into #parkedCalls early.
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(stag2Settled, false);
+    assert.deepEqual(stagCoord.parkedCallIds, ['tc-stag-1']);
+
+    // Release enqueue -> tc-stag-1 resolves cleanly, tc-stag-2 remains unresolved and yields in Phase 2
+    releaseStagSteer?.();
+    assert.deepEqual(await parkedStag1, { content: [{ type: 'text', text: 'res-1' }] });
+    const stagPhase2 = await stagP2;
+    assert.equal(stagPhase2.length, 1);
+    assert.equal(stagPhase2[0]?.type, 'tool_use');
+    assert.deepEqual(
+      stagPhase2[0]?.toolCalls.map((tc) => tc.id),
+      ['tc-stag-2'],
+    );
+    assert.equal(stag2Settled, false);
+    assert.deepEqual(stagCoord.parkedCallIds, ['tc-stag-2']);
+
+    // Complete Phase 3 by resolving tc-stag-2 and settling IDLE
+    const stagP3 = collectEvents(
+      stagCoord.resumeWithToolResults(
+        new Map([['tc-stag-2', { content: [{ type: 'text', text: 'res-2' }] }]]),
+      ),
+    );
+    assert.deepEqual(await parkedStag2, { content: [{ type: 'text', text: 'res-2' }] });
+    stagStub.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: {
+            indices: [2, 3, 4, 5],
+            steps: [
+              { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_DONE' },
+              { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_DONE' },
+              { type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE' },
+              {
+                type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                status: 'CORTEX_STEP_STATUS_DONE',
+                plannerResponse: { response: 'Staggered steer ok' },
+              },
+            ],
+          },
+        },
+      },
+    });
+    stagStub.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_IDLE' } });
+    const stagPhase3 = await stagP3;
+    assert.equal(stagPhase3.at(-1)?.type, 'done');
+    assert.equal(stagPhase3.at(-1)?.finalStepCount, 6);
+  });
 });

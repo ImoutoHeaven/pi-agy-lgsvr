@@ -77,6 +77,7 @@ import type {
   NormalizedToolResultMessage,
   NormalizedUserMessage,
   PiToolDef,
+  QueuedCascadeUserMessage,
   RuntimeTurnRequest,
   ServerHandle,
   TestHostOverrides,
@@ -121,8 +122,7 @@ const CONTINUE_PROMPT =
 
 const CALL_TOOL_ROUTING_INSTRUCTION = `If a tool listed in <harness_tool_update> is absent from your direct tool declarations or marked stale, invoke it via ${SYNTHETIC_CALL_TOOL_NAME} with {"name": "<tool_name>", "arguments": { ... }}. Entries inside the conversation_history block are past records only; never imitate their bracketed syntax—use ${SYNTHETIC_CALL_TOOL_NAME} for any new tool call.`;
 
-const BOUNDARY_TAG_RE =
-  /<(\/?(?:conversation_history|system_update|harness_tool_update|user_steer)\b)/gi;
+const BOUNDARY_TAG_RE = /<(\/?(?:conversation_history|system_update|harness_tool_update)\b)/gi;
 
 const HISTORY_PROSE_MARKER_RE =
   /^(?=\[(?:Prior action |Outcome of prior action |End of outcome |Tool calls:))/gm;
@@ -341,7 +341,7 @@ function composeNativeSystemPrompt(systemPrompt: string): string {
 
 /**
  * Escapes L3 Cascade XML boundary tags (`<conversation_history>`, `<system_update>`,
- * `<harness_tool_update>`, `<user_steer>`) case-insensitively (`<` -> `&lt;`).
+ * `<harness_tool_update>`) case-insensitively (`<` -> `&lt;`).
  */
 export function escapeHarnessBoundaryTags(text: string): string {
   return text.replace(BOUNDARY_TAG_RE, '&lt;$1');
@@ -846,6 +846,16 @@ function renderConversationHistoryWithImages(
   };
 }
 
+const IMAGE_ONLY_PLACEHOLDER = '[Attached image(s)]';
+
+function formatSystemUpdateBlock(text: string): string {
+  return `<system_update>\n${escapeHarnessBoundaryTags(text)}\n</system_update>`;
+}
+
+function formatHarnessToolUpdateBlock(text: string): string {
+  return `<harness_tool_update>\n${escapeHarnessBoundaryTags(text)}\n</harness_tool_update>`;
+}
+
 function formatTrailingUsers(trailingUsers: readonly NormalizedUserMessage[]): {
   trailingText: string;
   trailingMedia: CascadeMediaItem[];
@@ -856,7 +866,7 @@ function formatTrailingUsers(trailingUsers: readonly NormalizedUserMessage[]): {
   for (const msg of trailingUsers) {
     if (msg.systemUpdate) {
       if (msg.text.trim().length > 0) {
-        blocks.push(`<system_update>\n${escapeHarnessBoundaryTags(msg.text)}\n</system_update>`);
+        blocks.push(formatSystemUpdateBlock(msg.text));
       }
     } else if (msg.text.length > 0) {
       blocks.push(escapeHarnessBoundaryTags(msg.text));
@@ -892,9 +902,7 @@ function buildOutgoingTurnPayload(params: {
   const chunks: string[] = [];
 
   if (params.toolDeltaText.length > 0) {
-    chunks.push(
-      `<harness_tool_update>\n${escapeHarnessBoundaryTags(params.toolDeltaText)}\n</harness_tool_update>`,
-    );
+    chunks.push(formatHarnessToolUpdateBlock(params.toolDeltaText));
   }
 
   let historicalMedia: CascadeMediaItem[] = [];
@@ -913,7 +921,7 @@ function buildOutgoingTurnPayload(params: {
 
   let finalTrailingText = rawTrailingText;
   if (finalTrailingText.length === 0 && trailingMedia.length > 0) {
-    finalTrailingText = '[Attached image(s)]';
+    finalTrailingText = IMAGE_ONLY_PLACEHOLDER;
   } else if (finalTrailingText.length === 0 && hasHistoryXml) {
     finalTrailingText = 'Continue the conversation from the history above.';
   }
@@ -1051,47 +1059,59 @@ function matchParkedContinuation(
   };
 }
 
+function partitionStep1TrailingUsers(trailingUsers: readonly NormalizedUserMessage[]): {
+  embeddedSystemUpdateBlocks: string[];
+  queuedUserMessages: QueuedCascadeUserMessage[];
+} {
+  const embeddedSystemUpdateBlocks: string[] = [];
+  const queuedUserMessages: QueuedCascadeUserMessage[] = [];
+  let sawNativeUserMessage = false;
+
+  for (const msg of trailingUsers) {
+    if (msg.systemUpdate) {
+      if (msg.text.trim().length === 0) {
+        continue;
+      }
+      const formatted = formatSystemUpdateBlock(msg.text);
+      if (!sawNativeUserMessage) {
+        embeddedSystemUpdateBlocks.push(formatted);
+      } else {
+        queuedUserMessages.push({ text: formatted });
+      }
+      continue;
+    }
+
+    const hasText = msg.text.trim().length > 0;
+    const hasImages = msg.images.length > 0;
+    if (!hasText && !hasImages) {
+      continue;
+    }
+    sawNativeUserMessage = true;
+    queuedUserMessages.push({
+      text: hasText ? escapeHarnessBoundaryTags(msg.text) : IMAGE_ONLY_PLACEHOLDER,
+      ...(hasImages
+        ? {
+            media: msg.images.map((img) => ({
+              mimeType: img.mimeType,
+              inlineData: img.inlineData,
+            })),
+          }
+        : {}),
+    });
+  }
+
+  return { embeddedSystemUpdateBlocks, queuedUserMessages };
+}
+
 function embedUpdatesIntoParkedResults(
   parkedIds: readonly string[],
   baseResults: ReadonlyMap<string, McpToolResult>,
-  trailingUsers: readonly NormalizedUserMessage[],
+  embeddedSystemUpdateBlocks: readonly string[],
   toolDeltaText: string,
 ): Map<string, McpToolResult> {
-  const extraItems: McpToolContentItem[] = [];
-  for (const msg of trailingUsers) {
-    if (msg.systemUpdate) {
-      if (msg.text.trim().length > 0) {
-        extraItems.push({
-          type: 'text',
-          text: `<system_update>\n${escapeHarnessBoundaryTags(msg.text)}\n</system_update>`,
-        });
-      }
-    } else {
-      if (msg.text.trim().length > 0) {
-        extraItems.push({
-          type: 'text',
-          text: `<user_steer>\n${escapeHarnessBoundaryTags(msg.text)}\n</user_steer>`,
-        });
-      } else if (msg.images.length > 0) {
-        extraItems.push({
-          type: 'text',
-          text: '<user_steer>\n[User attached image(s)]\n</user_steer>',
-        });
-      }
-      for (const img of msg.images) {
-        extraItems.push({
-          type: 'image',
-          data: img.inlineData,
-          mimeType: img.mimeType,
-        });
-      }
-    }
-  }
+  const extraBlocks: string[] = [...embeddedSystemUpdateBlocks];
   if (toolDeltaText.length > 0) {
-    extraItems.push({
-      type: 'text',
-      text: `<harness_tool_update>\n${escapeHarnessBoundaryTags(toolDeltaText)}\n</harness_tool_update>`,
-    });
+    extraBlocks.push(formatHarnessToolUpdateBlock(toolDeltaText));
   }
 
   const out = new Map<string, McpToolResult>();
@@ -1107,23 +1127,11 @@ function embedUpdatesIntoParkedResults(
     });
   }
 
-  if (extraItems.length === 0 || parkedIds.length === 0) {
+  if (extraBlocks.length === 0 || parkedIds.length === 0) {
     return out;
   }
 
-  // Coalesce consecutive text items in extraItems while preserving chronological order around images
-  const mergedExtra: McpToolContentItem[] = [];
-  for (const item of extraItems) {
-    const prev = mergedExtra[mergedExtra.length - 1];
-    if (item.type === 'text' && prev !== undefined && prev.type === 'text') {
-      mergedExtra[mergedExtra.length - 1] = {
-        type: 'text',
-        text: prev.text.length > 0 ? `${prev.text}\n\n${item.text}` : item.text,
-      };
-    } else {
-      mergedExtra.push(item);
-    }
-  }
+  const combinedExtra = extraBlocks.join('\n\n');
 
   // Select one target parked McpToolResult: last non-error result, falling back to last result
   let targetId = parkedIds[parkedIds.length - 1]!;
@@ -1136,23 +1144,18 @@ function embedUpdatesIntoParkedResults(
   }
   const targetRes = out.get(targetId)!;
 
-  let startIdx = 0;
-  if (!targetRes.isError && mergedExtra[0]?.type === 'text') {
+  if (!targetRes.isError) {
     const last = targetRes.content[targetRes.content.length - 1];
     if (last !== undefined && last.type === 'text') {
       targetRes.content[targetRes.content.length - 1] = {
         type: 'text',
-        text:
-          last.text.length > 0 ? `${last.text}\n\n${mergedExtra[0].text}` : mergedExtra[0].text,
+        text: last.text.length > 0 ? `${last.text}\n\n${combinedExtra}` : combinedExtra,
       };
-      startIdx = 1;
+      return out;
     }
   }
 
-  for (let i = startIdx; i < mergedExtra.length; i++) {
-    targetRes.content.push(mergedExtra[i]!);
-  }
-
+  targetRes.content.push({ type: 'text', text: combinedExtra });
   return out;
 }
 
@@ -1806,10 +1809,12 @@ export class LgsvrRuntime {
                 existingSession.lastUsedAt = Date.now();
 
                 const toolDelta = consumeToolDelta(existingSession, clonedTools);
+                const { embeddedSystemUpdateBlocks, queuedUserMessages } =
+                  partitionStep1TrailingUsers(matched.trailingUsers);
                 const embeddedResults = embedUpdatesIntoParkedResults(
                   expectedTurn.parkedCallIds,
                   matched.resultsById,
-                  matched.trailingUsers,
+                  embeddedSystemUpdateBlocks,
                   toolDelta.deltaText,
                 );
 
@@ -1831,6 +1836,7 @@ export class LgsvrRuntime {
                   initialStream: expectedTurn.resumeWithToolResults(
                     embeddedResults,
                     request.signal,
+                    queuedUserMessages,
                   ),
                   isPersistent: true,
                   allowContinuation: !request.ephemeral && this.#config.longDecodeContinuations > 0,
@@ -2374,13 +2380,17 @@ export class LgsvrRuntime {
         }
 
         const committedDelta = pendingToolDelta;
+        let committedInitialDelta = false;
         const wrappedClient: TurnCoordinatorClient = {
           sendUserCascadeMessage: async (req, opts) => {
             const res = await host.client.sendUserCascadeMessage(req, opts);
-            boundSession.knownTools = committedDelta.nextKnown;
-            boundSession.routedViaCallTool = committedDelta.nextRouted;
-            if (isPersistent) {
-              saveResidentIfCurrent(boundSession);
+            if (!committedInitialDelta) {
+              committedInitialDelta = true;
+              boundSession.knownTools = committedDelta.nextKnown;
+              boundSession.routedViaCallTool = committedDelta.nextRouted;
+              if (isPersistent) {
+                saveResidentIfCurrent(boundSession);
+              }
             }
             return res;
           },

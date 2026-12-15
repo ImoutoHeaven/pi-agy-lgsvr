@@ -30,6 +30,9 @@ import type {
   LgsvrErrorCode,
   McpToolCallHandler,
   McpToolResult,
+  MessageDeliveryStrategy,
+  QueuedCascadeUserMessage,
+  SendUserCascadeMessageRequest,
   StreamAgentStateUpdatesResponse,
   TurnEvent,
   TurnToolCall,
@@ -673,9 +676,12 @@ export class TurnCoordinator implements ActiveTurnHandle {
   readonly #stepUsageByIndex = new Map<number, CortexStepUsage>();
   readonly #emittedUsageStepIndices = new Set<number>();
   #yieldingToolBatch = false;
+  #enqueuingMidTurnMessages = false;
 
   // Turn lifecycle & stream state
   #started = false;
+  #modelEnum = '';
+  #systemPrompt: string | undefined = undefined;
   #sawTurnActivity = false;
   #phaseSubstantiveOutput = false;
   #pendingIdle = false;
@@ -786,6 +792,8 @@ export class TurnCoordinator implements ActiveTurnHandle {
       });
     }
     this.#started = true;
+    this.#modelEnum = params.modelEnum;
+    this.#systemPrompt = params.systemPrompt;
     this.#phaseSubstantiveOutput = false;
 
     if (this.#terminated || this.#canceled) {
@@ -851,34 +859,10 @@ export class TurnCoordinator implements ActiveTurnHandle {
       };
       try {
         await this.#client.sendUserCascadeMessage(
-          {
-            cascadeId: this.cascadeId,
+          this.#buildSendUserCascadeMessageRequest({
             items: params.items,
-            ...(params.media && params.media.length > 0 ? { media: params.media } : {}),
-            cascadeConfig: {
-              plannerConfig: {
-                requestedModel: {
-                  model: params.modelEnum,
-                },
-                toolConfig: {
-                  autoInteractionBehavior: 'AUTO_INTERACTION_BEHAVIOR_ALLOW_ALL',
-                },
-                ...(params.systemPrompt !== undefined && params.systemPrompt.trim().length > 0
-                  ? {
-                      promptSectionCustomizationConfig: {
-                        appendPromptSections: [
-                          {
-                            title: NATIVE_SYSTEM_PROMPT_SECTION_TITLE,
-                            content: params.systemPrompt,
-                          },
-                        ],
-                      },
-                    }
-                  : {}),
-              },
-            },
-            blocking: false,
-          },
+            media: params.media,
+          }),
           sendOpts,
         );
       } catch (err) {
@@ -903,6 +887,7 @@ export class TurnCoordinator implements ActiveTurnHandle {
   async *resumeWithToolResults(
     results: ReadonlyMap<string, McpToolResult>,
     signal?: AbortSignal,
+    queuedUserMessages?: readonly QueuedCascadeUserMessage[],
   ): AsyncGenerator<TurnEvent, void, undefined> {
     if (!this.#started) {
       throw new LgsvrError('failed_precondition', 'TurnCoordinator has not been started', {
@@ -921,8 +906,9 @@ export class TurnCoordinator implements ActiveTurnHandle {
     }
 
     // Validate all parked toolCallIds are provided before resolving any of them
+    const targetCallIds = Array.from(this.#parkedCalls.keys());
     const missingIds: string[] = [];
-    for (const toolCallId of this.#parkedCalls.keys()) {
+    for (const toolCallId of targetCallIds) {
       if (!results.has(toolCallId)) {
         missingIds.push(toolCallId);
       }
@@ -947,22 +933,64 @@ export class TurnCoordinator implements ActiveTurnHandle {
       return;
     }
 
+    // Reset phase gate before attaching abort signal or enqueuing native mid-turn messages
+    // so any abort or enqueue failure surfaces its error event cleanly without resolving parked calls,
+    // while suppressing staggered batch yields until pre-validated parked calls resolve.
+    this.#phaseDone = false;
+    this.#phaseSubstantiveOutput = false;
+    this.#enqueuingMidTurnMessages = true;
     const detachPhaseSignal = this.#attachPhaseSignal(signal);
 
     try {
-      // Reset phase gate and substantive-output flag before resolving parked promises
-      this.#phaseDone = false;
-      this.#phaseSubstantiveOutput = false;
+      if (queuedUserMessages !== undefined && queuedUserMessages.length > 0) {
+        const sendOpts: ConnectCallOptions = { signal };
+        for (const msg of queuedUserMessages) {
+          if (this.#terminated || this.#canceled || this.#settlingIdle) {
+            yield* this.#drainPhaseEvents();
+            return;
+          }
+          try {
+            await this.#client.sendUserCascadeMessage(
+              this.#buildSendUserCascadeMessageRequest({
+                items: [{ text: msg.text }],
+                media: msg.media,
+                deliveryStrategy: 'MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION',
+              }),
+              sendOpts,
+            );
+          } catch (err) {
+            if (!this.#terminated) {
+              this.#failAndCancelTurn(classifyCascadeError(err));
+            }
+            yield* this.#drainPhaseEvents();
+            return;
+          }
+        }
+        if (this.#terminated || this.#canceled || this.#settlingIdle) {
+          yield* this.#drainPhaseEvents();
+          return;
+        }
+      }
 
-      const resolvedBatchCount = this.#parkedCalls.size;
+      this.#enqueuingMidTurnMessages = false;
+
+      let resolvedBatchCount = 0;
+      for (const toolCallId of targetCallIds) {
+        if (this.#parkedCalls.has(toolCallId)) {
+          resolvedBatchCount += 1;
+        }
+      }
       this.#retireResolvedMcpStepsOnResume(resolvedBatchCount);
       if (this.#remainingExpectedToolCalls.length === 0 && this.#arrivedCalls.length === 0) {
         this.#plannerResponseDone = false;
       }
 
-      // Resolve every parked call and decrement parkedCallCount
-      const parkedEntries = Array.from(this.#parkedCalls.entries());
-      for (const [toolCallId, parked] of parkedEntries) {
+      // Resolve only the pre-validated parked calls and decrement parkedCallCount
+      for (const toolCallId of targetCallIds) {
+        const parked = this.#parkedCalls.get(toolCallId);
+        if (!parked) {
+          continue;
+        }
         const result = results.get(toolCallId)!;
         this.#parkedCalls.delete(toolCallId);
         parked.signal.removeEventListener('abort', parked.onAbort);
@@ -981,6 +1009,7 @@ export class TurnCoordinator implements ActiveTurnHandle {
 
       yield* this.#drainPhaseEvents();
     } finally {
+      this.#enqueuingMidTurnMessages = false;
       this.#clearInactivityTimer();
       detachPhaseSignal();
     }
@@ -1038,6 +1067,44 @@ export class TurnCoordinator implements ActiveTurnHandle {
   // -------------------------------------------------------------------------
   // Internal: Phase Consumer & Signal Handling
   // -------------------------------------------------------------------------
+
+  #buildSendUserCascadeMessageRequest(params: {
+    items: Array<{ text: string }>;
+    media?: readonly CascadeMediaItem[];
+    deliveryStrategy?: MessageDeliveryStrategy;
+  }): SendUserCascadeMessageRequest {
+    return {
+      cascadeId: this.cascadeId,
+      items: params.items,
+      ...(params.media && params.media.length > 0 ? { media: [...params.media] } : {}),
+      ...(params.deliveryStrategy !== undefined
+        ? { deliveryStrategy: params.deliveryStrategy }
+        : {}),
+      cascadeConfig: {
+        plannerConfig: {
+          requestedModel: {
+            model: this.#modelEnum,
+          },
+          toolConfig: {
+            autoInteractionBehavior: 'AUTO_INTERACTION_BEHAVIOR_ALLOW_ALL',
+          },
+          ...(this.#systemPrompt !== undefined && this.#systemPrompt.trim().length > 0
+            ? {
+                promptSectionCustomizationConfig: {
+                  appendPromptSections: [
+                    {
+                      title: NATIVE_SYSTEM_PROMPT_SECTION_TITLE,
+                      content: this.#systemPrompt,
+                    },
+                  ],
+                },
+              }
+            : {}),
+        },
+      },
+      blocking: false,
+    };
+  }
 
   #notifyStreamOpen(): void {
     const waiter = this.#resolveStreamOpen;
@@ -1473,7 +1540,13 @@ export class TurnCoordinator implements ActiveTurnHandle {
   }
 
   #evaluateYield(_trigger: 'tool_call' | 'planner_done' | 'mcp_running' | 'mcp_status'): void {
-    if (this.#terminated || this.#settlingIdle || this.#phaseDone || this.#yieldingToolBatch) {
+    if (
+      this.#terminated ||
+      this.#settlingIdle ||
+      this.#phaseDone ||
+      this.#yieldingToolBatch ||
+      this.#enqueuingMidTurnMessages
+    ) {
       return;
     }
     if (!this.#plannerResponseDone) {
@@ -1517,6 +1590,7 @@ export class TurnCoordinator implements ActiveTurnHandle {
         this.#settlingIdle ||
         this.#phaseDone ||
         this.#yieldingToolBatch ||
+        this.#enqueuingMidTurnMessages ||
         !this.#plannerResponseDone ||
         this.#arrivedCalls.length === 0 ||
         this.#getRunningMcpCount() === 0
