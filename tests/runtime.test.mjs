@@ -2038,7 +2038,7 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
       assert.equal(readFileSync(primarySessionsPath, 'utf8'), goldenJson);
 
       // 10b. Full production runtime (NO testHost) falling back to ephemeral --gemini_dir due to owner.lock contention:
-      // Build a tiny offline PE32+ wrapper exe + valid 19-mod doorstop layout delegating Connect-RPC to an in-process fake-lgsvr proxy!
+      // Build a tiny offline PE32+ wrapper exe + valid 20-mod doorstop layout delegating Connect-RPC to an in-process fake-lgsvr proxy!
       // Runs on win32 where PE32+ binaries and MinGW-w64 execute natively (including the Windows CI job).
       if (process.platform === 'win32') {
         const upstreamFake = await createFakeLgsvr({});
@@ -6390,6 +6390,84 @@ int main(void) {
       } finally {
         rmSync(isolatedHome, { recursive: true, force: true });
       }
+    }
+  });
+
+  it('forwards executorConfig.maxParallelTools and completes parallel multi-tool batches with declaration ordering and native NEXT_INVOCATION steer', async () => {
+    const { runtime, fakes } = createTestRuntime({
+      maxParallelTools: 24,
+      longDecodeContinuations: 1,
+      microSettleMs: 5_000,
+    });
+    try {
+      await runtime.listModels();
+      const fake = fakes[0];
+
+      fake.enqueueScenario({
+        toolBatches: [
+          [
+            { id: 'batch-1', name: 'read_file', args: { path: 'a.txt' }, dispatchDelayMs: 25 },
+            { id: 'batch-2', name: 'read_file', args: { path: 'b.txt' }, dispatchDelayMs: 10 },
+            { id: 'batch-3', name: 'write_file', args: { path: 'c.txt', content: 'hi' } },
+          ],
+        ],
+        postToolText: ['All 3 tools done (part 1)'],
+        stopReason: 'STOP_REASON_MAX_TOKENS',
+      });
+      fake.enqueueScenario({ text: [' (part 2)'] });
+
+      const t0 = Date.now();
+      const parked = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-parallel-batch',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys-parallel',
+          tools: [TOOL_READ, TOOL_WRITE],
+          messages: [userMsg('Run three tools in parallel')],
+        }),
+      );
+      assert.ok(Date.now() - t0 < 2_000, 'parallel batch must fast-path without waiting for 5000ms microSettleMs');
+      assert.equal(parked.errorEvent, null);
+      assert.deepEqual(parked.toolCalls, [
+        { id: 'batch-1', name: 'read_file', arguments: { path: 'a.txt' } },
+        { id: 'batch-2', name: 'read_file', arguments: { path: 'b.txt' } },
+        { id: 'batch-3', name: 'write_file', arguments: { path: 'c.txt', content: 'hi' } },
+      ]);
+      assert.equal(runtime.getStatus().sessions[0]?.parkedCallCount, 3);
+
+      // Resume all 3 parked calls in one Step 1 turn with a mid-turn native NEXT_INVOCATION steer
+      const resumed = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-parallel-batch',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys-parallel',
+          tools: [TOOL_READ, TOOL_WRITE],
+          messages: [
+            userMsg('Run three tools in parallel'),
+            assistantMsg('', '', parked.toolCalls),
+            toolResultMsg('batch-2', 'read_file', 'content B'),
+            toolResultMsg('batch-1', 'read_file', 'content A'),
+            toolResultMsg('batch-3', 'write_file', 'wrote C'),
+            userMsg('Please summarize concisely'),
+          ],
+        }),
+      );
+      assert.equal(resumed.errorEvent, null);
+      assert.ok(resumed.doneEvent);
+      assert.equal(resumed.text, 'All 3 tools done (part 1) (part 2)');
+
+      // Initial SendUserCascadeMessage, mid-turn NEXT_INVOCATION steer, and max_tokens continuation
+      // must all forward executorConfig.maxParallelTools: 24.
+      const sends = fake.rpcLog.filter((r) => r.method === 'SendUserCascadeMessage');
+      assert.equal(sends.length, 3);
+      for (const send of sends) {
+        assert.deepEqual(send.body.cascadeConfig?.executorConfig, { maxParallelTools: 24 });
+      }
+      assert.equal(sends[1].body.deliveryStrategy, 'MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION');
+    } finally {
+      await runtime.dispose();
     }
   });
 });

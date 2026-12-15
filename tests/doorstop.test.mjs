@@ -133,22 +133,23 @@ function buildAllOkLines(pid) {
   );
 }
 
-test('REQUIRED_MOD_NAMES has all 19 mods in lexicographical order including context-1m, no-default-prompt, and no-sonar-monitoring', () => {
-  assert.equal(REQUIRED_MOD_NAMES.length, 19);
+test('REQUIRED_MOD_NAMES has all 20 mods in lexicographical order including context-1m, no-default-prompt, no-sonar-monitoring, and parallel-mcp-tools', () => {
+  assert.equal(REQUIRED_MOD_NAMES.length, 20);
   assert.equal(REQUIRED_MOD_NAMES[0], 'context-1m');
   assert.ok(REQUIRED_MOD_NAMES.includes('no-default-prompt'));
   assert.ok(REQUIRED_MOD_NAMES.includes('no-sonar-monitoring'));
+  assert.ok(REQUIRED_MOD_NAMES.includes('parallel-mcp-tools'));
   const sorted = [...REQUIRED_MOD_NAMES].sort();
   assert.deepEqual([...REQUIRED_MOD_NAMES], sorted);
 });
 
-test('preflight passes on valid 19-mod staged layout and returns logStartOffset', () => {
+test('preflight passes on valid 20-mod staged layout and returns logStartOffset', () => {
   const stage = createValidStage();
   try {
     const res1 = assertDoorstopPreflight(stage.binDir, {});
     assert.equal(res1.modsDir, stage.modsDir);
     assert.equal(res1.logStartOffset, 0);
-    assert.equal(Object.keys(res1.modFiles).length, 19);
+    assert.equal(Object.keys(res1.modFiles).length, REQUIRED_MOD_NAMES.length);
 
     const priorContent = '[pid=100] [OK] context-1m (3 patches applied, first=0x1000)\r\n';
     const logPath = join(stage.modsDir, 'doorstop.log');
@@ -162,21 +163,28 @@ test('preflight passes on valid 19-mod staged layout and returns logStartOffset'
   }
 });
 
-test('assertDoorstopModsDir validates all 19 real repo lgsvr-mods with exactSet: true and rejects extra .json only when exactSet is true', () => {
+test('assertDoorstopModsDir validates all 20 real repo lgsvr-mods with exactSet: true and rejects extra .json only when exactSet is true', () => {
   const realModFiles = assertDoorstopModsDir(join(REPO_ROOT, 'lgsvr-mods'), { exactSet: true });
-  assert.equal(Object.keys(realModFiles).length, 19);
+  assert.equal(Object.keys(realModFiles).length, REQUIRED_MOD_NAMES.length);
   assert.ok(realModFiles['no-default-prompt']);
   assert.ok(realModFiles['no-sonar-monitoring']);
+  assert.ok(realModFiles['parallel-mcp-tools']);
 
   const stage = createValidStage();
   try {
     writeFileSync(join(stage.modsDir, 'doorstop.log'), '[pid=1] [OK] context-1m\n', 'utf8');
     // doorstop.log is allowed even with exactSet: true
-    assert.equal(Object.keys(assertDoorstopModsDir(stage.modsDir, { exactSet: true })).length, 19);
+    assert.equal(
+      Object.keys(assertDoorstopModsDir(stage.modsDir, { exactSet: true })).length,
+      REQUIRED_MOD_NAMES.length,
+    );
 
     // Extra valid .json is allowed when exactSet is omitted/false, but rejected when exactSet: true
     writeFileSync(join(stage.modsDir, 'custom-extra.json'), makeModJson('custom-extra'), 'utf8');
-    assert.equal(Object.keys(assertDoorstopModsDir(stage.modsDir)).length, 19);
+    assert.equal(
+      Object.keys(assertDoorstopModsDir(stage.modsDir)).length,
+      REQUIRED_MOD_NAMES.length,
+    );
     assertMisconfigured(
       () => assertDoorstopModsDir(stage.modsDir, { exactSet: true }),
       /extra mod JSON/i,
@@ -208,7 +216,7 @@ test('assertDoorstopModsDir enforces full C11 mod_loader.c schema, hex, wildcard
         makeInlineModJson('no-lazy-mcp'),
         'utf8',
       );
-      assert.equal(Object.keys(assertDoorstopModsDir(stage.modsDir)).length, 19);
+      assert.equal(Object.keys(assertDoorstopModsDir(stage.modsDir)).length, REQUIRED_MOD_NAMES.length);
     } finally {
       stage.cleanup();
     }
@@ -485,17 +493,18 @@ test('assertDoorstopModsDir enforces full C11 mod_loader.c schema, hex, wildcard
 test('assertDoorstopModsDir enforces dllmain.c MAX_MOD_FILES (128) total .json cap even when exactSet is omitted', () => {
   const stage = createValidStage();
   try {
-    // 19 required + 109 extra = 128 total .json files -> accepted when exactSet is omitted
-    for (let i = 0; i < 109; i++) {
+    // 20 required + 108 extra = 128 total .json files -> accepted when exactSet is omitted
+    const maxExtra = 128 - REQUIRED_MOD_NAMES.length;
+    for (let i = 0; i < maxExtra; i++) {
       const extraName = `extra-mod-${i}`;
       writeFileSync(join(stage.modsDir, `${extraName}.json`), makeModJson(extraName), 'utf8');
     }
-    assert.equal(Object.keys(assertDoorstopModsDir(stage.modsDir)).length, 19);
+    assert.equal(Object.keys(assertDoorstopModsDir(stage.modsDir)).length, REQUIRED_MOD_NAMES.length);
 
     // 129th .json file -> rejected (> 128)
     writeFileSync(
-      join(stage.modsDir, 'extra-mod-109.json'),
-      makeModJson('extra-mod-109'),
+      join(stage.modsDir, `extra-mod-${maxExtra}.json`),
+      makeModJson(`extra-mod-${maxExtra}`),
       'utf8',
     );
     assertMisconfigured(() => assertDoorstopModsDir(stage.modsDir), /129 > 128/);
@@ -682,7 +691,7 @@ test('preflight rejects missing/symlink lgsvr-mods, missing/disabled/invalid/sym
     }
   }
 
-  // Real 19 mods directory copy passes full preflight
+  // Real 20 mods directory copy passes full preflight
   {
     const root = mkdtempSync(join(REAL_TMP, 'pi-agy-lgsvr-real-mods-'));
     try {
@@ -692,7 +701,7 @@ test('preflight rejects missing/symlink lgsvr-mods, missing/disabled/invalid/sym
       cpSync(join(REPO_ROOT, 'lgsvr-mods'), join(binDir, 'lgsvr-mods'), { recursive: true });
 
       const res = assertDoorstopPreflight(binDir, {});
-      assert.equal(Object.keys(res.modFiles).length, 19);
+      assert.equal(Object.keys(res.modFiles).length, REQUIRED_MOD_NAMES.length);
       assert.equal(res.logStartOffset, 0);
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -768,7 +777,7 @@ test('symlink doorstop.log is rejected in both preflight and post-launch verific
   }
 });
 
-test('assertDoorstopLogApplied enforces incremental offset, PID filtering, and all 19 mods', () => {
+test('assertDoorstopLogApplied enforces incremental offset, PID filtering, and all 20 mods', () => {
   const stage = createValidStage();
   try {
     const logPath = join(stage.modsDir, 'doorstop.log');

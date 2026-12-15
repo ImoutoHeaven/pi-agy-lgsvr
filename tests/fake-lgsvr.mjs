@@ -723,6 +723,12 @@ export async function createFakeLgsvr(options = {}) {
 
         const batchResults = await Promise.all(
           batch.map(async (tc) => {
+            if (typeof tc.dispatchDelayMs === 'number' && tc.dispatchDelayMs > 0) {
+              await new Promise((resolve) => setTimeout(resolve, tc.dispatchDelayMs));
+              if (signal.aborted) {
+                return { tc, mcpRes: { error: { code: -32000, message: 'aborted' } } };
+              }
+            }
             const convId = Object.prototype.hasOwnProperty.call(tc, 'conversationIdOverride')
               ? tc.conversationIdOverride
               : cascade.cascadeId;

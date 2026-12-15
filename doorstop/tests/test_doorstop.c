@@ -543,6 +543,7 @@ static void test_parse_curated_mods_dir(const char *dir_utf8) {
     bool saw_context_1m = false;
     bool saw_no_sonar_monitoring = false;
     bool saw_no_tool_output_truncation = false;
+    bool saw_parallel_mcp_tools = false;
     do {
         if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
             continue;
@@ -575,6 +576,9 @@ static void test_parse_curated_mods_dir(const char *dir_utf8) {
         } else if (strcmp(spec->name, "no-tool-output-truncation") == 0) {
             assert(spec->patch_count == 4);
             saw_no_tool_output_truncation = true;
+        } else if (strcmp(spec->name, "parallel-mcp-tools") == 0) {
+            assert(spec->patch_count == 2);
+            saw_parallel_mcp_tools = true;
         }
         count++;
     } while (FindNextFileW(hfind, &fd));
@@ -586,7 +590,8 @@ static void test_parse_curated_mods_dir(const char *dir_utf8) {
     assert(saw_context_1m);
     assert(saw_no_sonar_monitoring);
     assert(saw_no_tool_output_truncation);
-    assert(count == 19);
+    assert(saw_parallel_mcp_tools);
+    assert(count == 20);
     printf("[PASS] test_parse_curated_mods_dir (%d mods parsed by C11 mod_parse_json)\n", count);
 }
 

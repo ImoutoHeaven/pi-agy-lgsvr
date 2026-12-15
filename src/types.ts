@@ -142,7 +142,7 @@ export function getEnvCaseInsensitive(env: NodeJS.ProcessEnv, key: string): stri
 }
 
 // ---------------------------------------------------------------------------
-// Required Doorstop Mods (19 Cascade-Engine Mods, Spec §3.3)
+// Required Doorstop Mods (20 Cascade-Engine Mods, Spec §3.3)
 // ---------------------------------------------------------------------------
 
 export const REQUIRED_MOD_NAMES = [
@@ -164,6 +164,7 @@ export const REQUIRED_MOD_NAMES = [
   'no-tool-output-truncation',
   'no-tool-summary',
   'no-tool-timestamp',
+  'parallel-mcp-tools',
   'pre-stream-api-retry',
 ] as const;
 
@@ -194,6 +195,7 @@ export interface LgsvrConfig {
   readonly quotaTtlMs: number;
   readonly idleSessionTtlMs: number;
   readonly maxLiveSessions: number;
+  readonly maxParallelTools: number;
   readonly microSettleMs: number;
   readonly sseKeepaliveMs: number;
   readonly maxFrameBytes: number;
@@ -214,6 +216,7 @@ export const DEFAULT_CONFIG: LgsvrConfig = {
   quotaTtlMs: 120_000,
   idleSessionTtlMs: 1_800_000,
   maxLiveSessions: 16,
+  maxParallelTools: 16,
   microSettleMs: 40,
   sseKeepaliveMs: 15_000,
   maxFrameBytes: 16 * 1024 * 1024,
@@ -225,10 +228,17 @@ export const DEFAULT_CONFIG: LgsvrConfig = {
   ideVersion: '2.40.0',
 };
 
+export function normalizeMaxParallelTools(raw: number | undefined): number {
+  return typeof raw === 'number' && Number.isFinite(raw)
+    ? Math.min(64, Math.max(1, Math.trunc(raw)))
+    : DEFAULT_CONFIG.maxParallelTools;
+}
+
 export function resolveConfig(input?: LgsvrConfigInput): LgsvrConfig {
   if (!input) {
     return DEFAULT_CONFIG;
   }
+  const maxParallelTools = normalizeMaxParallelTools(input.maxParallelTools);
   const rawContinuations = input.longDecodeContinuations;
   const longDecodeContinuations =
     typeof rawContinuations === 'number' && Number.isFinite(rawContinuations)
@@ -242,6 +252,7 @@ export function resolveConfig(input?: LgsvrConfigInput): LgsvrConfig {
   return {
     ...DEFAULT_CONFIG,
     ...input,
+    maxParallelTools,
     longDecodeContinuations,
     turnInactivityTimeoutMs,
   };
@@ -351,6 +362,10 @@ export interface CascadeToolConfig {
   autoInteractionBehavior?: AutoInteractionBehavior;
 }
 
+export interface CascadeExecutorConfig {
+  maxParallelTools?: number;
+}
+
 export type MessageDeliveryStrategy =
   | 'MESSAGE_DELIVERY_STRATEGY_UNSPECIFIED'
   | 'MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION'
@@ -370,6 +385,7 @@ export interface SendUserCascadeMessageRequest {
       toolConfig?: CascadeToolConfig;
       promptSectionCustomizationConfig?: PromptSectionCustomizationConfig;
     };
+    executorConfig?: CascadeExecutorConfig;
   };
   blocking: false;
 }

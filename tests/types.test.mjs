@@ -10,6 +10,7 @@ import {
   getEnvCaseInsensitive,
   isPlainRecord,
   LgsvrError,
+  normalizeMaxParallelTools,
   redactSecrets,
   reportError,
   resolveConfig,
@@ -34,10 +35,12 @@ describe('L0 types & shared helpers', () => {
     assert.equal(DEFAULT_CONTEXT_WINDOW, 1_000_000);
     assert.equal(DEFAULT_MAX_OUTPUT_TOKENS, 65_536);
     assert.deepEqual(THINKING_LEVEL_ORDER, ['minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
-    assert.equal(REQUIRED_MOD_NAMES.length, 19);
+    assert.equal(REQUIRED_MOD_NAMES.length, 20);
     assert.ok(REQUIRED_MOD_NAMES.includes('no-default-prompt'));
     assert.ok(REQUIRED_MOD_NAMES.includes('no-sonar-monitoring'));
+    assert.ok(REQUIRED_MOD_NAMES.includes('parallel-mcp-tools'));
     assert.deepEqual([...REQUIRED_MOD_NAMES], [...REQUIRED_MOD_NAMES].sort());
+    assert.equal(DEFAULT_CONFIG.maxParallelTools, 16);
     assert.equal(DEFAULT_CONFIG.longDecodeContinuations, 3);
     assert.equal(DEFAULT_CONFIG.turnInactivityTimeoutMs, 300_000);
   });
@@ -104,17 +107,32 @@ describe('L0 types & shared helpers', () => {
     assert.equal(getEnvCaseInsensitive(env, 'MISSING_KEY'), undefined);
   });
 
-  it('resolves config and clamps longDecodeContinuations and turnInactivityTimeoutMs', () => {
+  it('resolves config and clamps maxParallelTools, longDecodeContinuations, and turnInactivityTimeoutMs', () => {
     assert.equal(resolveConfig(), DEFAULT_CONFIG);
 
     const custom = resolveConfig({
       startupTimeoutMs: 25_000,
+      maxParallelTools: 32,
       longDecodeContinuations: 5,
       turnInactivityTimeoutMs: 60_000,
     });
     assert.equal(custom.startupTimeoutMs, 25_000);
+    assert.equal(custom.maxParallelTools, 32);
     assert.equal(custom.longDecodeContinuations, 5);
     assert.equal(custom.turnInactivityTimeoutMs, 60_000);
+
+    // maxParallelTools clamping bounds (1..64) and integer truncation
+    assert.equal(normalizeMaxParallelTools(undefined), 16);
+    assert.equal(resolveConfig({ maxParallelTools: -5 }).maxParallelTools, 1);
+    assert.equal(resolveConfig({ maxParallelTools: 0 }).maxParallelTools, 1);
+    assert.equal(resolveConfig({ maxParallelTools: 1 }).maxParallelTools, 1);
+    assert.equal(resolveConfig({ maxParallelTools: 8.9 }).maxParallelTools, 8);
+    assert.equal(resolveConfig({ maxParallelTools: 200 }).maxParallelTools, 64);
+    assert.equal(resolveConfig({ maxParallelTools: Number.NaN }).maxParallelTools, 16);
+    assert.equal(
+      resolveConfig({ maxParallelTools: Number.POSITIVE_INFINITY }).maxParallelTools,
+      16,
+    );
 
     // Clamping bounds and integer truncation
     assert.equal(resolveConfig({ longDecodeContinuations: -3 }).longDecodeContinuations, 0);

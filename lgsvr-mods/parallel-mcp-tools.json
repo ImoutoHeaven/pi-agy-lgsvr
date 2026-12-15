@@ -1,0 +1,20 @@
+{
+  "name": "parallel-mcp-tools",
+  "enabled": true,
+  "patches": [
+    {
+      "symbol": "google3/third_party/jetski/cortex/core/tools/tools.(*mcpToolWrapper).CanRunConcurrently",
+      "match_mode": "offset",
+      "offset": 0,
+      "expected": "49 3b 66 10 76 ?? 55 48 89 e5",
+      "patch": "b8 01 00 00 00 c3"
+    },
+    {
+      "symbol": "google3/third_party/oneharness/internal/agentexecutor/agentexecutor.(*coreExecution).run",
+      "match_mode": "pattern",
+      "pattern": "48 85 ff 74 10 48 8b bf f0 00 00 00 48 85 ff 74 04 8b 3f eb 02 31 ff 89 7c 24 ??",
+      "patch_offset": 0,
+      "patch": "31 c0 b0 10 48 85 ff 74 0e 48 8b bf f0 00 00 00 48 85 ff 74 02 8b 07 89 44 24"
+    }
+  ]
+}

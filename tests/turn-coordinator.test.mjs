@@ -920,12 +920,13 @@ describe('TurnCoordinator (L2)', () => {
       `Fast path should not wait for 5000ms microSettleMs (took ${elapsedMs}ms)`,
     );
     assert.equal(coordinator.parkedCallCount, 2);
+    assert.deepEqual(coordinator.parkedCallIds, ['tc-first', 'tc-second']);
     assert.deepEqual(phase1Events, [
       {
         type: 'tool_use',
         toolCalls: [
-          { id: 'tc-second', name: 'read_file', arguments: { path: 'b.txt', a: 2 } },
           { id: 'tc-first', name: 'read_file', arguments: { path: 'a.txt', a: 1 } },
+          { id: 'tc-second', name: 'read_file', arguments: { path: 'b.txt', a: 2 } },
         ],
         usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
       },
@@ -3985,5 +3986,1688 @@ describe('TurnCoordinator (L2)', () => {
     const stagPhase3 = await stagP3;
     assert.equal(stagPhase3.at(-1)?.type, 'done');
     assert.equal(stagPhase3.at(-1)?.finalStepCount, 6);
+  });
+
+  it('sends cascadeConfig.executorConfig.maxParallelTools on initial and mid-turn NEXT_INVOCATION requests with clamping', async () => {
+    // Subcase A: Default (16) and out-of-range clamping (0 -> 1, 999 -> 64, NaN -> 16) on initial start()
+    for (const [configured, expected] of [
+      [undefined, 16],
+      [0, 1],
+      [999, 64],
+      [Number.NaN, 16],
+    ]) {
+      const stub = createStubClient({
+        steps: [
+          { type: 'CORTEX_STEP_TYPE_USER_INPUT' },
+          {
+            type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+            status: 'CORTEX_STEP_STATUS_DONE',
+            plannerResponse: { response: 'ok' },
+          },
+        ],
+      });
+      const coordinator = new TurnCoordinator({
+        client: stub.client,
+        cascadeId: `cascade-max-parallel-${String(configured)}`,
+        baselineStepCount: 0,
+        ...(configured !== undefined ? { maxParallelTools: configured } : {}),
+      });
+
+      const run = collectEvents(
+        coordinator.start({
+          items: [{ text: 'hello' }],
+          modelEnum: 'MODEL_PLACEHOLDER_M18',
+        }),
+      );
+      await stub.streamStarted;
+      await new Promise((r) => setTimeout(r, 10));
+      stub.pushFrame({
+        update: {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [1],
+              steps: [
+                {
+                  type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                  status: 'CORTEX_STEP_STATUS_DONE',
+                  plannerResponse: { response: 'ok' },
+                },
+              ],
+            },
+          },
+        },
+      });
+      stub.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_IDLE' } });
+      await run;
+
+      assert.deepEqual(stub.sentMessages[0]?.req.cascadeConfig.executorConfig, {
+        maxParallelTools: expected,
+      });
+    }
+
+    // Subcase B: Custom maxParallelTools forwarded to both start() and mid-turn NEXT_INVOCATION
+    {
+      const stub = createStubClient({
+        steps: [
+          { type: 'CORTEX_STEP_TYPE_USER_INPUT' },
+          {
+            type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+            status: 'CORTEX_STEP_STATUS_DONE',
+            plannerResponse: {
+              toolCalls: [{ id: 'tc-mp-1', name: 'echo', argumentsJson: '{"n":1}' }],
+            },
+          },
+          { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_DONE' },
+          { type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE' },
+          {
+            type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+            status: 'CORTEX_STEP_STATUS_DONE',
+            plannerResponse: { response: 'done' },
+          },
+        ],
+      });
+      const coordinator = new TurnCoordinator({
+        client: stub.client,
+        cascadeId: 'cascade-max-parallel-custom',
+        baselineStepCount: 0,
+        maxParallelTools: 32,
+      });
+
+      const p1 = collectEvents(
+        coordinator.start({
+          items: [{ text: 'run' }],
+          modelEnum: 'MODEL_PLACEHOLDER_M18',
+        }),
+      );
+      await stub.streamStarted;
+      await new Promise((r) => setTimeout(r, 10));
+      stub.pushFrame({
+        update: {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [1, 2],
+              steps: [
+                {
+                  type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                  status: 'CORTEX_STEP_STATUS_DONE',
+                  plannerResponse: {
+                    toolCalls: [{ id: 'tc-mp-1', name: 'echo', argumentsJson: '{"n":1}' }],
+                  },
+                },
+                { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_RUNNING' },
+              ],
+            },
+          },
+        },
+      });
+      const call1 = coordinator.handleToolCall('echo', { n: 1 }, new AbortController().signal);
+      await p1;
+
+      const p2 = collectEvents(
+        coordinator.resumeWithToolResults(
+          new Map([['tc-mp-1', { content: [{ type: 'text', text: 'ok' }] }]]),
+          undefined,
+          [{ text: 'steer' }],
+        ),
+      );
+      await call1;
+      stub.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_IDLE' } });
+      await p2;
+
+      assert.equal(stub.sentMessages.length, 2);
+      assert.deepEqual(stub.sentMessages[0]?.req.cascadeConfig.executorConfig, {
+        maxParallelTools: 32,
+      });
+      assert.deepEqual(stub.sentMessages[1]?.req.cascadeConfig.executorConfig, {
+        maxParallelTools: 32,
+      });
+    }
+  });
+
+  it('orders yielded parallel batches by plannerResponse.toolCalls declaration order (keeping duplicates unique and fallbacks last)', async () => {
+    const stub = createStubClient({
+      steps: [
+        { type: 'CORTEX_STEP_TYPE_USER_INPUT' },
+        { type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE' },
+        { type: 'CORTEX_STEP_TYPE_GENERIC' },
+        { type: 'CORTEX_STEP_TYPE_GENERIC' },
+        { type: 'CORTEX_STEP_TYPE_GENERIC' },
+      ],
+    });
+    const coordinator = new TurnCoordinator({
+      client: stub.client,
+      cascadeId: 'cascade-declaration-order',
+      baselineStepCount: 0,
+      microSettleMs: 5_000,
+    });
+
+    const p1 = collectEvents(
+      coordinator.start({
+        items: [{ text: 'run 3 tools' }],
+        modelEnum: 'MODEL_PLACEHOLDER_M18',
+      }),
+    );
+    await stub.streamStarted;
+    await new Promise((r) => setTimeout(r, 10));
+
+    // All 4 MCP calls arrive in reverse/shuffled order BEFORE PLANNER_RESPONSE DONE
+    // (3 declared including duplicate tool+args, plus 1 unmatched extra fallback call).
+    const c3 = coordinator.handleToolCall('read', { path: 'c.txt' }, new AbortController().signal);
+    const cExtra = coordinator.handleToolCall('extra', { k: 9 }, new AbortController().signal);
+    const c2 = coordinator.handleToolCall('read', { path: 'same.txt' }, new AbortController().signal);
+    const c1 = coordinator.handleToolCall('read', { path: 'same.txt' }, new AbortController().signal);
+
+    stub.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: {
+            indices: [1, 2, 3, 4],
+            steps: [
+              {
+                type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                status: 'CORTEX_STEP_STATUS_DONE',
+                plannerResponse: {
+                  toolCalls: [
+                    { id: 'decl-0', name: 'read', argumentsJson: '{"path":"same.txt"}' },
+                    { id: 'decl-1', name: 'read', argumentsJson: '{"path":"same.txt"}' },
+                    { id: 'decl-2', name: 'read', argumentsJson: '{"path":"c.txt"}' },
+                  ],
+                },
+              },
+              { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_RUNNING' },
+              { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_RUNNING' },
+              { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_RUNNING' },
+            ],
+          },
+        },
+      },
+    });
+
+    const ev1 = await p1;
+    assert.equal(ev1.length, 1);
+    assert.equal(ev1[0]?.type, 'tool_use');
+    assert.deepEqual(
+      ev1[0].toolCalls.map((tc) => ({ id: tc.id, name: tc.name, path: tc.arguments.path })),
+      [
+        { id: 'decl-0', name: 'read', path: 'same.txt' },
+        { id: 'decl-1', name: 'read', path: 'same.txt' },
+        { id: 'decl-2', name: 'read', path: 'c.txt' },
+        { id: 'lgsvr_call_1', name: 'extra', path: undefined },
+      ],
+    );
+    assert.deepEqual(coordinator.parkedCallIds, ['decl-0', 'decl-1', 'decl-2', 'lgsvr_call_1']);
+
+    await coordinator.cancel({ skipRpc: true });
+    await Promise.allSettled([c1, c2, c3, cExtra]);
+
+    // Subcase B: Two-pass correlation prevents an out-of-order same-name call with normalized/non-exact
+    // args from stealing an exact-matching sibling's ID and declaration slot.
+    {
+      const stub2 = createStubClient({
+        steps: [
+          { type: 'CORTEX_STEP_TYPE_USER_INPUT' },
+          { type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE' },
+          { type: 'CORTEX_STEP_TYPE_GENERIC' },
+          { type: 'CORTEX_STEP_TYPE_GENERIC' },
+        ],
+      });
+      const coord2 = new TurnCoordinator({
+        client: stub2.client,
+        cascadeId: 'cascade-two-pass-correlation',
+        baselineStepCount: 0,
+        microSettleMs: 5_000,
+      });
+
+      const p2 = collectEvents(
+        coord2.start({
+          items: [{ text: 'two same-name tools' }],
+          modelEnum: 'MODEL_PLACEHOLDER_M18',
+        }),
+      );
+      await stub2.streamStarted;
+      await new Promise((r) => setTimeout(r, 10));
+
+      // decl-b arrives FIRST with server-normalized args (does not exactly match either JSON),
+      // decl-a arrives SECOND with exact args matching decl-a.
+      const callSecondFirst = coord2.handleToolCall(
+        'read',
+        { path: 'b.txt', normalized: true },
+        new AbortController().signal,
+      );
+      const callFirstSecond = coord2.handleToolCall(
+        'read',
+        { path: 'a.txt' },
+        new AbortController().signal,
+      );
+
+      stub2.pushFrame({
+        update: {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [1, 2, 3],
+              steps: [
+                {
+                  type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                  status: 'CORTEX_STEP_STATUS_DONE',
+                  plannerResponse: {
+                    toolCalls: [
+                      { id: 'decl-a', name: 'read', argumentsJson: '{"path":"a.txt"}' },
+                      { id: 'decl-b', name: 'read', argumentsJson: '{"path":"b.txt"}' },
+                    ],
+                  },
+                },
+                { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_RUNNING' },
+                { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_RUNNING' },
+              ],
+            },
+          },
+        },
+      });
+
+      const ev2 = await p2;
+      assert.deepEqual(
+        ev2[0]?.toolCalls.map((tc) => ({ id: tc.id, path: tc.arguments.path })),
+        [
+          { id: 'decl-a', path: 'a.txt' },
+          { id: 'decl-b', path: 'b.txt' },
+        ],
+      );
+      assert.deepEqual(coord2.parkedCallIds, ['decl-a', 'decl-b']);
+
+      await coord2.cancel({ skipRpc: true });
+      await Promise.allSettled([callSecondFirst, callFirstSecond]);
+    }
+  });
+
+  it('retires exact resolved sibling step on out-of-order split-batch resume, preserves WAITING fail-closed checks, and waits for RUNNING frames on partial batches', async () => {
+    // Subcase A: 2 concurrent RUNNING tools [step 2 (A), step 3 (B)]; B arrives before step 2 RUNNING frame,
+    // yields via microSettleMs, resumes (retiring exact step 3 while keeping step 2 RUNNING),
+    // server emits step 3 DONE (ignored as retired), then A arrives and yields cleanly on 0 ms fast-path.
+    {
+      const stub = createStubClient({
+        steps: [
+          { type: 'CORTEX_STEP_TYPE_USER_INPUT' },
+          { type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE' },
+          { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_DONE' },
+          { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_DONE' },
+          {
+            type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+            status: 'CORTEX_STEP_STATUS_DONE',
+            plannerResponse: { response: 'Split A+B done' },
+          },
+        ],
+      });
+      const coordinator = new TurnCoordinator({
+        client: stub.client,
+        cascadeId: 'cascade-ooo-split-fast',
+        baselineStepCount: 0,
+        microSettleMs: 15,
+        inactivityTimeoutMs: 2_000,
+      });
+
+      const p1 = collectEvents(
+        coordinator.start({
+          items: [{ text: 'Split fast' }],
+          modelEnum: 'MODEL_PLACEHOLDER_M18',
+        }),
+      );
+      await stub.streamStarted;
+      await new Promise((r) => setTimeout(r, 10));
+
+      stub.pushFrame({
+        update: {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [1, 3],
+              steps: [
+                {
+                  type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                  status: 'CORTEX_STEP_STATUS_DONE',
+                  plannerResponse: {
+                    toolCalls: [
+                      { id: 'id-A', name: 'toolA', argumentsJson: '{}' },
+                      { id: 'id-B', name: 'toolB', argumentsJson: '{}' },
+                    ],
+                  },
+                },
+                { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_RUNNING' },
+              ],
+            },
+          },
+        },
+      });
+      const callB = coordinator.handleToolCall('toolB', {}, new AbortController().signal);
+      const ev1 = await p1;
+      assert.deepEqual(
+        ev1[0]?.toolCalls.map((tc) => tc.id),
+        ['id-B'],
+      );
+
+      // Step 2 (A) becomes RUNNING while B is parked
+      stub.pushFrame({
+        update: {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [2],
+              steps: [{ type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_RUNNING' }],
+            },
+          },
+        },
+      });
+
+      // Resume B -> retires exact step 3 (B) while keeping active sibling step 2 (A) RUNNING
+      const p2 = collectEvents(
+        coordinator.resumeWithToolResults(
+          new Map([['id-B', { content: [{ type: 'text', text: 'B ok' }] }]]),
+        ),
+      );
+      await callB;
+
+      // Server emits step 3 (B) -> DONE: ignored as retired, leaving step 2 (A) active and RUNNING!
+      stub.pushFrame({
+        update: {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [3],
+              steps: [{ type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_DONE' }],
+            },
+          },
+        },
+      });
+
+      const callA = coordinator.handleToolCall('toolA', {}, new AbortController().signal);
+      const ev2 = await p2;
+      assert.equal(ev2.length, 1);
+      assert.equal(ev2[0]?.type, 'tool_use');
+      assert.deepEqual(
+        ev2[0].toolCalls.map((tc) => tc.id),
+        ['id-A'],
+      );
+
+      const p3 = collectEvents(
+        coordinator.resumeWithToolResults(
+          new Map([['id-A', { content: [{ type: 'text', text: 'A ok' }] }]]),
+        ),
+      );
+      await callA;
+      stub.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_IDLE' } });
+      const ev3 = await p3;
+      assert.equal(ev3.at(-1)?.type, 'done');
+    }
+
+    // Subcase B: 3 tools [step 2 (A) RUNNING, step 3 (B) RUNNING, step 4 (C) PENDING];
+    // B yields & resumes first (retiring exact step 3 while keeping step 2 RUNNING), step 3 finishes DONE,
+    // then A arrives while C is still PENDING -> yields A via microSettleMs, then C yields when dispatched.
+    {
+      const stub = createStubClient({
+        steps: [
+          { type: 'CORTEX_STEP_TYPE_USER_INPUT' },
+          { type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE' },
+          { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_DONE' },
+          { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_DONE' },
+          { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_DONE' },
+          {
+            type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+            status: 'CORTEX_STEP_STATUS_DONE',
+            plannerResponse: { response: 'Split A+B+C done' },
+          },
+        ],
+      });
+      const coordinator = new TurnCoordinator({
+        client: stub.client,
+        cascadeId: 'cascade-ooo-split-stagger',
+        baselineStepCount: 0,
+        microSettleMs: 15,
+        inactivityTimeoutMs: 2_000,
+      });
+
+      const p1 = collectEvents(
+        coordinator.start({
+          items: [{ text: 'Split stagger' }],
+          modelEnum: 'MODEL_PLACEHOLDER_M18',
+        }),
+      );
+      await stub.streamStarted;
+      await new Promise((r) => setTimeout(r, 10));
+
+      stub.pushFrame({
+        update: {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [1, 3, 4],
+              steps: [
+                {
+                  type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                  status: 'CORTEX_STEP_STATUS_DONE',
+                  plannerResponse: {
+                    toolCalls: [
+                      { id: 'id-A', name: 'toolA', argumentsJson: '{}' },
+                      { id: 'id-B', name: 'toolB', argumentsJson: '{}' },
+                      { id: 'id-C', name: 'toolC', argumentsJson: '{}' },
+                    ],
+                  },
+                },
+                { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_RUNNING' },
+                { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_PENDING' },
+              ],
+            },
+          },
+        },
+      });
+      const callB = coordinator.handleToolCall('toolB', {}, new AbortController().signal);
+      const ev1 = await p1;
+      assert.deepEqual(
+        ev1[0]?.toolCalls.map((tc) => tc.id),
+        ['id-B'],
+      );
+
+      // Step 2 (A) transitions to RUNNING while B is parked
+      stub.pushFrame({
+        update: {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [2],
+              steps: [{ type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_RUNNING' }],
+            },
+          },
+        },
+      });
+
+      const p2 = collectEvents(
+        coordinator.resumeWithToolResults(
+          new Map([['id-B', { content: [{ type: 'text', text: 'B ok' }] }]]),
+        ),
+      );
+      await callB;
+
+      // Step 3 (B) transitions to DONE -> ignored as retired; step 2 (A) remains RUNNING while C is PENDING
+      stub.pushFrame({
+        update: {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [3],
+              steps: [{ type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_DONE' }],
+            },
+          },
+        },
+      });
+
+      const callA = coordinator.handleToolCall('toolA', {}, new AbortController().signal);
+      const ev2 = await p2;
+      assert.deepEqual(
+        ev2[0]?.toolCalls.map((tc) => tc.id),
+        ['id-A'],
+      );
+
+      const p3 = collectEvents(
+        coordinator.resumeWithToolResults(
+          new Map([['id-A', { content: [{ type: 'text', text: 'A ok' }] }]]),
+        ),
+      );
+      await callA;
+
+      stub.pushFrame({
+        update: {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [4],
+              steps: [{ type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_RUNNING' }],
+            },
+          },
+        },
+      });
+      const callC = coordinator.handleToolCall('toolC', {}, new AbortController().signal);
+      const ev3 = await p3;
+      assert.deepEqual(
+        ev3[0]?.toolCalls.map((tc) => tc.id),
+        ['id-C'],
+      );
+
+      const p4 = collectEvents(
+        coordinator.resumeWithToolResults(
+          new Map([['id-C', { content: [{ type: 'text', text: 'C ok' }] }]]),
+        ),
+      );
+      await callC;
+      stub.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_IDLE' } });
+      const ev4 = await p4;
+      assert.equal(ev4.at(-1)?.type, 'done');
+    }
+
+    // Subcase C: After out-of-order split-batch resume retires step 3 (B), active sibling step 2 (A)
+    // remains UNRETIRED so a subsequent CORTEX_STEP_STATUS_WAITING on step 2 still fails closed.
+    {
+      const stub = createStubClient();
+      const coordinator = new TurnCoordinator({
+        client: stub.client,
+        cascadeId: 'cascade-ooo-split-waiting',
+        baselineStepCount: 0,
+        microSettleMs: 15,
+      });
+
+      const p1 = collectEvents(
+        coordinator.start({
+          items: [{ text: 'Split waiting' }],
+          modelEnum: 'MODEL_PLACEHOLDER_M18',
+        }),
+      );
+      await stub.streamStarted;
+      await new Promise((r) => setTimeout(r, 10));
+
+      stub.pushFrame({
+        update: {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [1, 3],
+              steps: [
+                {
+                  type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                  status: 'CORTEX_STEP_STATUS_DONE',
+                  plannerResponse: {
+                    toolCalls: [
+                      { id: 'id-A', name: 'toolA', argumentsJson: '{}' },
+                      { id: 'id-B', name: 'toolB', argumentsJson: '{}' },
+                    ],
+                  },
+                },
+                { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_RUNNING' },
+              ],
+            },
+          },
+        },
+      });
+      const callB = coordinator.handleToolCall('toolB', {}, new AbortController().signal);
+      await p1;
+
+      stub.pushFrame({
+        update: {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [2],
+              steps: [{ type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_RUNNING' }],
+            },
+          },
+        },
+      });
+
+      const p2 = collectEvents(
+        coordinator.resumeWithToolResults(
+          new Map([['id-B', { content: [{ type: 'text', text: 'B ok' }] }]]),
+        ),
+      );
+      await callB;
+
+      // Step 2 (A) transitions to WAITING -> must NOT be ignored as stale!
+      stub.pushFrame({
+        update: {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [2],
+              steps: [{ type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_WAITING' }],
+            },
+          },
+        },
+      });
+
+      const ev2 = await p2;
+      assert.equal(ev2.length, 1);
+      assert.equal(ev2[0]?.type, 'error');
+      assert.equal(ev2[0]?.error?.code, 'failed_precondition');
+      assert.match(ev2[0]?.error?.message ?? '', /CORTEX_STEP_STATUS_WAITING/);
+      assert.equal(stub.cancelCalls.length, 1);
+    }
+
+    // Subcase D: Partial arrival when PLANNER_RESPONSE DONE precedes RUNNING frames by > microSettleMs
+    // must NOT prematurely split the batch before RUNNING frames arrive.
+    {
+      const stub = createStubClient({
+        steps: [
+          { type: 'CORTEX_STEP_TYPE_USER_INPUT' },
+          { type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE' },
+          { type: 'CORTEX_STEP_TYPE_GENERIC' },
+          { type: 'CORTEX_STEP_TYPE_GENERIC' },
+        ],
+      });
+      const coordinator = new TurnCoordinator({
+        client: stub.client,
+        cascadeId: 'cascade-done-before-running',
+        baselineStepCount: 0,
+        microSettleMs: 15,
+      });
+
+      const p1 = collectEvents(
+        coordinator.start({
+          items: [{ text: 'DONE before RUNNING' }],
+          modelEnum: 'MODEL_PLACEHOLDER_M18',
+        }),
+      );
+      await stub.streamStarted;
+      await new Promise((r) => setTimeout(r, 10));
+
+      stub.pushFrame({
+        update: {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [1],
+              steps: [
+                {
+                  type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                  status: 'CORTEX_STEP_STATUS_DONE',
+                  plannerResponse: {
+                    toolCalls: [
+                      { id: 'id-1', name: 't1', argumentsJson: '{}' },
+                      { id: 'id-2', name: 't2', argumentsJson: '{}' },
+                    ],
+                  },
+                },
+              ],
+            },
+          },
+        },
+      });
+
+      const call1 = coordinator.handleToolCall('t1', {}, new AbortController().signal);
+      // Wait well past microSettleMs while runningMcpCount is still 0 -> must NOT split t1 alone!
+      await new Promise((r) => setTimeout(r, 45));
+      assert.deepEqual(coordinator.parkedCallIds, []);
+
+      // Both RUNNING frames + t2 arrive -> yields complete batch [id-1, id-2] together
+      stub.pushFrame({
+        update: {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [2, 3],
+              steps: [
+                { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_RUNNING' },
+                { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_RUNNING' },
+              ],
+            },
+          },
+        },
+      });
+      const call2 = coordinator.handleToolCall('t2', {}, new AbortController().signal);
+
+      const ev1 = await p1;
+      assert.deepEqual(
+        ev1[0]?.toolCalls.map((tc) => tc.id),
+        ['id-1', 'id-2'],
+      );
+
+      await coordinator.cancel({ skipRpc: true });
+      await Promise.allSettled([call1, call2]);
+    }
+  });
+
+  it('fast-paths all-arrived parallel batch before RUNNING frames and retires by exact toolCallId or pending contiguous offset', async () => {
+    // Subcase A: Fast-path yields immediately (0 ms) when ALL remaining expected calls arrive before
+    // any RUNNING frame (runningMcpCount === 0), without waiting for microSettleMs.
+    {
+      const stub = createStubClient({
+        steps: [
+          { type: 'CORTEX_STEP_TYPE_USER_INPUT' },
+          { type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE' },
+          { type: 'CORTEX_STEP_TYPE_GENERIC' },
+          { type: 'CORTEX_STEP_TYPE_GENERIC' },
+        ],
+      });
+      const coordinator = new TurnCoordinator({
+        client: stub.client,
+        cascadeId: 'cascade-fast-path-before-running',
+        baselineStepCount: 0,
+        microSettleMs: 5_000,
+      });
+
+      const t0 = Date.now();
+      const p1 = collectEvents(
+        coordinator.start({
+          items: [{ text: 'All calls before RUNNING' }],
+          modelEnum: 'MODEL_PLACEHOLDER_M18',
+        }),
+      );
+      await stub.streamStarted;
+      await new Promise((r) => setTimeout(r, 10));
+
+      stub.pushFrame({
+        update: {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [1],
+              steps: [
+                {
+                  type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                  status: 'CORTEX_STEP_STATUS_DONE',
+                  plannerResponse: {
+                    toolCalls: [
+                      { id: 'fast-1', name: 't1', argumentsJson: '{}' },
+                      { id: 'fast-2', name: 't2', argumentsJson: '{}' },
+                    ],
+                  },
+                },
+              ],
+            },
+          },
+        },
+      });
+
+      const c2 = coordinator.handleToolCall('t2', {}, new AbortController().signal);
+      const c1 = coordinator.handleToolCall('t1', {}, new AbortController().signal);
+
+      const ev1 = await p1;
+      assert.ok(Date.now() - t0 < 1_000, 'all-arrived fast path must not wait for 5000ms microSettleMs');
+      assert.deepEqual(
+        ev1[0]?.toolCalls.map((tc) => tc.id),
+        ['fast-1', 'fast-2'],
+      );
+
+      await coordinator.cancel({ skipRpc: true });
+      await Promise.allSettled([c1, c2]);
+    }
+
+    // Subcase F: Non-contiguous CORTEX_STEP_TYPE_MCP_TOOL steps with mcpTool.toolCall.id retire
+    // by exact toolCallId (protecting active sibling step 10 even when step 11 is lagging/PENDING).
+    {
+      const stub = createStubClient();
+      const coordinator = new TurnCoordinator({
+        client: stub.client,
+        cascadeId: 'cascade-mcp-tool-id-retire',
+        baselineStepCount: 0,
+        microSettleMs: 15,
+      });
+
+      const p1 = collectEvents(
+        coordinator.start({
+          items: [{ text: 'Non-contiguous MCP_TOOL id retirement' }],
+          modelEnum: 'MODEL_PLACEHOLDER_M18',
+        }),
+      );
+      await stub.streamStarted;
+      await new Promise((r) => setTimeout(r, 10));
+
+      // PLANNER_RESPONSE at 1; non-contiguous steps at 10 (id-A RUNNING) and 11 (id-B PENDING).
+      // B arrives first and yields via microSettleMs (while A has not yet arrived over HTTP).
+      stub.pushFrame({
+        update: {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [1, 10, 11],
+              steps: [
+                {
+                  type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                  status: 'CORTEX_STEP_STATUS_DONE',
+                  plannerResponse: {
+                    toolCalls: [
+                      { id: 'id-A', name: 'toolA', argumentsJson: '{}' },
+                      { id: 'id-B', name: 'toolB', argumentsJson: '{}' },
+                    ],
+                  },
+                },
+                {
+                  type: 'CORTEX_STEP_TYPE_MCP_TOOL',
+                  status: 'CORTEX_STEP_STATUS_RUNNING',
+                  mcpTool: { toolCall: { id: 'id-A', name: 'toolA', argumentsJson: '{}' } },
+                },
+                {
+                  type: 'CORTEX_STEP_TYPE_MCP_TOOL',
+                  status: 'CORTEX_STEP_STATUS_PENDING',
+                  mcpTool: { toolCall: { id: 'id-B', name: 'toolB', argumentsJson: '{}' } },
+                },
+              ],
+            },
+          },
+        },
+      });
+      const callB = coordinator.handleToolCall('toolB', {}, new AbortController().signal);
+      const ev1 = await p1;
+      assert.deepEqual(
+        ev1[0]?.toolCalls.map((tc) => tc.id),
+        ['id-B'],
+      );
+
+      // Resume B -> must retire step 11 (by mcpTool.toolCall.id === 'id-B'), NOT active step 10 (id-A)!
+      const p2 = collectEvents(
+        coordinator.resumeWithToolResults(
+          new Map([['id-B', { content: [{ type: 'text', text: 'B ok' }] }]]),
+        ),
+      );
+      await callB;
+
+      // Step 10 (id-A) enters WAITING -> proves step 10 was NOT falsely retired!
+      stub.pushFrame({
+        update: {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [10],
+              steps: [
+                {
+                  type: 'CORTEX_STEP_TYPE_MCP_TOOL',
+                  status: 'CORTEX_STEP_STATUS_WAITING',
+                  mcpTool: { toolCall: { id: 'id-A', name: 'toolA', argumentsJson: '{}' } },
+                },
+              ],
+            },
+          },
+        },
+      });
+
+      const ev2 = await p2;
+      assert.equal(ev2[0]?.type, 'error');
+      assert.equal(ev2[0]?.error?.code, 'failed_precondition');
+      assert.match(ev2[0]?.error?.message ?? '', /CORTEX_STEP_STATUS_WAITING/);
+    }
+
+    // Subcase G: Contiguous split batch where B (step 3) is still PENDING when B resolves while
+    // A (step 2) is RUNNING -> pre-retires step 3, leaves step 2 protected for WAITING, and ignores late step 3 RUNNING.
+    {
+      const stub = createStubClient();
+      const coordinator = new TurnCoordinator({
+        client: stub.client,
+        cascadeId: 'cascade-pending-b-retire',
+        baselineStepCount: 0,
+        microSettleMs: 15,
+      });
+
+      const p1 = collectEvents(
+        coordinator.start({
+          items: [{ text: 'Pending B split' }],
+          modelEnum: 'MODEL_PLACEHOLDER_M18',
+        }),
+      );
+      await stub.streamStarted;
+      await new Promise((r) => setTimeout(r, 10));
+
+      stub.pushFrame({
+        update: {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [1, 2, 3],
+              steps: [
+                {
+                  type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                  status: 'CORTEX_STEP_STATUS_DONE',
+                  plannerResponse: {
+                    toolCalls: [
+                      { id: 'id-A', name: 'toolA', argumentsJson: '{}' },
+                      { id: 'id-B', name: 'toolB', argumentsJson: '{}' },
+                    ],
+                  },
+                },
+                { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_RUNNING' },
+                { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_PENDING' },
+              ],
+            },
+          },
+        },
+      });
+      const callB = coordinator.handleToolCall('toolB', {}, new AbortController().signal);
+      await p1;
+
+      const p2 = collectEvents(
+        coordinator.resumeWithToolResults(
+          new Map([['id-B', { content: [{ type: 'text', text: 'B ok' }] }]]),
+        ),
+      );
+      await callB;
+
+      // Late RUNNING frame on step 3 (B) is ignored; WAITING on step 2 (A) still fails closed!
+      stub.pushFrame({
+        update: {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [3, 2],
+              steps: [
+                { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_RUNNING' },
+                { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_WAITING' },
+              ],
+            },
+          },
+        },
+      });
+      const ev2 = await p2;
+      assert.equal(ev2[0]?.type, 'error');
+      assert.equal(ev2[0]?.error?.code, 'failed_precondition');
+      assert.match(ev2[0]?.error?.message ?? '', /CORTEX_STEP_STATUS_WAITING/);
+    }
+
+    // Subcase H: Short-circuit safety — (1) malformed/non-exact short-circuit arriving first cannot steal
+    // an exact valid same-name sibling's slot, and (2) a short-circuited PENDING step retires immediately
+    // without undercounting active RUNNING siblings.
+    {
+      // (1) Malformed/non-exact same-name short-circuit arrives before exact valid sibling
+      const stub1 = createStubClient({
+        steps: [
+          { type: 'CORTEX_STEP_TYPE_USER_INPUT' },
+          { type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE' },
+          { type: 'CORTEX_STEP_TYPE_GENERIC' },
+          { type: 'CORTEX_STEP_TYPE_GENERIC' },
+        ],
+      });
+      const coord1 = new TurnCoordinator({
+        client: stub1.client,
+        cascadeId: 'cascade-sc-no-steal',
+        baselineStepCount: 0,
+        microSettleMs: 5_000,
+      });
+
+      const p1 = collectEvents(
+        coord1.start({
+          items: [{ text: 'Mixed same-name short-circuit' }],
+          modelEnum: 'MODEL_PLACEHOLDER_M18',
+        }),
+      );
+      await stub1.streamStarted;
+      await new Promise((r) => setTimeout(r, 10));
+
+      stub1.pushFrame({
+        update: {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [1, 2, 3],
+              steps: [
+                {
+                  type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                  status: 'CORTEX_STEP_STATUS_DONE',
+                  plannerResponse: {
+                    toolCalls: [
+                      {
+                        id: 'valid-call',
+                        name: '__pi_agy_call_tool',
+                        argumentsJson: '{"name":"read","arguments":{"path":"a.txt"}}',
+                      },
+                      {
+                        id: 'malformed-call',
+                        name: '__pi_agy_call_tool',
+                        argumentsJson: '{"name":"read","arguments":"not-an-object"}',
+                      },
+                    ],
+                  },
+                },
+                { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_RUNNING' },
+                { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_RUNNING' },
+              ],
+            },
+          },
+        },
+      });
+
+      // Malformed call short-circuits first with sanitized {} args (does NOT exact-match either JSON)
+      coord1.noteShortCircuitedToolCall('__pi_agy_call_tool', {});
+      const validCall = coord1.handleToolCall(
+        '__pi_agy_call_tool',
+        { name: 'read', arguments: { path: 'a.txt' } },
+        new AbortController().signal,
+      );
+
+      const ev1 = await p1;
+      assert.deepEqual(
+        ev1[0]?.toolCalls.map((tc) => tc.id),
+        ['valid-call'],
+      );
+      await coord1.cancel({ skipRpc: true });
+      await Promise.allSettled([validCall]);
+
+      // (2) Short-circuited PENDING step must NOT undercount 2 active RUNNING siblings
+      const stub2 = createStubClient({
+        steps: [
+          { type: 'CORTEX_STEP_TYPE_USER_INPUT' },
+          { type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE' },
+          { type: 'CORTEX_STEP_TYPE_GENERIC' },
+          { type: 'CORTEX_STEP_TYPE_GENERIC' },
+          { type: 'CORTEX_STEP_TYPE_GENERIC' },
+        ],
+      });
+      const coord2 = new TurnCoordinator({
+        client: stub2.client,
+        cascadeId: 'cascade-sc-pending-no-undercount',
+        baselineStepCount: 0,
+        microSettleMs: 15,
+      });
+
+      const p2 = collectEvents(
+        coord2.start({
+          items: [{ text: 'Two running + one pending short-circuit' }],
+          modelEnum: 'MODEL_PLACEHOLDER_M18',
+        }),
+      );
+      await stub2.streamStarted;
+      await new Promise((r) => setTimeout(r, 10));
+
+      stub2.pushFrame({
+        update: {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [1, 2, 3, 4],
+              steps: [
+                {
+                  type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                  status: 'CORTEX_STEP_STATUS_DONE',
+                  plannerResponse: {
+                    toolCalls: [
+                      { id: 'v1', name: 'tool1', argumentsJson: '{}' },
+                      { id: 'v2', name: 'tool2', argumentsJson: '{}' },
+                      { id: 'bad3', name: 'forbidden', argumentsJson: '{}' },
+                    ],
+                  },
+                },
+                { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_RUNNING' },
+                { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_RUNNING' },
+                { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_PENDING' },
+              ],
+            },
+          },
+        },
+      });
+
+      // Short-circuit PENDING step 4 -> must retire step 4 without decrementing runningMcpCount (stays 2)
+      coord2.noteShortCircuitedToolCall('forbidden', {});
+      const call1 = coord2.handleToolCall('tool1', {}, new AbortController().signal);
+      await new Promise((r) => setTimeout(r, 45));
+      assert.deepEqual(
+        coord2.parkedCallIds,
+        [],
+        'must NOT prematurely split v1 away from RUNNING sibling v2 when PENDING step 4 was short-circuited',
+      );
+
+      const call2 = coord2.handleToolCall('tool2', {}, new AbortController().signal);
+      const ev2 = await p2;
+      assert.deepEqual(
+        ev2[0]?.toolCalls.map((tc) => tc.id),
+        ['v1', 'v2'],
+      );
+      await coord2.cancel({ skipRpc: true });
+      await Promise.allSettled([call1, call2]);
+    }
+  });
+
+  it('prevents deferred short-circuit double-counting, partial-yield slot stealing, cross-round leaks, and non-contiguous over-retirement', async () => {
+    // 1. Terminal non-exact short-circuit + 2 RUNNING valid siblings + 1 PENDING:
+    //    must NOT double-count deferred short-circuit, split tc0 from tc1, or steal tc1's slot/step.
+    {
+      const stub = createStubClient({
+        steps: [
+          { type: 'CORTEX_STEP_TYPE_USER_INPUT' },
+          { type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE' },
+          { type: 'CORTEX_STEP_TYPE_GENERIC' },
+          { type: 'CORTEX_STEP_TYPE_GENERIC' },
+          { type: 'CORTEX_STEP_TYPE_GENERIC' },
+          { type: 'CORTEX_STEP_TYPE_GENERIC' },
+        ],
+      });
+      const coordinator = new TurnCoordinator({
+        client: stub.client,
+        cascadeId: 'cascade-sc-terminal-no-split',
+        baselineStepCount: 0,
+        microSettleMs: 15,
+      });
+
+      const p1 = collectEvents(
+        coordinator.start({
+          items: [{ text: 'Terminal deferred SC with 2 RUNNING + 1 PENDING' }],
+          modelEnum: 'MODEL_PLACEHOLDER_M18',
+        }),
+      );
+      await stub.streamStarted;
+      await new Promise((r) => setTimeout(r, 10));
+
+      stub.pushFrame({
+        update: {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [1, 2, 3, 4, 5],
+              steps: [
+                {
+                  type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                  status: 'CORTEX_STEP_STATUS_DONE',
+                  plannerResponse: {
+                    toolCalls: [
+                      { id: 'tc0', name: 'call_tool', argumentsJson: '{"n":0}' },
+                      { id: 'tc1', name: 'call_tool', argumentsJson: '{"n":1}' },
+                      { id: 'tc-sc', name: 'call_tool', argumentsJson: '{"n":"bad"}' },
+                      { id: 'tc2', name: 'other', argumentsJson: '{"n":2}' },
+                    ],
+                  },
+                },
+                { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_RUNNING' },
+                { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_RUNNING' },
+                { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_DONE' },
+                { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_PENDING' },
+              ],
+            },
+          },
+        },
+      });
+
+      // Non-exact short-circuit stays deferred; step 4 is already DONE so runningMcpCount === 2.
+      coordinator.noteShortCircuitedToolCall('call_tool', {});
+      const c0 = coordinator.handleToolCall('call_tool', { n: 0 }, new AbortController().signal);
+      await new Promise((r) => setTimeout(r, 45));
+      assert.deepEqual(
+        coordinator.parkedCallIds,
+        [],
+        'tc0 must wait for RUNNING sibling tc1 instead of double-counting terminal deferred short-circuit',
+      );
+
+      const c1 = coordinator.handleToolCall('call_tool', { n: 1 }, new AbortController().signal);
+      const ev1 = await p1;
+      assert.deepEqual(
+        ev1[0]?.toolCalls.map((tc) => tc.id),
+        ['tc0', 'tc1'],
+      );
+      await coordinator.cancel({ skipRpc: true });
+      await Promise.allSettled([c0, c1]);
+    }
+
+    // 2. Non-exact short-circuit arriving while a sibling is parked must NOT leak into Round 2.
+    {
+      const stub = createStubClient({
+        steps: [
+          { type: 'CORTEX_STEP_TYPE_USER_INPUT' },
+          { type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE' },
+          { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_DONE' },
+          { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_DONE' },
+          { type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE' },
+          { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_DONE' },
+          {
+            type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+            status: 'CORTEX_STEP_STATUS_DONE',
+            plannerResponse: { response: 'Round 2 completed cleanly' },
+          },
+        ],
+      });
+      const coordinator = new TurnCoordinator({
+        client: stub.client,
+        cascadeId: 'cascade-sc-no-cross-round-leak',
+        baselineStepCount: 0,
+        microSettleMs: 15,
+      });
+
+      const p1 = collectEvents(
+        coordinator.start({
+          items: [{ text: 'Round 1 parked + deferred SC into Round 2' }],
+          modelEnum: 'MODEL_PLACEHOLDER_M18',
+        }),
+      );
+      await stub.streamStarted;
+      await new Promise((r) => setTimeout(r, 10));
+
+      stub.pushFrame({
+        update: {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [1, 2, 3],
+              steps: [
+                {
+                  type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                  status: 'CORTEX_STEP_STATUS_DONE',
+                  plannerResponse: {
+                    toolCalls: [
+                      { id: 'r1-ok', name: 'call_tool', argumentsJson: '{"n":1}' },
+                      { id: 'r1-bad', name: 'call_tool', argumentsJson: '{"n":"bad"}' },
+                    ],
+                  },
+                },
+                { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_RUNNING' },
+                { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_PENDING' },
+              ],
+            },
+          },
+        },
+      });
+      const r1Call = coordinator.handleToolCall('call_tool', { n: 1 }, new AbortController().signal);
+      const ev1 = await p1;
+      assert.deepEqual(
+        ev1[0]?.toolCalls.map((tc) => tc.id),
+        ['r1-ok'],
+      );
+
+      // While r1-ok is parked, r1-bad short-circuits with sanitized non-exact {} args
+      coordinator.noteShortCircuitedToolCall('call_tool', {});
+
+      // Resume r1-ok -> drains Round-1 deferred short-circuit and clears round state
+      const p2 = collectEvents(
+        coordinator.resumeWithToolResults(
+          new Map([['r1-ok', { content: [{ type: 'text', text: 'r1 ok' }] }]]),
+        ),
+      );
+      await r1Call;
+
+      // Round 2 plans a valid same-name call_tool -> must yield normally (NOT consumed by Round-1 SC!)
+      stub.pushFrame({
+        update: {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [4, 5],
+              steps: [
+                {
+                  type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                  status: 'CORTEX_STEP_STATUS_DONE',
+                  plannerResponse: {
+                    toolCalls: [{ id: 'r2-ok', name: 'call_tool', argumentsJson: '{"n":2}' }],
+                  },
+                },
+                { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_RUNNING' },
+              ],
+            },
+          },
+        },
+      });
+      const r2Call = coordinator.handleToolCall('call_tool', { n: 2 }, new AbortController().signal);
+      const ev2 = await p2;
+      assert.equal(ev2.length, 1);
+      assert.equal(ev2[0]?.type, 'tool_use');
+      assert.deepEqual(
+        ev2[0].toolCalls.map((tc) => tc.id),
+        ['r2-ok'],
+      );
+
+      const p3 = collectEvents(
+        coordinator.resumeWithToolResults(
+          new Map([['r2-ok', { content: [{ type: 'text', text: 'r2 ok' }] }]]),
+        ),
+      );
+      await r2Call;
+      stub.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_IDLE' } });
+      const ev3 = await p3;
+      assert.equal(ev3.at(-1)?.type, 'done');
+    }
+
+    // 3. Intervening non-tool step (non-contiguous GENERIC layout without mcpTool.toolCall.id):
+    //    resolving id-B (step 4, terminal DONE) must NOT use contiguous offset (1+1+1=3) to retire active step 3 (id-A)!
+    {
+      const stub = createStubClient();
+      const coordinator = new TurnCoordinator({
+        client: stub.client,
+        cascadeId: 'cascade-intervening-non-tool',
+        baselineStepCount: 0,
+        microSettleMs: 15,
+      });
+
+      const p1 = collectEvents(
+        coordinator.start({
+          items: [{ text: 'Intervening non-tool step' }],
+          modelEnum: 'MODEL_PLACEHOLDER_M18',
+        }),
+      );
+      await stub.streamStarted;
+      await new Promise((r) => setTimeout(r, 10));
+
+      // Step 1 = PLANNER_RESPONSE([id-A, id-B]), Step 2 = intervening non-tool step,
+      // Step 3 = GENERIC (id-A, RUNNING), Step 4 = GENERIC (id-B, RUNNING).
+      stub.pushFrame({
+        update: {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [1, 2, 4],
+              steps: [
+                {
+                  type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                  status: 'CORTEX_STEP_STATUS_DONE',
+                  plannerResponse: {
+                    toolCalls: [
+                      { id: 'id-A', name: 'toolA', argumentsJson: '{}' },
+                      { id: 'id-B', name: 'toolB', argumentsJson: '{}' },
+                    ],
+                  },
+                },
+                { type: 'CORTEX_STEP_TYPE_CHECKPOINT', status: 'CORTEX_STEP_STATUS_DONE' },
+                { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_RUNNING' },
+              ],
+            },
+          },
+        },
+      });
+      const callB = coordinator.handleToolCall('toolB', {}, new AbortController().signal);
+      await p1;
+
+      // While B is parked, step 3 (id-A) becomes RUNNING and step 4 (id-B) completes DONE.
+      stub.pushFrame({
+        update: {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [3, 4],
+              steps: [
+                { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_RUNNING' },
+                { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_DONE' },
+              ],
+            },
+          },
+        },
+      });
+
+      // Resume B -> contiguousLayout is false (step 2 is non-tool and step 4 > 1+2);
+      // step 4 terminal credit satisfies B so step 3 (id-A) stays UNRETIRED!
+      const p2 = collectEvents(
+        coordinator.resumeWithToolResults(
+          new Map([['id-B', { content: [{ type: 'text', text: 'B ok' }] }]]),
+        ),
+      );
+      await callB;
+
+      // Step 3 (id-A) enters WAITING -> must fail closed (proving step 3 was NOT falsely retired!).
+      stub.pushFrame({
+        update: {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [3],
+              steps: [{ type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_WAITING' }],
+            },
+          },
+        },
+      });
+      const ev2 = await p2;
+      assert.equal(ev2[0]?.type, 'error');
+      assert.equal(ev2[0]?.error?.code, 'failed_precondition');
+      assert.match(ev2[0]?.error?.message ?? '', /CORTEX_STEP_STATUS_WAITING/);
+    }
+
+    // 4. Non-contiguous unarrived short-circuit in #unretiredShortCircuits must NOT undercount
+    //    2 active RUNNING valid siblings in #getRunningMcpCount().
+    {
+      const stub = createStubClient({
+        steps: [
+          { type: 'CORTEX_STEP_TYPE_USER_INPUT' },
+          { type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE' },
+          { type: 'CORTEX_STEP_TYPE_CHECKPOINT' },
+          { type: 'CORTEX_STEP_TYPE_GENERIC' },
+          { type: 'CORTEX_STEP_TYPE_GENERIC' },
+          { type: 'CORTEX_STEP_TYPE_GENERIC' },
+        ],
+      });
+      const coordinator = new TurnCoordinator({
+        client: stub.client,
+        cascadeId: 'cascade-noncontig-sc-no-undercount',
+        baselineStepCount: 0,
+        microSettleMs: 15,
+      });
+
+      const p1 = collectEvents(
+        coordinator.start({
+          items: [{ text: 'Non-contiguous unarrived SC' }],
+          modelEnum: 'MODEL_PLACEHOLDER_M18',
+        }),
+      );
+      await stub.streamStarted;
+      await new Promise((r) => setTimeout(r, 10));
+
+      // Non-contiguous layout: step 2 is non-tool, steps 3 & 4 are RUNNING valid siblings,
+      // step 5 (forbidden) has not streamed yet -> short-circuit lands in #unretiredShortCircuits.
+      stub.pushFrame({
+        update: {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [1, 2, 3, 4],
+              steps: [
+                {
+                  type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                  status: 'CORTEX_STEP_STATUS_DONE',
+                  plannerResponse: {
+                    toolCalls: [
+                      { id: 'nc-1', name: 'tool1', argumentsJson: '{}' },
+                      { id: 'nc-2', name: 'tool2', argumentsJson: '{}' },
+                      { id: 'nc-bad', name: 'forbidden', argumentsJson: '{}' },
+                    ],
+                  },
+                },
+                { type: 'CORTEX_STEP_TYPE_CHECKPOINT', status: 'CORTEX_STEP_STATUS_DONE' },
+                { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_RUNNING' },
+                { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_RUNNING' },
+              ],
+            },
+          },
+        },
+      });
+
+      coordinator.noteShortCircuitedToolCall('forbidden', {});
+      const c1 = coordinator.handleToolCall('tool1', {}, new AbortController().signal);
+      await new Promise((r) => setTimeout(r, 45));
+      assert.deepEqual(
+        coordinator.parkedCallIds,
+        [],
+        'unarrived non-contiguous short-circuit must NOT undercount active RUNNING siblings nc-1 & nc-2',
+      );
+
+      const c2 = coordinator.handleToolCall('tool2', {}, new AbortController().signal);
+      const ev1 = await p1;
+      assert.deepEqual(
+        ev1[0]?.toolCalls.map((tc) => tc.id),
+        ['nc-1', 'nc-2'],
+      );
+      await coordinator.cancel({ skipRpc: true });
+      await Promise.allSettled([c1, c2]);
+    }
+
+    // 5. Unobserved non-contiguous short-circuit in #unretiredShortCircuits must NOT over-retire
+    //    an active valid sibling step when Batch 1 resolves (preserving both running count and WAITING).
+    {
+      const stub = createStubClient();
+      const coordinator = new TurnCoordinator({
+        client: stub.client,
+        cascadeId: 'cascade-noncontig-sc-no-overretire',
+        baselineStepCount: 0,
+        microSettleMs: 15,
+      });
+
+      const p1 = collectEvents(
+        coordinator.start({
+          items: [{ text: 'Non-contiguous unobserved SC on resume' }],
+          modelEnum: 'MODEL_PLACEHOLDER_M18',
+        }),
+      );
+      await stub.streamStarted;
+      await new Promise((r) => setTimeout(r, 10));
+
+      // Non-contiguous layout: step 2 is non-tool, step 3 (id-0) RUNNING, step 4 (id-1, short-circuited)
+      // unstreamed, step 5 (id-2) PENDING -> Batch 1 yields id-0.
+      stub.pushFrame({
+        update: {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [1, 2, 3, 6],
+              steps: [
+                {
+                  type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                  status: 'CORTEX_STEP_STATUS_DONE',
+                  plannerResponse: {
+                    toolCalls: [
+                      { id: 'id-0', name: 't0', argumentsJson: '{}' },
+                      { id: 'id-1', name: 'forbidden', argumentsJson: '{}' },
+                      { id: 'id-2', name: 't2', argumentsJson: '{}' },
+                      { id: 'id-3', name: 't3', argumentsJson: '{}' },
+                    ],
+                  },
+                },
+                { type: 'CORTEX_STEP_TYPE_CHECKPOINT', status: 'CORTEX_STEP_STATUS_DONE' },
+                { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_RUNNING' },
+                { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_PENDING' },
+              ],
+            },
+          },
+        },
+      });
+      const c0 = coordinator.handleToolCall('t0', {}, new AbortController().signal);
+      await p1;
+
+      // While id-0 is parked: id-1 short-circuits (step 4 never streamed) and step 5 (id-2) goes RUNNING.
+      coordinator.noteShortCircuitedToolCall('forbidden', {});
+      stub.pushFrame({
+        update: {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [5],
+              steps: [{ type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_RUNNING' }],
+            },
+          },
+        },
+      });
+
+      // Resume id-0 -> retires step 3 only; MUST NOT over-retire active sibling step 5!
+      const p2 = collectEvents(
+        coordinator.resumeWithToolResults(
+          new Map([['id-0', { content: [{ type: 'text', text: '0 ok' }] }]]),
+        ),
+      );
+      await c0;
+
+      // Step 5 (id-2) transitions to WAITING -> proves step 5 stayed UNRETIRED!
+      stub.pushFrame({
+        update: {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [5],
+              steps: [{ type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_WAITING' }],
+            },
+          },
+        },
+      });
+      const ev2 = await p2;
+      assert.equal(ev2[0]?.type, 'error');
+      assert.equal(ev2[0]?.error?.code, 'failed_precondition');
+      assert.match(ev2[0]?.error?.message ?? '', /CORTEX_STEP_STATUS_WAITING/);
+    }
+
+    // 6. Sticky non-contiguous layout detection: once an out-of-range step (> P + toolCount) is
+    //    observed and retired in Batch 1 (with intervening step 2 omitted from sparse deltas),
+    //    Batch 2 MUST NOT flip back to contiguous offset retirement and retire active sibling step 3.
+    {
+      const stub = createStubClient();
+      const coordinator = new TurnCoordinator({
+        client: stub.client,
+        cascadeId: 'cascade-sticky-noncontig',
+        baselineStepCount: 0,
+        microSettleMs: 15,
+      });
+
+      const p1 = collectEvents(
+        coordinator.start({
+          items: [{ text: 'Sticky non-contiguous across batches' }],
+          modelEnum: 'MODEL_PLACEHOLDER_M18',
+        }),
+      );
+      await stub.streamStarted;
+      await new Promise((r) => setTimeout(r, 10));
+
+      // Step 1 = PLANNER(3 tools: A, B, C; maxExpectedIdx = 4). Intervening step 2 omitted from sparse delta!
+      // Actual steps: 3 (A), 4 (B), 5 (C, > 4!). Batch 1 yields & resumes C (retiring step 5).
+      stub.pushFrame({
+        update: {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [1, 5],
+              steps: [
+                {
+                  type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                  status: 'CORTEX_STEP_STATUS_DONE',
+                  plannerResponse: {
+                    toolCalls: [
+                      { id: 'id-A', name: 'toolA', argumentsJson: '{}' },
+                      { id: 'id-B', name: 'toolB', argumentsJson: '{}' },
+                      { id: 'id-C', name: 'toolC', argumentsJson: '{}' },
+                    ],
+                  },
+                },
+                { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_RUNNING' },
+              ],
+            },
+          },
+        },
+      });
+      const cC = coordinator.handleToolCall('toolC', {}, new AbortController().signal);
+      await p1;
+
+      const p2 = collectEvents(
+        coordinator.resumeWithToolResults(
+          new Map([['id-C', { content: [{ type: 'text', text: 'C ok' }] }]]),
+        ),
+      );
+      await cC;
+
+      // Batch 2: step 4 (B) goes RUNNING and yields, then step 3 (A) goes RUNNING and step 4 completes DONE.
+      stub.pushFrame({
+        update: {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [4],
+              steps: [{ type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_RUNNING' }],
+            },
+          },
+        },
+      });
+      const cB = coordinator.handleToolCall('toolB', {}, new AbortController().signal);
+      await p2;
+
+      stub.pushFrame({
+        update: {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [3, 4],
+              steps: [
+                { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_RUNNING' },
+                { type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_DONE' },
+              ],
+            },
+          },
+        },
+      });
+
+      // Resume B -> layout MUST remain non-contiguous (sticky #maxObservedMcpStepInRound = 5 > 4),
+      // so terminal step 4 satisfies B and active sibling step 3 (A) is NOT retired via 1+1+1=3!
+      const p3 = collectEvents(
+        coordinator.resumeWithToolResults(
+          new Map([['id-B', { content: [{ type: 'text', text: 'B ok' }] }]]),
+        ),
+      );
+      await cB;
+
+      stub.pushFrame({
+        update: {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [3],
+              steps: [{ type: 'CORTEX_STEP_TYPE_GENERIC', status: 'CORTEX_STEP_STATUS_WAITING' }],
+            },
+          },
+        },
+      });
+      const ev3 = await p3;
+      assert.equal(ev3[0]?.type, 'error');
+      assert.equal(ev3[0]?.error?.code, 'failed_precondition');
+      assert.match(ev3[0]?.error?.message ?? '', /CORTEX_STEP_STATUS_WAITING/);
+    }
   });
 });

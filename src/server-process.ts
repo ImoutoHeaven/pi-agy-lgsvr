@@ -1734,7 +1734,7 @@ async function launchSingleAttempt(params: {
       );
     }
 
-    // Fail-closed post-launch doorstop attachment verification across all 19 mods (Spec §3.2, §3.3).
+    // Fail-closed post-launch doorstop attachment verification across all 20 mods (Spec §3.2, §3.3).
     assertDoorstopLogApplied(modsDir, childPid, logStartOffset);
 
     // Guard against the child crashing immediately after returning GetAuthStatus 200.
@@ -1757,7 +1757,7 @@ async function launchSingleAttempt(params: {
 }
 
 /**
- * Starts an isolated `language_server.exe` process with fail-closed 19-mod doorstop
+ * Starts an isolated `language_server.exe` process with fail-closed 20-mod doorstop
  * verification, private per-spawn `--config_dir` (`mcp_config.json`, `config.json`), `<isolatedHome>/owner.lock`
  * durable home locking (with stale dead-PID reclamation and ephemeral contention fallback),
  * up to 4 launch attempts (`1 + 3` retries), `GetAuthStatus` readiness polling, post-launch

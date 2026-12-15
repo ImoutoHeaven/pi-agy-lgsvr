@@ -14,6 +14,32 @@ const repoRoot = resolve(doorstopRoot, '..')
 const srcDir = join(doorstopRoot, 'src')
 const modsDir = join(repoRoot, 'lgsvr-mods')
 
+const CURATED_MOD_CHECKS = [
+  { name: 'context-1m', patchCount: 3 },
+  {
+    name: 'no-tool-output-truncation',
+    patchCount: 4,
+    forbiddenSymbolSubstrings: ['newOutputTruncationDecoratorV2026_10'],
+  },
+  {
+    name: 'no-sonar-monitoring',
+    patchCount: 3,
+    requiredSymbolSuffixes: [
+      '(*PreToolEvaluator).EvaluateToolCall',
+      '(*PostToolEvaluator).EvaluateToolResult',
+      '(*PostInvocationEvaluator).EvaluateFinalResponse',
+    ],
+  },
+  {
+    name: 'parallel-mcp-tools',
+    patchCount: 2,
+    requiredSymbolSuffixes: [
+      '(*mcpToolWrapper).CanRunConcurrently',
+      '(*coreExecution).run',
+    ],
+  },
+]
+
 function verifyCuratedMods() {
   const modFiles = assertDoorstopModsDir(modsDir, { exactSet: true })
   const count = Object.keys(modFiles).length
@@ -21,41 +47,23 @@ function verifyCuratedMods() {
     throw new Error(`Expected ${REQUIRED_MOD_NAMES.length} validated mods, got ${count}`)
   }
 
-  const context1m = JSON.parse(readFileSync(modFiles['context-1m'], 'utf8'))
-  if (!Array.isArray(context1m.patches) || context1m.patches.length !== 3) {
-    throw new Error(
-      `context-1m.json must contain exactly 3 verified patches, got ${context1m.patches?.length}`,
-    )
-  }
-
-  const noTruncation = JSON.parse(readFileSync(modFiles['no-tool-output-truncation'], 'utf8'))
-  if (!Array.isArray(noTruncation.patches) || noTruncation.patches.length !== 4) {
-    throw new Error(
-      `no-tool-output-truncation.json must contain exactly 4 verified patches, got ${noTruncation.patches?.length}`,
-    )
-  }
-  for (const p of noTruncation.patches) {
-    if (typeof p.symbol === 'string' && p.symbol.includes('newOutputTruncationDecoratorV2026_10')) {
+  for (const check of CURATED_MOD_CHECKS) {
+    const mod = JSON.parse(readFileSync(modFiles[check.name], 'utf8'))
+    if (!Array.isArray(mod.patches) || mod.patches.length !== check.patchCount) {
       throw new Error(
-        'no-tool-output-truncation.json must not include newOutputTruncationDecoratorV2026_10',
+        `${check.name}.json must contain exactly ${check.patchCount} verified patches, got ${mod.patches?.length}`,
       )
     }
-  }
-
-  const noSonar = JSON.parse(readFileSync(modFiles['no-sonar-monitoring'], 'utf8'))
-  if (!Array.isArray(noSonar.patches) || noSonar.patches.length !== 3) {
-    throw new Error(
-      `no-sonar-monitoring.json must contain exactly 3 verified patches, got ${noSonar.patches?.length}`,
-    )
-  }
-  const sonarSymbols = noSonar.patches.map((p) => p.symbol)
-  for (const requiredSuffix of [
-    '(*PreToolEvaluator).EvaluateToolCall',
-    '(*PostToolEvaluator).EvaluateToolResult',
-    '(*PostInvocationEvaluator).EvaluateFinalResponse',
-  ]) {
-    if (!sonarSymbols.some((s) => typeof s === 'string' && s.endsWith(requiredSuffix))) {
-      throw new Error(`no-sonar-monitoring.json missing required symbol suffix ${requiredSuffix}`)
+    const symbols = mod.patches.map((p) => p.symbol)
+    for (const forbidden of check.forbiddenSymbolSubstrings ?? []) {
+      if (symbols.some((s) => typeof s === 'string' && s.includes(forbidden))) {
+        throw new Error(`${check.name}.json must not include ${forbidden}`)
+      }
+    }
+    for (const requiredSuffix of check.requiredSymbolSuffixes ?? []) {
+      if (!symbols.some((s) => typeof s === 'string' && s.endsWith(requiredSuffix))) {
+        throw new Error(`${check.name}.json missing required symbol suffix ${requiredSuffix}`)
+      }
     }
   }
 

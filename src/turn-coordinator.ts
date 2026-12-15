@@ -19,7 +19,13 @@ import type {
   ConnectClient,
   ConnectStreamOptions,
 } from './connect-client.ts';
-import { DEFAULT_CONFIG, LgsvrError, redactSecrets, reportError } from './types.ts';
+import {
+  DEFAULT_CONFIG,
+  LgsvrError,
+  normalizeMaxParallelTools,
+  redactSecrets,
+  reportError,
+} from './types.ts';
 import type {
   ActiveTurnHandle,
   CascadeMediaItem,
@@ -59,6 +65,7 @@ export interface TurnCoordinatorOptions {
   baselineStepCount: number;
   baselineMetaCount?: number;
   expectedPreToolPrefixKeys?: readonly string[];
+  maxParallelTools?: number;
   microSettleMs?: number;
   cancelTimeoutMs?: number;
   inactivityTimeoutMs?: number;
@@ -96,6 +103,28 @@ interface PendingShortCircuit {
   canonicalArgs: string;
 }
 
+interface ExpectedToolCall {
+  readonly orderIndex: number;
+  readonly call: CortexToolCall;
+}
+
+interface ResolvedToolStep {
+  readonly toolCallId?: string;
+  readonly orderIndex?: number;
+}
+
+interface TrackedMcpStep {
+  status: string;
+  toolCallId?: string;
+}
+
+interface StepRetirementContext {
+  readonly contiguousLayout: boolean;
+  readonly terminalIndices?: ReadonlySet<number>;
+  readonly terminalToolCallIds?: ReadonlySet<string>;
+  readonly allowPreRetireUnobserved?: boolean;
+}
+
 interface UncorrelatedCall {
   name: string;
   args: Record<string, unknown>;
@@ -109,6 +138,7 @@ interface UncorrelatedCall {
 
 interface ParkedCall {
   toolCallId: string;
+  orderIndex: number | undefined;
   name: string;
   args: Record<string, unknown>;
   signal: AbortSignal;
@@ -652,6 +682,7 @@ export class TurnCoordinator implements ActiveTurnHandle {
   readonly #client: TurnCoordinatorClient;
   readonly #baselineStepCount: number;
   readonly #baselineMetaCount: number;
+  readonly #maxParallelTools: number;
   readonly #microSettleMs: number;
   readonly #cancelTimeoutMs: number;
   readonly #inactivityTimeoutMs: number;
@@ -660,14 +691,18 @@ export class TurnCoordinator implements ActiveTurnHandle {
 
   // Per-step state tables (Spec §3.5)
   readonly #emittedLengthsByStep = new Map<number, EmittedLengths>();
-  readonly #mcpStepStatusByIndex = new Map<number, string>();
+  readonly #mcpStepsByIndex = new Map<number, TrackedMcpStep>();
+  readonly #observedNonToolStepsAfterPlanner = new Set<number>();
   readonly #retiredMcpStepIndices = new Set<number>();
   #activePlannerStepIndex = -1;
+  #activePlannerToolCount = 0;
+  #maxObservedMcpStepInRound = -1;
   #plannerResponseDone = false;
   #activePlannerPopulatedTools = false;
-  #remainingExpectedToolCalls: CortexToolCall[] = [];
-  #pendingShortCircuitedCalls: PendingShortCircuit[] = [];
-  #shortCircuitedInBatchCount = 0;
+  #remainingExpectedToolCalls: ExpectedToolCall[] = [];
+  #pendingPreDoneShortCircuits: PendingShortCircuit[] = [];
+  #deferredRoundShortCircuits: PendingShortCircuit[] = [];
+  #unretiredShortCircuits: ResolvedToolStep[] = [];
   #lastStopReason: 'stop' | 'length' = 'stop';
 
   // Per-phase usage watermark & step usage cache (Spec §3.2.B)
@@ -718,6 +753,7 @@ export class TurnCoordinator implements ActiveTurnHandle {
     this.expectedPreToolPrefixKeys = options.expectedPreToolPrefixKeys
       ? [...options.expectedPreToolPrefixKeys]
       : [];
+    this.#maxParallelTools = normalizeMaxParallelTools(options.maxParallelTools);
     this.#microSettleMs = options.microSettleMs ?? DEFAULT_CONFIG.microSettleMs;
     this.#cancelTimeoutMs = options.cancelTimeoutMs ?? DEFAULT_CONFIG.cancelTimeoutMs;
     const rawInactivity = options.inactivityTimeoutMs;
@@ -764,24 +800,17 @@ export class TurnCoordinator implements ActiveTurnHandle {
     const canonicalArgs = stableCanonicalJson(rawArgs);
 
     if (this.#plannerResponseDone) {
-      const matched = this.#findAndConsumeExpectedToolCall(rawName, canonicalArgs);
+      // Exact (name, canonicalArgs) match only here so a malformed/normalized short-circuited
+      // call cannot steal an exact valid sibling's slot before #triggerToolBatchYield Pass 1.
+      const matched = this.#findAndConsumeExpectedToolCall(rawName, canonicalArgs, false);
       if (matched !== undefined) {
-        this.#shortCircuitedInBatchCount += 1;
-        if (
-          this.#remainingExpectedToolCalls.length === 0 &&
-          this.#arrivedCalls.length === 0 &&
-          this.#parkedCalls.size === 0
-        ) {
-          this.#plannerResponseDone = false;
-          this.#maybeSettlePendingIdle();
-        } else {
-          this.#evaluateYield('tool_call');
-        }
+        this.#recordConsumedShortCircuit(matched);
       } else {
-        this.#pendingShortCircuitedCalls.push({ name: rawName, canonicalArgs });
+        this.#deferredRoundShortCircuits.push({ name: rawName, canonicalArgs });
       }
+      this.#settleShortCircuitsOrEvaluateYield();
     } else {
-      this.#pendingShortCircuitedCalls.push({ name: rawName, canonicalArgs });
+      this.#pendingPreDoneShortCircuits.push({ name: rawName, canonicalArgs });
     }
   }
 
@@ -974,38 +1003,42 @@ export class TurnCoordinator implements ActiveTurnHandle {
 
       this.#enqueuingMidTurnMessages = false;
 
-      let resolvedBatchCount = 0;
-      for (const toolCallId of targetCallIds) {
-        if (this.#parkedCalls.has(toolCallId)) {
-          resolvedBatchCount += 1;
-        }
-      }
-      this.#retireResolvedMcpStepsOnResume(resolvedBatchCount);
-      if (this.#remainingExpectedToolCalls.length === 0 && this.#arrivedCalls.length === 0) {
-        this.#plannerResponseDone = false;
-      }
-
-      // Resolve only the pre-validated parked calls and decrement parkedCallCount
+      const resolvedCalls: ResolvedToolStep[] = [];
+      const toResolve: Array<{ readonly parked: ParkedCall; readonly result: McpToolResult }> = [];
       for (const toolCallId of targetCallIds) {
         const parked = this.#parkedCalls.get(toolCallId);
-        if (!parked) {
+        if (parked === undefined) {
           continue;
         }
-        const result = results.get(toolCallId)!;
+        resolvedCalls.push({
+          toolCallId,
+          ...(parked.orderIndex !== undefined ? { orderIndex: parked.orderIndex } : {}),
+        });
+        toResolve.push({ parked, result: results.get(toolCallId)! });
         this.#parkedCalls.delete(toolCallId);
         parked.signal.removeEventListener('abort', parked.onAbort);
+      }
+
+      // Retire resolved steps after removing resolvedCalls from #parkedCalls so fallback
+      // protection and excess-running caps see the exact remaining active parked count.
+      this.#retireResolvedMcpStepsOnResume(resolvedCalls);
+
+      // Resolve only the pre-validated parked calls now that step state is updated.
+      for (const { parked, result } of toResolve) {
         if (!parked.settled) {
           parked.settled = true;
           parked.resolve(result);
         }
       }
 
+      this.#tryCloseRoundAfterShortCircuits();
+
       // Resume inactivity watchdog now that #parkedCalls is empty
       this.#resetInactivityTimer();
 
       // Re-evaluate in case IDLE was already observed or additional calls arrived while resuming
       this.#maybeSettlePendingIdle();
-      this.#evaluateYield('tool_call');
+      this.#evaluateYield();
 
       yield* this.#drainPhaseEvents();
     } finally {
@@ -1100,6 +1133,9 @@ export class TurnCoordinator implements ActiveTurnHandle {
                 },
               }
             : {}),
+        },
+        executorConfig: {
+          maxParallelTools: this.#maxParallelTools,
         },
       },
       blocking: false,
@@ -1244,6 +1280,7 @@ export class TurnCoordinator implements ActiveTurnHandle {
           return;
         }
       }
+      this.#reconcileUnretiredShortCircuits();
     }
 
     if (status === 'CASCADE_RUN_STATUS_IDLE') {
@@ -1289,8 +1326,12 @@ export class TurnCoordinator implements ActiveTurnHandle {
         this.#processErrorStep(step);
         break;
       }
-      default:
+      default: {
+        if (this.#activePlannerStepIndex >= 0 && stepIndex > this.#activePlannerStepIndex) {
+          this.#observedNonToolStepsAfterPlanner.add(stepIndex);
+        }
         break;
+      }
     }
   }
 
@@ -1342,16 +1383,19 @@ export class TurnCoordinator implements ActiveTurnHandle {
 
   #processPlannerResponseStep(stepIndex: number, step: CortexStep): void {
     // Only reset planner & MCP round state when a strictly newer PLANNER_RESPONSE arrives.
-    // Reset #shortCircuitedInBatchCount for the new round while keeping any pre-arrival
-    // #pendingShortCircuitedCalls queued for this incoming PLANNER_RESPONSE.
+    // Clear round-scoped short-circuit state while preserving pre-DONE calls queued for this round.
     if (stepIndex > this.#activePlannerStepIndex) {
-      for (const idx of this.#mcpStepStatusByIndex.keys()) {
+      for (const idx of this.#mcpStepsByIndex.keys()) {
         this.#retiredMcpStepIndices.add(idx);
       }
-      this.#mcpStepStatusByIndex.clear();
-      this.#shortCircuitedInBatchCount = 0;
+      this.#mcpStepsByIndex.clear();
+      this.#observedNonToolStepsAfterPlanner.clear();
+      this.#deferredRoundShortCircuits = [];
+      this.#unretiredShortCircuits = [];
 
       this.#activePlannerStepIndex = stepIndex;
+      this.#activePlannerToolCount = 0;
+      this.#maxObservedMcpStepInRound = -1;
       this.#plannerResponseDone = false;
       this.#activePlannerPopulatedTools = false;
       this.#remainingExpectedToolCalls = [];
@@ -1370,37 +1414,25 @@ export class TurnCoordinator implements ActiveTurnHandle {
       if (!this.#activePlannerPopulatedTools) {
         const plannedCalls = pr?.toolCalls ?? [];
         this.#activePlannerPopulatedTools = true;
+        this.#activePlannerToolCount = plannedCalls.length;
         this.#plannerResponseDone = true;
-        this.#remainingExpectedToolCalls = plannedCalls.map((tc) => ({
-          id: tc.id,
-          name: tc.name,
-          argumentsJson: tc.argumentsJson,
+        this.#remainingExpectedToolCalls = plannedCalls.map((tc, orderIndex) => ({
+          orderIndex,
+          call: {
+            id: tc.id,
+            name: tc.name,
+            argumentsJson: tc.argumentsJson,
+          },
         }));
 
-        if (this.#pendingShortCircuitedCalls.length > 0) {
-          const queued = this.#pendingShortCircuitedCalls.splice(
-            0,
-            this.#pendingShortCircuitedCalls.length,
-          );
-          for (const sc of queued) {
-            if (this.#findAndConsumeExpectedToolCall(sc.name, sc.canonicalArgs) !== undefined) {
-              this.#shortCircuitedInBatchCount += 1;
-            } else {
-              this.#pendingShortCircuitedCalls.push(sc);
-            }
-          }
+        if (this.#pendingPreDoneShortCircuits.length > 0) {
+          this.#drainPreDoneShortCircuits();
         }
 
-        if (
-          plannedCalls.length > 0 &&
-          this.#remainingExpectedToolCalls.length === 0 &&
-          this.#arrivedCalls.length === 0 &&
-          this.#parkedCalls.size === 0
-        ) {
-          this.#plannerResponseDone = false;
-          this.#maybeSettlePendingIdle();
+        if (plannedCalls.length > 0) {
+          this.#settleShortCircuitsOrEvaluateYield();
         } else {
-          this.#evaluateYield('planner_done');
+          this.#evaluateYield();
         }
       }
     }
@@ -1411,42 +1443,326 @@ export class TurnCoordinator implements ActiveTurnHandle {
       return;
     }
 
-    const prevStatus = this.#mcpStepStatusByIndex.get(stepIndex);
+    if (stepIndex > this.#maxObservedMcpStepInRound) {
+      this.#maxObservedMcpStepInRound = stepIndex;
+    }
+
+    const existing = this.#mcpStepsByIndex.get(stepIndex);
     const nextStatus = step.status ?? 'CORTEX_STEP_STATUS_UNSPECIFIED';
-    this.#mcpStepStatusByIndex.set(stepIndex, nextStatus);
+    const stepToolCallId = step.mcpTool?.toolCall?.id;
+    const toolCallId =
+      typeof stepToolCallId === 'string' && stepToolCallId.length > 0
+        ? stepToolCallId
+        : existing?.toolCallId;
+    this.#mcpStepsByIndex.set(
+      stepIndex,
+      toolCallId !== undefined ? { status: nextStatus, toolCallId } : { status: nextStatus },
+    );
 
-    const becameRunning =
-      prevStatus !== 'CORTEX_STEP_STATUS_RUNNING' &&
-      nextStatus === 'CORTEX_STEP_STATUS_RUNNING';
-
-    this.#evaluateYield(becameRunning ? 'mcp_running' : 'mcp_status');
+    this.#evaluateYield();
   }
 
-  #retireResolvedMcpStepsOnResume(resolvedParkedCount: number): void {
-    let terminalCount = 0;
-    const runningIndices: number[] = [];
+  #retireStepIndex(idx: number): void {
+    this.#retiredMcpStepIndices.add(idx);
+    this.#mcpStepsByIndex.delete(idx);
+  }
 
-    for (const [idx, status] of this.#mcpStepStatusByIndex.entries()) {
-      if (isTerminalMcpStatus(status)) {
-        terminalCount += 1;
-        this.#retiredMcpStepIndices.add(idx);
-        this.#mcpStepStatusByIndex.delete(idx);
-      } else if (status === 'CORTEX_STEP_STATUS_RUNNING') {
-        runningIndices.push(idx);
+  #findStepIndexByToolCallId(toolCallId: string): number | undefined {
+    for (const [idx, tracked] of this.#mcpStepsByIndex.entries()) {
+      if (tracked.toolCallId === toolCallId) {
+        return idx;
+      }
+    }
+    return undefined;
+  }
+
+  #isContiguousPlannerStepLayout(): boolean {
+    if (this.#activePlannerStepIndex < 0 || this.#activePlannerToolCount <= 0) {
+      return false;
+    }
+    const maxExpectedIdx = this.#activePlannerStepIndex + this.#activePlannerToolCount;
+    if (this.#maxObservedMcpStepInRound > maxExpectedIdx) {
+      return false;
+    }
+    for (const idx of this.#observedNonToolStepsAfterPlanner) {
+      if (idx <= maxExpectedIdx) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  #tryRetireExactStep(
+    entry: ResolvedToolStep,
+    ctx: StepRetirementContext,
+  ): 'terminal' | 'retired' | 'unmatched' {
+    if (entry.toolCallId !== undefined) {
+      if (ctx.terminalToolCallIds?.has(entry.toolCallId)) {
+        return 'terminal';
+      }
+      const exactIdIdx = this.#findStepIndexByToolCallId(entry.toolCallId);
+      if (exactIdIdx !== undefined) {
+        this.#retireStepIndex(exactIdIdx);
+        return 'retired';
       }
     }
 
-    runningIndices.sort((a, b) => a - b);
-    const unretiredShortCircuits = Math.max(0, this.#shortCircuitedInBatchCount - terminalCount);
-    const toRetireRunning = resolvedParkedCount + unretiredShortCircuits;
-
-    for (let i = 0; i < runningIndices.length && i < toRetireRunning; i++) {
-      const idx = runningIndices[i]!;
-      this.#retiredMcpStepIndices.add(idx);
-      this.#mcpStepStatusByIndex.delete(idx);
+    if (ctx.contiguousLayout && this.#activePlannerStepIndex >= 0 && entry.orderIndex !== undefined) {
+      const expectedIdx = this.#activePlannerStepIndex + 1 + entry.orderIndex;
+      const existingTcId = this.#mcpStepsByIndex.get(expectedIdx)?.toolCallId;
+      const ownedByDifferentCall =
+        existingTcId !== undefined &&
+        entry.toolCallId !== undefined &&
+        existingTcId !== entry.toolCallId;
+      if (!ownedByDifferentCall) {
+        if (ctx.terminalIndices?.has(expectedIdx)) {
+          return 'terminal';
+        }
+        const alreadyObserved =
+          this.#mcpStepsByIndex.has(expectedIdx) || this.#retiredMcpStepIndices.has(expectedIdx);
+        const firstToolObservedContiguously =
+          this.#mcpStepsByIndex.has(this.#activePlannerStepIndex + 1) ||
+          this.#retiredMcpStepIndices.has(this.#activePlannerStepIndex + 1);
+        if (
+          alreadyObserved ||
+          (ctx.allowPreRetireUnobserved === true && firstToolObservedContiguously)
+        ) {
+          this.#retireStepIndex(expectedIdx);
+          return 'retired';
+        }
+      }
     }
 
-    this.#shortCircuitedInBatchCount = 0;
+    return 'unmatched';
+  }
+
+  #recordConsumedShortCircuit(matched: ExpectedToolCall): void {
+    const entry: ResolvedToolStep = {
+      ...(matched.call.id ? { toolCallId: matched.call.id } : {}),
+      orderIndex: matched.orderIndex,
+    };
+    const outcome = this.#tryRetireExactStep(entry, {
+      contiguousLayout: this.#isContiguousPlannerStepLayout(),
+    });
+    if (outcome === 'unmatched') {
+      this.#unretiredShortCircuits.push(entry);
+    }
+  }
+
+  #reconcileUnretiredShortCircuits(): void {
+    if (this.#unretiredShortCircuits.length === 0) {
+      return;
+    }
+    const ctx: StepRetirementContext = {
+      contiguousLayout: this.#isContiguousPlannerStepLayout(),
+    };
+    const stillUnretired: ResolvedToolStep[] = [];
+    let retiredAny = false;
+    for (const entry of this.#unretiredShortCircuits) {
+      const outcome = this.#tryRetireExactStep(entry, ctx);
+      if (outcome === 'unmatched') {
+        stillUnretired.push(entry);
+      } else {
+        retiredAny = true;
+      }
+    }
+    this.#unretiredShortCircuits = stillUnretired;
+    if (retiredAny) {
+      this.#evaluateYield();
+    }
+  }
+
+  #drainPreDoneShortCircuits(): void {
+    const queued = this.#pendingPreDoneShortCircuits.splice(
+      0,
+      this.#pendingPreDoneShortCircuits.length,
+    );
+    for (const sc of queued) {
+      const exact = this.#findAndConsumeExpectedToolCall(sc.name, sc.canonicalArgs, false);
+      if (exact !== undefined) {
+        this.#recordConsumedShortCircuit(exact);
+      } else if (this.#remainingExpectedToolCalls.some((e) => e.call.name === sc.name)) {
+        // Scope non-exact match to the current planner round so it waits for Pass 1 exact valid calls
+        // and cannot leak into a subsequent planner round.
+        this.#deferredRoundShortCircuits.push(sc);
+      } else {
+        this.#pendingPreDoneShortCircuits.push(sc);
+      }
+    }
+  }
+
+  #drainDeferredRoundShortCircuits(): void {
+    if (this.#deferredRoundShortCircuits.length === 0) {
+      return;
+    }
+    const queued = this.#deferredRoundShortCircuits.splice(
+      0,
+      this.#deferredRoundShortCircuits.length,
+    );
+    for (const sc of queued) {
+      const matched = this.#findAndConsumeExpectedToolCall(sc.name, sc.canonicalArgs, true);
+      if (matched !== undefined) {
+        this.#recordConsumedShortCircuit(matched);
+      } else {
+        this.#deferredRoundShortCircuits.push(sc);
+      }
+    }
+  }
+
+  #countNameMatchedDeferredShortCircuits(): number {
+    if (
+      this.#deferredRoundShortCircuits.length === 0 ||
+      this.#remainingExpectedToolCalls.length === 0
+    ) {
+      return 0;
+    }
+    const remainingByName = new Map<string, number>();
+    for (const expected of this.#remainingExpectedToolCalls) {
+      const name = expected.call.name;
+      if (name) {
+        remainingByName.set(name, (remainingByName.get(name) ?? 0) + 1);
+      }
+    }
+    let matchedCount = 0;
+    for (const sc of this.#deferredRoundShortCircuits) {
+      const avail = remainingByName.get(sc.name) ?? 0;
+      if (avail > 0) {
+        remainingByName.set(sc.name, avail - 1);
+        matchedCount += 1;
+      }
+    }
+    return matchedCount;
+  }
+
+  #tryCloseRoundAfterShortCircuits(): boolean {
+    if (
+      this.#arrivedCalls.length === 0 &&
+      this.#parkedCalls.size === 0 &&
+      this.#remainingExpectedToolCalls.length > 0 &&
+      this.#countNameMatchedDeferredShortCircuits() >= this.#remainingExpectedToolCalls.length
+    ) {
+      this.#drainDeferredRoundShortCircuits();
+    }
+
+    if (
+      this.#remainingExpectedToolCalls.length === 0 &&
+      this.#arrivedCalls.length === 0 &&
+      this.#parkedCalls.size === 0
+    ) {
+      this.#plannerResponseDone = false;
+      this.#deferredRoundShortCircuits = [];
+      return true;
+    }
+    return false;
+  }
+
+  #settleShortCircuitsOrEvaluateYield(): void {
+    if (this.#tryCloseRoundAfterShortCircuits()) {
+      this.#maybeSettlePendingIdle();
+    } else {
+      this.#evaluateYield();
+    }
+  }
+
+  #retireResolvedMcpStepsOnResume(resolvedCalls: readonly ResolvedToolStep[]): void {
+    const contiguousLayout = this.#isContiguousPlannerStepLayout();
+    const terminalIndices = new Set<number>();
+    const terminalToolCallIds = new Set<string>();
+
+    for (const [idx, tracked] of this.#mcpStepsByIndex.entries()) {
+      if (isTerminalMcpStatus(tracked.status)) {
+        terminalIndices.add(idx);
+        if (tracked.toolCallId !== undefined) {
+          terminalToolCallIds.add(tracked.toolCallId);
+        }
+        this.#retireStepIndex(idx);
+      }
+    }
+
+    const ctx: StepRetirementContext = {
+      contiguousLayout,
+      terminalIndices,
+      terminalToolCallIds,
+      allowPreRetireUnobserved: true,
+    };
+
+    let unmatchedTerminalCredits = terminalIndices.size;
+    let unmatchedResolved = 0;
+
+    // 1a. Retire resolved parked calls by exact toolCallId or contiguous planner step offset
+    // so active sibling steps stay unretired.
+    for (const entry of resolvedCalls) {
+      const outcome = this.#tryRetireExactStep(entry, ctx);
+      if (outcome === 'terminal') {
+        unmatchedTerminalCredits = Math.max(0, unmatchedTerminalCredits - 1);
+      } else if (outcome === 'unmatched') {
+        unmatchedResolved += 1;
+      }
+    }
+
+    // 1b. Retire any unretired non-contiguous short-circuits that now match exact IDs/terminals.
+    const remainingShortCircuits: ResolvedToolStep[] = [];
+    for (const entry of this.#unretiredShortCircuits) {
+      const outcome = this.#tryRetireExactStep(entry, ctx);
+      if (outcome === 'terminal') {
+        unmatchedTerminalCredits = Math.max(0, unmatchedTerminalCredits - 1);
+      } else if (outcome === 'unmatched') {
+        remainingShortCircuits.push(entry);
+      }
+    }
+
+    // 2. Fallback for non-contiguous layouts or synthetic fallback IDs:
+    //    - Deduct remaining terminal credits from unmatchedResolved first.
+    //    - Cap fallback retirement for remainingShortCircuits to excess RUNNING steps above
+    //      remaining active valid siblings so an unobserved short-circuit never over-retires
+    //      an active valid sibling (keeping remaining short-circuits tracked until observed).
+    const resolvedFallbackCount = Math.max(0, unmatchedResolved - unmatchedTerminalCredits);
+    const creditsAfterResolved = Math.max(0, unmatchedTerminalCredits - unmatchedResolved);
+    const scSatisfiedByCredits = Math.min(remainingShortCircuits.length, creditsAfterResolved);
+    const unresolvedShortCircuits = remainingShortCircuits.slice(scSatisfiedByCredits);
+
+    let scRetiredByFallback = 0;
+    if (resolvedFallbackCount > 0 || unresolvedShortCircuits.length > 0) {
+      const protectedToolCallIds = new Set<string>();
+      for (const expected of this.#remainingExpectedToolCalls) {
+        if (expected.call.id) {
+          protectedToolCallIds.add(expected.call.id);
+        }
+      }
+      for (const parkedId of this.#parkedCalls.keys()) {
+        protectedToolCallIds.add(parkedId);
+      }
+      const remainingRunning: number[] = [];
+      for (const [idx, tracked] of this.#mcpStepsByIndex.entries()) {
+        if (tracked.status !== 'CORTEX_STEP_STATUS_RUNNING') {
+          continue;
+        }
+        if (tracked.toolCallId !== undefined && protectedToolCallIds.has(tracked.toolCallId)) {
+          continue;
+        }
+        remainingRunning.push(idx);
+      }
+      remainingRunning.sort((a, b) => a - b);
+
+      const resolvedToRetire = remainingRunning.slice(0, resolvedFallbackCount);
+      for (const idx of resolvedToRetire) {
+        this.#retireStepIndex(idx);
+      }
+
+      if (unresolvedShortCircuits.length > 0) {
+        const leftoverRunning = remainingRunning.slice(resolvedToRetire.length);
+        scRetiredByFallback = this.#capShortCircuitsToExcessRunning(
+          leftoverRunning.length,
+          unresolvedShortCircuits.length,
+          this.#countNameMatchedDeferredShortCircuits(),
+        );
+        for (const idx of leftoverRunning.slice(0, scRetiredByFallback)) {
+          this.#retireStepIndex(idx);
+        }
+      }
+    }
+
+    this.#unretiredShortCircuits = unresolvedShortCircuits.slice(scRetiredByFallback);
   }
 
   #processErrorStep(step: CortexStep): void {
@@ -1518,63 +1834,91 @@ export class TurnCoordinator implements ActiveTurnHandle {
 
       signal.addEventListener('abort', entry.onAbort, { once: true });
       this.#arrivedCalls.push(entry);
-      this.#evaluateYield('tool_call');
+      this.#evaluateYield();
     });
+  }
+
+  #capShortCircuitsToExcessRunning(
+    runningCount: number,
+    shortCircuitCount: number,
+    deferredScCount: number,
+  ): number {
+    const maxValidSteps =
+      Math.max(0, this.#remainingExpectedToolCalls.length - deferredScCount) +
+      this.#parkedCalls.size;
+    const excessRunning = Math.max(0, runningCount - maxValidSteps);
+    return Math.min(shortCircuitCount, excessRunning);
   }
 
   #getRunningMcpCount(): number {
     let rawRunning = 0;
     let terminalCount = 0;
-    for (const status of this.#mcpStepStatusByIndex.values()) {
-      if (status === 'CORTEX_STEP_STATUS_RUNNING') {
+    for (const tracked of this.#mcpStepsByIndex.values()) {
+      if (tracked.status === 'CORTEX_STEP_STATUS_RUNNING') {
         rawRunning += 1;
-      } else if (isTerminalMcpStatus(status)) {
+      } else if (isTerminalMcpStatus(tracked.status)) {
         terminalCount += 1;
       }
     }
     if (rawRunning === 0) {
       return 0;
     }
-    const unresolvedShortCircuits = Math.max(0, this.#shortCircuitedInBatchCount - terminalCount);
-    return Math.max(0, rawRunning - unresolvedShortCircuits);
+    const deferredScCount = this.#countNameMatchedDeferredShortCircuits();
+    const unresolvedShortCircuits = Math.max(
+      0,
+      this.#unretiredShortCircuits.length + deferredScCount - terminalCount,
+    );
+    // Cap subtraction to excess RUNNING steps above active valid steps so unarrived/PENDING
+    // short-circuited steps never undercount real RUNNING valid siblings.
+    const subtractCount = this.#capShortCircuitsToExcessRunning(
+      rawRunning,
+      unresolvedShortCircuits,
+      deferredScCount,
+    );
+    return Math.max(0, rawRunning - subtractCount);
   }
 
-  #evaluateYield(_trigger: 'tool_call' | 'planner_done' | 'mcp_running' | 'mcp_status'): void {
-    if (
+  #cannotYieldToolBatch(): boolean {
+    return (
       this.#terminated ||
       this.#settlingIdle ||
       this.#phaseDone ||
       this.#yieldingToolBatch ||
-      this.#enqueuingMidTurnMessages
-    ) {
-      return;
-    }
-    if (!this.#plannerResponseDone) {
-      return;
-    }
-    const arrivedCount = this.#arrivedCalls.length;
-    if (arrivedCount === 0) {
-      return;
-    }
+      this.#enqueuingMidTurnMessages ||
+      !this.#plannerResponseDone ||
+      this.#arrivedCalls.length === 0
+    );
+  }
+
+  #hasEnoughRunningArrivals(): boolean {
     const runningMcpCount = this.#getRunningMcpCount();
-    if (runningMcpCount === 0) {
+    return runningMcpCount > 0 && this.#arrivedCalls.length >= runningMcpCount;
+  }
+
+  #evaluateYield(): void {
+    if (this.#cannotYieldToolBatch()) {
       return;
     }
 
-    // Fast path: all remaining expected tool calls have arrived concurrently (0 ms wait)
+    const arrivedCount = this.#arrivedCalls.length;
+    const deferredShortCircuitCount = this.#countNameMatchedDeferredShortCircuits();
+
+    // Fast path: all remaining expected tool calls have arrived (or been short-circuited) concurrently (0 ms wait).
+    // Safe even if RUNNING frames lag because every expected call is already present.
     if (
       this.#remainingExpectedToolCalls.length > 0 &&
-      arrivedCount >= this.#remainingExpectedToolCalls.length
+      arrivedCount + deferredShortCircuitCount >= this.#remainingExpectedToolCalls.length
     ) {
       this.#clearMicroSettleTimer();
       void this.#triggerToolBatchYield();
       return;
     }
 
-    // Staggered / serialized path: wait for all currently RUNNING MCP steps to arrive
-    // before starting microSettleMs debounce (prevents splitting parallel RUNNING batches),
-    // while never waiting for PENDING steps (prevents serialized-execution deadlocks).
-    if (arrivedCount < runningMcpCount) {
+    // Staggered / serialized path: require at least one active RUNNING MCP step and wait
+    // until all currently RUNNING siblings have arrived before arming microSettleMs
+    // (prevents prematurely splitting parallel batches before RUNNING frames arrive,
+    // while never waiting for PENDING steps).
+    if (!this.#hasEnoughRunningArrivals()) {
       this.#clearMicroSettleTimer();
       return;
     }
@@ -1585,16 +1929,7 @@ export class TurnCoordinator implements ActiveTurnHandle {
     this.#clearMicroSettleTimer();
     this.#microSettleTimer = setTimeout(() => {
       this.#microSettleTimer = undefined;
-      if (
-        this.#terminated ||
-        this.#settlingIdle ||
-        this.#phaseDone ||
-        this.#yieldingToolBatch ||
-        this.#enqueuingMidTurnMessages ||
-        !this.#plannerResponseDone ||
-        this.#arrivedCalls.length === 0 ||
-        this.#getRunningMcpCount() === 0
-      ) {
+      if (this.#cannotYieldToolBatch() || !this.#hasEnoughRunningArrivals()) {
         return;
       }
       void this.#triggerToolBatchYield();
@@ -1750,19 +2085,75 @@ export class TurnCoordinator implements ActiveTurnHandle {
       return;
     }
 
+    // Three-pass correlation:
+    // 1. Exact (name, canonicalArgs) across arrived valid calls first so neither out-of-order
+    //    normalized calls nor short-circuited calls can steal an exact valid sibling's slot.
+    // 2. Drain any pending name-only short-circuited calls against remaining expected slots.
+    // 3. Name-only fallback (or synthetic fallback ID) for remaining arrived calls.
+    const activeBatch = batch.filter((arrived) => !arrived.settled);
+    const correlated: Array<{
+      readonly arrived: UncorrelatedCall;
+      readonly toolCallId: string;
+      readonly orderIndex: number | undefined;
+    }> = [];
+    const claimedIds = new Set<string>();
+    const pendingFallback: UncorrelatedCall[] = [];
+
+    for (const arrived of activeBatch) {
+      const exact = this.#findAndConsumeExpectedToolCall(
+        arrived.name,
+        arrived.canonicalArgs,
+        false,
+      );
+      if (exact !== undefined) {
+        const toolCallId = this.#resolveCorrelatedId(exact, claimedIds);
+        claimedIds.add(toolCallId);
+        correlated.push({ arrived, toolCallId, orderIndex: exact.orderIndex });
+      } else {
+        pendingFallback.push(arrived);
+      }
+    }
+
+    // Drain deferred round short-circuits ONLY when no unarrived valid sibling remains in this round
+    // so a non-exact short-circuit can never steal an unarrived sibling's expected slot or retire its step.
+    if (
+      this.#deferredRoundShortCircuits.length > 0 &&
+      this.#remainingExpectedToolCalls.length <=
+        pendingFallback.length + this.#countNameMatchedDeferredShortCircuits()
+    ) {
+      this.#drainDeferredRoundShortCircuits();
+    }
+
+    for (const arrived of pendingFallback) {
+      const fallbackMatch = this.#findAndConsumeExpectedToolCall(
+        arrived.name,
+        arrived.canonicalArgs,
+        true,
+      );
+      const toolCallId = this.#resolveCorrelatedId(fallbackMatch, claimedIds);
+      claimedIds.add(toolCallId);
+      correlated.push({
+        arrived,
+        toolCallId,
+        orderIndex: fallbackMatch?.orderIndex,
+      });
+    }
+
+    // Emit tool calls and register parked IDs in plannerResponse.toolCalls declaration order
+    // (stable sort keeps unmatched fallback calls in arrival order at the end).
+    correlated.sort(
+      (a, b) =>
+        (a.orderIndex ?? Number.MAX_SAFE_INTEGER) - (b.orderIndex ?? Number.MAX_SAFE_INTEGER),
+    );
+
     const yieldedCalls: TurnToolCall[] = [];
 
-    for (const arrived of batch) {
-      if (arrived.settled) {
-        continue;
-      }
-
-      const toolCallId = this.#correlateToolCallId(arrived.name, arrived.canonicalArgs);
-
+    for (const { arrived, toolCallId, orderIndex } of correlated) {
       // Re-bind abort listener so aborting while parked cleans up #parkedCalls
       arrived.signal.removeEventListener('abort', arrived.onAbort);
       const parked: ParkedCall = {
         toolCallId,
+        orderIndex,
         name: arrived.name,
         args: arrived.args,
         signal: arrived.signal,
@@ -1802,7 +2193,7 @@ export class TurnCoordinator implements ActiveTurnHandle {
       this.#yieldingToolBatch = false;
       this.#resetInactivityTimer();
       this.#maybeSettlePendingIdle();
-      this.#evaluateYield('tool_call');
+      this.#evaluateYield();
       return;
     }
 
@@ -1836,7 +2227,7 @@ export class TurnCoordinator implements ActiveTurnHandle {
         this.#yieldingToolBatch = false;
         this.#resetInactivityTimer();
         this.#maybeSettlePendingIdle();
-        this.#evaluateYield('tool_call');
+        this.#evaluateYield();
         return;
       }
 
@@ -1853,16 +2244,17 @@ export class TurnCoordinator implements ActiveTurnHandle {
   #findAndConsumeExpectedToolCall(
     name: string,
     canonicalArgs: string,
-  ): CortexToolCall | undefined {
+    allowNameFallback: boolean,
+  ): ExpectedToolCall | undefined {
     let matchIdx = this.#remainingExpectedToolCalls.findIndex(
       (expected) =>
-        expected.name === name &&
-        canonicalizeArgumentsJson(expected.argumentsJson) === canonicalArgs,
+        expected.call.name === name &&
+        canonicalizeArgumentsJson(expected.call.argumentsJson) === canonicalArgs,
     );
 
-    if (matchIdx === -1) {
+    if (matchIdx === -1 && allowNameFallback) {
       matchIdx = this.#remainingExpectedToolCalls.findIndex(
-        (expected) => expected.name === name,
+        (expected) => expected.call.name === name,
       );
     }
 
@@ -1874,17 +2266,24 @@ export class TurnCoordinator implements ActiveTurnHandle {
     return matched;
   }
 
-  #correlateToolCallId(name: string, canonicalArgs: string): string {
-    const matched = this.#findAndConsumeExpectedToolCall(name, canonicalArgs);
-    if (matched && matched.id && !this.#parkedCalls.has(matched.id)) {
-      return matched.id;
+  #resolveCorrelatedId(
+    matched: ExpectedToolCall | undefined,
+    claimedIds: ReadonlySet<string>,
+  ): string {
+    if (
+      matched &&
+      matched.call.id &&
+      !this.#parkedCalls.has(matched.call.id) &&
+      !claimedIds.has(matched.call.id)
+    ) {
+      return matched.call.id;
     }
 
     let fallbackId: string;
     do {
       this.#fallbackCallSeq += 1;
       fallbackId = `lgsvr_call_${this.#fallbackCallSeq}`;
-    } while (this.#parkedCalls.has(fallbackId));
+    } while (this.#parkedCalls.has(fallbackId) || claimedIds.has(fallbackId));
     return fallbackId;
   }
 

@@ -15,14 +15,14 @@ Host Harness
                     ├── src/turn-coordinator.ts (L2: StreamAgentStateUpdates + dual watermarks + batch parking)
                     ├── src/mcp-bridge.ts (L1: 127.0.0.1:0 Streamable HTTP/SSE per-cascade MCP bridge, server name "host")
                     ├── src/server-process.ts (L2: owner.lock + per-spawn --config_dir + GetAuthStatus readiness)
-                    │     └── src/doorstop.ts (L1: 19-mod C11 parity preflight & per-PID doorstop.log verification)
+                    │     └── src/doorstop.ts (L1: 20-mod C11 parity preflight & per-PID doorstop.log verification)
                     └── src/connect-client.ts (L1: node:http Connect-RPC unary JSON + 5-byte framed streaming)
                           └── src/types.ts (L0: domain types, wire DTOs, LgsvrError, redactSecrets, contracts)
 ```
 
 Core capabilities and invariants:
 - **Cascade RPC only**: Zero ACP stdio JSON-RPC, zero `agy -p` / `agy usage` CLI shelling, zero SQLite trajectory DB truncation, and zero log scraping.
-- **Doorstop-only production runtime**: Production execution requires `dbghelp.dll` and all 19 enabled `lgsvr-mods/*.json` (including `context-1m` for full 1M context retention alongside `no-builtin-tools`, `no-default-prompt`, `no-sonar-monitoring`, `no-checkpoint`, and truncation/timeout removal mods) next to `language_server.exe`. Missing/disabled mods, symlinks, or `AGY_DOORSTOP_DISABLE=1` fail closed.
+- **Doorstop-only production runtime**: Production execution requires `dbghelp.dll` and all 20 enabled `lgsvr-mods/*.json` (including `context-1m` for full 1M context retention alongside `no-builtin-tools`, `no-default-prompt`, `no-sonar-monitoring`, `parallel-mcp-tools`, `no-checkpoint`, and truncation/timeout removal mods) next to `language_server.exe`. Missing/disabled mods, symlinks, or `AGY_DOORSTOP_DISABLE=1` fail closed.
 - **Concurrent multi-session & subagent execution**: Supports up to 16 concurrent live sessions and parallel subagents on one shared `language_server.exe` (`globalThis` singleton across `/reload` and subagent lifecycles), routing dynamic mid-turn tool additions and schema updates through `<harness_tool_update>` and `call_tool` without blocking sibling turns.
 - **Durable trajectory recovery & multimodal replay**: Persists a 256-session LRU index in `<isolatedHome>/sessions.json`, verifies trajectories lazily across restarts via `GetCascadeTrajectorySteps`, supports native `RevertToCascadeStep` and `ForkConversation`, and replays up to 32 historical images (20 MiB cap) on fallback/delta turns.
 - **Loopback & secret hygiene**: Local Connect-RPC and MCP HTTP/SSE servers bind strictly to `127.0.0.1`. `--csrf_token` flags, CSRF headers, MCP bearer tokens, `ya29.*` tokens, OAuth query parameters, and JSON-quoted credential fields are redacted across errors and diagnostics.
@@ -44,7 +44,7 @@ Full technical specification: [`docs/specs/pi-agy-lgsvr-mva.md`](docs/specs/pi-a
    npm run build:doorstop
    ```
 
-2. Stage `language_server.exe`, `dbghelp.dll`, and all 19 `lgsvr-mods/*.json` into `vendor/lgsvr/` (auto-discovers the official installation when `--source` is omitted and verifies all 19 mods against the binary's Go pclntab and bytecode patterns):
+2. Stage `language_server.exe`, `dbghelp.dll`, and all 20 `lgsvr-mods/*.json` into `vendor/lgsvr/` (auto-discovers the official installation when `--source` is omitted and verifies all 20 mods against the binary's Go pclntab and bytecode patterns):
 
    ```bash
    npm run pin:lgsvr
@@ -60,10 +60,10 @@ Full technical specification: [`docs/specs/pi-agy-lgsvr-mva.md`](docs/specs/pi-a
 
 ## Configuration & Environment Variables
 
-- `PI_AGY_LGSVR_COMMAND`: Optional override path to a staged `language_server.exe` (defaults to `vendor/lgsvr/language_server.exe`). Its directory must contain non-symlink `dbghelp.dll` and all 19 enabled `lgsvr-mods/*.json`.
+- `PI_AGY_LGSVR_COMMAND`: Optional override path to a staged `language_server.exe` (defaults to `vendor/lgsvr/language_server.exe`). Its directory must contain non-symlink `dbghelp.dll` and all 20 enabled `lgsvr-mods/*.json`.
 - `PI_AGY_LGSVR_HOME`: Optional override path for the durable `--gemini_dir` directory holding trajectories, `sessions.json`, `model-catalog.json` (quota-free cold-start model catalog cache), `quota-display.json`, and `owner.lock` (defaults to `~/.cache/antigravity-lgsvr`). When a secondary concurrent host process contends on a live `owner.lock`, it falls back automatically to persistent numbered slots (`<home>/slots/slot-1..8`, migrating idle sibling trajectories on resume/fork while keeping `model-catalog.json` and `quota-display.json` anchored in `<home>`) before using an ephemeral `--gemini_dir`.
 - `PI_AGY_LGSVR_QUOTA_DISPLAY`: Optional override (`remaining` or `used`) for the quota display mode persisted in `quota-display.json`.
-- `AGY_DOORSTOP_LOG`: Managed automatically by `src/server-process.ts` (`AGY_DOORSTOP_LOG=1`) so post-launch preflight verifies incremental per-PID `[OK] <modName>` entries across all 19 mods in `lgsvr-mods/doorstop.log`.
+- `AGY_DOORSTOP_LOG`: Managed automatically by `src/server-process.ts` (`AGY_DOORSTOP_LOG=1`) so post-launch preflight verifies incremental per-PID `[OK] <modName>` entries across all 20 mods in `lgsvr-mods/doorstop.log`.
 - `AGY_DOORSTOP_DISABLE`: Setting `AGY_DOORSTOP_DISABLE=1` is rejected and fails closed (`doorstop_misconfigured`).
 
 ## Slash Commands (`/agy-lgsvr`)
@@ -85,7 +85,7 @@ All automated checks run **100% offline** against local fakes and ephemeral `127
 # TypeScript 7 strict type check (erasableSyntaxOnly + verbatimModuleSyntax)
 npm run check
 
-# C11 doorstop loader unit tests + 19-mod validation (MinGW-w64)
+# C11 doorstop loader unit tests + 20-mod validation (MinGW-w64)
 npm run test:doorstop
 
 # Full offline Connect-RPC, MCP, Runtime, Adapter, and Extension E2E test suite
