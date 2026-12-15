@@ -772,11 +772,15 @@ describe('L4 Pi 1.9.1 Adapter Unit & E2E Suite (100% offline)', () => {
     const env = await setupExtensionWithFake({
       scenarioHandler: async (ctx) => {
         const userText = (ctx.request.items ?? []).map((i) => i.text).join('\n');
-        assert.match(
-          userText,
-          /<system_instructions>\nYou are a helpful bot\.[\s\S]*<\/system_instructions>/,
-        );
+        assert.doesNotMatch(userText, /<\/?system_instructions>/i);
         assert.match(userText, /Hello world/);
+        const sections =
+          ctx.request.cascadeConfig?.plannerConfig?.promptSectionCustomizationConfig
+            ?.appendPromptSections;
+        assert.equal(sections?.length, 1);
+        assert.equal(sections[0].title, 'acp_system_prompt');
+        assert.match(sections[0].content, /^You are a helpful bot\./);
+        assert.match(sections[0].content, /\bcall_tool\b/);
 
         const userIdx = ctx.appendStep({
           type: 'CORTEX_STEP_TYPE_USER_INPUT',

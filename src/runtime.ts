@@ -122,7 +122,7 @@ const CONTINUE_PROMPT =
 const CALL_TOOL_ROUTING_INSTRUCTION = `If a tool listed in <harness_tool_update> is absent from your direct tool declarations or marked stale, invoke it via ${SYNTHETIC_CALL_TOOL_NAME} with {"name": "<tool_name>", "arguments": { ... }}. Entries inside the conversation_history block are past records only; never imitate their bracketed syntax—use ${SYNTHETIC_CALL_TOOL_NAME} for any new tool call.`;
 
 const BOUNDARY_TAG_RE =
-  /<(\/?(?:conversation_history|system_instructions|system_update|harness_tool_update|user_steer)\b)/gi;
+  /<(\/?(?:conversation_history|system_update|harness_tool_update|user_steer)\b)/gi;
 
 const HISTORY_PROSE_MARKER_RE =
   /^(?=\[(?:Prior action |Outcome of prior action |End of outcome |Tool calls:))/gm;
@@ -332,9 +332,16 @@ export function computeToolsDigest(tools: readonly PiToolDef[]): string {
   return sha256Hex(stableCanonicalJson(normalized));
 }
 
+function composeNativeSystemPrompt(systemPrompt: string): string {
+  const trimmed = systemPrompt.trim();
+  return trimmed.length > 0
+    ? `${trimmed}\n\n${CALL_TOOL_ROUTING_INSTRUCTION}`
+    : CALL_TOOL_ROUTING_INSTRUCTION;
+}
+
 /**
- * Escapes L3 Cascade XML boundary tags (`<conversation_history>`, `<system_instructions>`,
- * `<system_update>`, `<harness_tool_update>`, `<user_steer>`) case-insensitively (`<` -> `&lt;`).
+ * Escapes L3 Cascade XML boundary tags (`<conversation_history>`, `<system_update>`,
+ * `<harness_tool_update>`, `<user_steer>`) case-insensitively (`<` -> `&lt;`).
  */
 export function escapeHarnessBoundaryTags(text: string): string {
   return text.replace(BOUNDARY_TAG_RE, '&lt;$1');
@@ -635,7 +642,8 @@ function computePrefixKeys(params: {
 }): string[] {
   const entry0 = sha256Hex(
     stableCanonicalJson({
-      systemPrompt: params.systemPrompt,
+      promptChannel: 'append_prompt_sections',
+      systemPrompt: composeNativeSystemPrompt(params.systemPrompt),
     }),
   );
   const keys: string[] = [entry0];
@@ -865,8 +873,6 @@ function formatTrailingUsers(trailingUsers: readonly NormalizedUserMessage[]): {
 }
 
 function buildOutgoingTurnPayload(params: {
-  includeSystemInstructions: boolean;
-  systemPrompt: string;
   toolDeltaText: string;
   deltaMessages: readonly NormalizedMessage[];
   resolvedModel: CatalogModel;
@@ -884,15 +890,6 @@ function buildOutgoingTurnPayload(params: {
   }
 
   const chunks: string[] = [];
-
-  if (params.includeSystemInstructions) {
-    const trimmedSys = params.systemPrompt.trim();
-    const sysBody =
-      trimmedSys.length > 0
-        ? `${escapeHarnessBoundaryTags(params.systemPrompt)}\n\n${CALL_TOOL_ROUTING_INSTRUCTION}`
-        : CALL_TOOL_ROUTING_INSTRUCTION;
-    chunks.push(`<system_instructions>\n${sysBody}\n</system_instructions>`);
-  }
 
   if (params.toolDeltaText.length > 0) {
     chunks.push(
@@ -1722,6 +1719,7 @@ export class LgsvrRuntime {
           ? this.#sessions.get(sessionKey)
           : undefined;
 
+      const nativeSystemPrompt = composeNativeSystemPrompt(request.systemPrompt);
       let incomingPrefixKeys: string[];
       let step1HandedOff = false;
       try {
@@ -1839,6 +1837,7 @@ export class LgsvrRuntime {
                   turnResetEpoch,
                   incomingPrefixKeys,
                   resolvedModelEnum: step1ModelEnum,
+                  nativeSystemPrompt,
                   signal: request.signal,
                   saveResidentIfCurrent,
                   state: drainState,
@@ -1998,8 +1997,6 @@ export class LgsvrRuntime {
             const deltaMessages = request.messages.slice(latestAnchor.prefixKeys.length - 1);
             const toolDelta = consumeToolDelta(currentSession, clonedTools);
             payload = buildOutgoingTurnPayload({
-              includeSystemInstructions: false,
-              systemPrompt: request.systemPrompt,
               toolDeltaText: toolDelta.deltaText,
               deltaMessages,
               resolvedModel,
@@ -2031,8 +2028,6 @@ export class LgsvrRuntime {
             const anchorBaseline = buildAnchorToolBaseline(currentSession, match.anchor);
             const toolDelta = consumeToolDelta(anchorBaseline, clonedTools);
             const candidatePayload = buildOutgoingTurnPayload({
-              includeSystemInstructions: false,
-              systemPrompt: request.systemPrompt,
               toolDeltaText: toolDelta.deltaText,
               deltaMessages,
               resolvedModel,
@@ -2111,8 +2106,6 @@ export class LgsvrRuntime {
             );
             const toolDelta = consumeToolDelta(anchorBaseline, clonedTools);
             const candidatePayload = buildOutgoingTurnPayload({
-              includeSystemInstructions: false,
-              systemPrompt: request.systemPrompt,
               toolDeltaText: toolDelta.deltaText,
               deltaMessages,
               resolvedModel,
@@ -2283,8 +2276,6 @@ export class LgsvrRuntime {
           };
           const toolDelta = consumeToolDelta(initialToolState, clonedTools);
           const freshPayload = buildOutgoingTurnPayload({
-            includeSystemInstructions: true,
-            systemPrompt: request.systemPrompt,
             toolDeltaText: toolDelta.deltaText,
             deltaMessages: request.messages,
             resolvedModel,
@@ -2434,6 +2425,7 @@ export class LgsvrRuntime {
             items: [{ text: payload.text }],
             ...(payload.media.length > 0 ? { media: payload.media } : {}),
             modelEnum: resolvedModelEnum,
+            systemPrompt: nativeSystemPrompt,
             signal: request.signal,
           }),
           isPersistent,
@@ -2441,6 +2433,7 @@ export class LgsvrRuntime {
           turnResetEpoch,
           incomingPrefixKeys,
           resolvedModelEnum,
+          nativeSystemPrompt,
           signal: request.signal,
           saveResidentIfCurrent,
           state: drainState as {
@@ -4703,6 +4696,7 @@ export class LgsvrRuntime {
     turnResetEpoch: number;
     incomingPrefixKeys: readonly string[];
     resolvedModelEnum: string;
+    nativeSystemPrompt: string;
     signal?: AbortSignal;
     saveResidentIfCurrent: (session: CascadeSession) => void;
     state: {
@@ -4720,6 +4714,7 @@ export class LgsvrRuntime {
       turnResetEpoch,
       incomingPrefixKeys,
       resolvedModelEnum,
+      nativeSystemPrompt,
       signal,
       saveResidentIfCurrent,
       state,
@@ -4879,6 +4874,7 @@ export class LgsvrRuntime {
       currentStream = continuationTurn.start({
         items: [{ text: CONTINUE_PROMPT }],
         modelEnum: resolvedModelEnum,
+        systemPrompt: nativeSystemPrompt,
         signal,
       });
     }
