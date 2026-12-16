@@ -8919,4 +8919,330 @@ int main(void) {
       rmSync(isolatedHome, { recursive: true, force: true });
     }
   });
+
+  it('Frozen-Fix 1: mid-verification server exit does not wipe valid persisted sessions or owned branches', async () => {
+    const isolatedHome = makeTempDir('pi-agy-frozen-fix1-');
+    const sharedStore = createTrajectoryStore();
+    let proxySrv = null;
+
+    try {
+      let crashOnNextGetSteps = false;
+      const fakes = [];
+
+      const runtime = new LgsvrRuntime(
+        { isolatedHome, microSettleMs: 15, sseKeepaliveMs: 5_000 },
+        {
+          async startServer(mcpUrl, mcpToken) {
+            const fake = await createFakeLgsvr({
+              mcpUrl,
+              mcpToken,
+              trajectoryStore: sharedStore,
+            });
+            fakes.push(fake);
+            const upUrl = new URL(fake.baseUrl);
+
+            const srv = createHttpServer(async (req, res) => {
+              if (
+                crashOnNextGetSteps &&
+                (req.url ?? '').endsWith('/GetCascadeTrajectorySteps')
+              ) {
+                crashOnNextGetSteps = false;
+                await fake.simulateExit(1, null);
+                res.writeHead(500, { 'content-type': 'application/json' });
+                res.end(JSON.stringify({ code: 'unavailable', message: 'server exited mid-verification' }));
+                return;
+              }
+
+              const proxyReq = httpRequest(
+                {
+                  hostname: upUrl.hostname,
+                  port: Number(upUrl.port),
+                  path: req.url,
+                  method: req.method,
+                  headers: req.headers,
+                },
+                (upRes) => {
+                  res.writeHead(upRes.statusCode ?? 500, upRes.headers);
+                  upRes.pipe(res);
+                },
+              );
+              proxyReq.on('error', () => {
+                if (!res.headersSent) {
+                  res.writeHead(502);
+                }
+                res.end();
+              });
+              req.pipe(proxyReq);
+            });
+
+            await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+            if (proxySrv) {
+              await new Promise((r) => proxySrv.close(() => r()));
+            }
+            proxySrv = srv;
+            const baseHandle = fake.toServerHandle({ persistentHomeDir: isolatedHome });
+            return {
+              ...baseHandle,
+              baseUrl: `http://127.0.0.1:${srv.address().port}`,
+              async dispose() {
+                await new Promise((r) => srv.close(() => r()));
+                proxySrv = null;
+                await baseHandle.dispose();
+              },
+            };
+          },
+        },
+      );
+
+      try {
+        await runtime.listModels();
+        const fake1 = fakes[0];
+
+        // 1. Complete Turn 1 on cidA
+        fake1.enqueueScenario({ text: ['A1'] });
+        await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-verify-crash',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-ff1',
+            tools: [],
+            messages: [userMsg('U1')],
+          }),
+        );
+        const cidA = runtime
+          .getStatus()
+          .sessions.find((s) => s.sessionId === 'sess-verify-crash').cascadeId;
+
+        // 2. Root jump -> completes Turn 1 on cidB, archiving cidA as branch:cidA
+        fake1.enqueueScenario({ text: ['B1'] });
+        await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-verify-crash',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-ff1',
+            tools: [],
+            messages: [userMsg('Root B1')],
+          }),
+        );
+        const cidB = runtime
+          .getStatus()
+          .sessions.find((s) => s.sessionId === 'sess-verify-crash').cascadeId;
+        assert.notEqual(cidB, cidA);
+
+        const readDiskSessions = () =>
+          JSON.parse(readFileSync(join(isolatedHome, 'sessions.json'), 'utf8')).sessions;
+        assert.ok(readDiskSessions().some((s) => s.sessionId === 'sess-verify-crash' && s.cascadeId === cidB));
+        assert.ok(readDiskSessions().some((s) => s.sessionId === `branch:${cidA}` && s.cascadeId === cidA));
+
+        // 3. Server 1 exits -> sessions become unverified; start Server 2
+        await fake1.simulateExit(1, null);
+        await runtime.listModels();
+
+        // 4. Mid-#verifySessionTrajectory crash on Server 2
+        crashOnNextGetSteps = true;
+        await assert.rejects(
+          collectTurn(
+            runtime.runTurn({
+              sessionId: 'sess-verify-crash',
+              ephemeral: false,
+              modelId: 'gemini-3-flash',
+              systemPrompt: 'sys-ff1',
+              tools: [],
+              messages: [userMsg('Root B1'), assistantMsg('B1'), userMsg('B2')],
+            }),
+          ),
+        );
+
+        // Persisted active session AND owned branch must survive intact on disk!
+        const diskAfterDirectCrash = readDiskSessions();
+        assert.ok(
+          diskAfterDirectCrash.some((s) => s.sessionId === 'sess-verify-crash' && s.cascadeId === cidB),
+          'active persisted session must not be wiped on mid-#verifySessionTrajectory server exit',
+        );
+        assert.ok(
+          diskAfterDirectCrash.some((s) => s.sessionId === `branch:${cidA}` && s.cascadeId === cidA),
+          'owned archived branch must not be wiped on mid-#verifySessionTrajectory server exit',
+        );
+
+        // 5. Mid-#findVerifiedForkCandidates crash on Server 3 (peer session searching for fork candidate branch:cidA)
+        await runtime.listModels();
+        crashOnNextGetSteps = true;
+        await assert.rejects(
+          collectTurn(
+            runtime.runTurn({
+              sessionId: 'sess-fork-peer',
+              ephemeral: false,
+              modelId: 'gemini-3-flash',
+              systemPrompt: 'sys-ff1',
+              tools: [],
+              messages: [userMsg('U1'), assistantMsg('A1'), userMsg('U2-fork')],
+            }),
+          ),
+        );
+
+        const diskAfterForkCrash = readDiskSessions();
+        assert.ok(
+          diskAfterForkCrash.some((s) => s.sessionId === 'sess-verify-crash' && s.cascadeId === cidB),
+          'active persisted session must survive mid-#findVerifiedForkCandidates server exit',
+        );
+        assert.ok(
+          diskAfterForkCrash.some((s) => s.sessionId === `branch:${cidA}` && s.cascadeId === cidA),
+          'owned archived branch must not be wiped on mid-#findVerifiedForkCandidates server exit',
+        );
+
+        // 6. Respawn Server 4 and verify cidB still resumes cleanly via Step 3 without StartCascade!
+        await runtime.listModels();
+        const fake4 = fakes[fakes.length - 1];
+        fake4.enqueueScenarioForCascade(cidB, { text: ['B2 survived'] });
+        const resumed = await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-verify-crash',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-ff1',
+            tools: [],
+            messages: [userMsg('Root B1'), assistantMsg('B1'), userMsg('B2')],
+          }),
+        );
+        assert.equal(resumed.text, 'B2 survived');
+        assert.equal(
+          fake4.rpcLog.filter((r) => r.method === 'StartCascade').length,
+          0,
+          'surviving persisted session should resume directly without StartCascade',
+        );
+        assert.ok(
+          readDiskSessions().some((s) => s.sessionId === `branch:${cidA}` && s.cascadeId === cidA),
+          'owned archived branch must still exist after clean restart',
+        );
+      } finally {
+        await runtime.dispose();
+        if (proxySrv) {
+          await new Promise((r) => proxySrv.close(() => r()));
+        }
+      }
+    } finally {
+      rmSync(isolatedHome, { recursive: true, force: true });
+    }
+  });
+
+  it('Frozen-Fix 2: Step 3a retires and deletes 0-anchor superseded currentSession cascade when adopting owned branch', async () => {
+    const isolatedHome = makeTempDir('pi-agy-frozen-fix2-');
+    const sharedStore = createTrajectoryStore();
+    try {
+      const { runtime, fakes } = createTestRuntime(
+        { isolatedHome },
+        { trajectoryStore: sharedStore, persistentHomeDir: isolatedHome },
+      );
+      try {
+        await runtime.listModels();
+        const fake = fakes[0];
+
+        // 1. Complete Turn 1 on cidA (1 committed anchor)
+        fake.enqueueScenario({ text: ['A1'] });
+        const r1 = await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-step3a-zero-anchor',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-ff2',
+            tools: [],
+            messages: [userMsg('U1')],
+          }),
+        );
+        assert.equal(r1.text, 'A1');
+        const cidA = runtime
+          .getStatus()
+          .sessions.find((s) => s.sessionId === 'sess-step3a-zero-anchor').cascadeId;
+
+        // 2. /tree root jump starts cidB (archives cidA as branch:cidA), then fails Turn 1 before committing any anchor
+        fake.enqueueScenario({ errorStep: { message: 'upstream 503', code: 'UNAVAILABLE' } });
+        const failedB = await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-step3a-zero-anchor',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-ff2',
+            tools: [],
+            messages: [userMsg('Root B1')],
+          }),
+        );
+        assert.equal(failedB.errorEvent?.code, 'unavailable');
+        const cidB = runtime
+          .getStatus()
+          .sessions.find((s) => s.sessionId === 'sess-step3a-zero-anchor').cascadeId;
+        assert.notEqual(cidB, cidA);
+
+        const diskBeforeBack = JSON.parse(
+          readFileSync(join(isolatedHome, 'sessions.json'), 'utf8'),
+        ).sessions;
+        assert.ok(
+          diskBeforeBack.some(
+            (s) =>
+              s.sessionId === `branch:${cidA}` &&
+              s.cascadeId === cidA &&
+              s.ownerSessionId === 'sess-step3a-zero-anchor',
+          ),
+          'cidA must be archived as an owned branch after root jump',
+        );
+        const activeBEntry = diskBeforeBack.find((s) => s.sessionId === 'sess-step3a-zero-anchor');
+        assert.equal(activeBEntry.cascadeId, cidB);
+        assert.equal(activeBEntry.turnAnchors.length, 0, 'cidB must have 0 committed anchors');
+
+        // 3. /tree back to cidA -> Step 3a adopts branch:cidA and deletes orphaned 0-anchor cidB
+        const rpcsBeforeReturn = fake.rpcLog.length;
+        fake.enqueueScenarioForCascade(cidA, { text: ['A2 back on branch'] });
+        const r3 = await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-step3a-zero-anchor',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-ff2',
+            tools: [],
+            messages: [userMsg('U1'), assistantMsg('A1'), userMsg('U2-back')],
+          }),
+        );
+        assert.equal(r3.text, 'A2 back on branch');
+        assert.equal(
+          runtime.getStatus().sessions.find((s) => s.sessionId === 'sess-step3a-zero-anchor').cascadeId,
+          cidA,
+        );
+
+        // Allow fire-and-forget DeleteCascadeTrajectory microtask/HTTP roundtrip to settle
+        await new Promise((r) => setTimeout(r, 50));
+
+        const returnRpcs = fake.rpcLog.slice(rpcsBeforeReturn);
+        assert.equal(
+          returnRpcs.filter((r) => r.method === 'StartCascade').length,
+          0,
+          'Step 3a must adopt branch:cidA without StartCascade',
+        );
+        assert.equal(
+          returnRpcs.filter((r) => r.method === 'ForkConversation').length,
+          0,
+          'Step 3a must adopt branch:cidA without ForkConversation',
+        );
+        assert.ok(
+          returnRpcs.some(
+            (r) => r.method === 'DeleteCascadeTrajectory' && r.body.cascadeId === cidB,
+          ),
+          'Step 3a must call DeleteCascadeTrajectory on orphaned 0-anchor cidB',
+        );
+
+        const diskAfterReturn = JSON.parse(
+          readFileSync(join(isolatedHome, 'sessions.json'), 'utf8'),
+        ).sessions;
+        assert.equal(
+          diskAfterReturn.some((s) => s.cascadeId === cidB),
+          false,
+          '0-anchor cidB must not remain tracked or archived in sessions.json',
+        );
+      } finally {
+        await runtime.dispose();
+      }
+    } finally {
+      rmSync(isolatedHome, { recursive: true, force: true });
+    }
+  });
 });

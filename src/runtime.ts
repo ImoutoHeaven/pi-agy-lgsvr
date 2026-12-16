@@ -2308,6 +2308,7 @@ export class LgsvrRuntime {
           const verifiedOk = await this.#verifySessionTrajectory(
             host,
             currentSession,
+            runHostGeneration,
             request.signal,
             turnResetEpoch,
           );
@@ -2331,6 +2332,7 @@ export class LgsvrRuntime {
             sessionKey!,
             incomingPrefixKeys,
             turnResetEpoch,
+            runHostGeneration,
             request.signal,
           );
         }
@@ -2510,15 +2512,11 @@ export class LgsvrRuntime {
               }
             }
 
-            if (
-              currentSession !== undefined &&
-              currentSession.verified &&
-              currentSession.cascadeId.length > 0 &&
-              currentSession.turnAnchors.length > 0 &&
-              currentSession.cascadeId !== snapshot.cascadeId
-            ) {
-              this.#archiveSessionToBranch(currentSession, sessionKey);
-            }
+            const supersededCascadeId = this.#retireSupersededSession(
+              currentSession,
+              sessionKey,
+              snapshot.cascadeId,
+            );
             this.#persistedSessions.delete(branchKey);
             this.#verifiedPersistedCascades.delete(
               verifiedCascadeKey(branchKey, snapshot.cascadeId),
@@ -2529,6 +2527,14 @@ export class LgsvrRuntime {
             this.#sessions.set(sessionKey, snapshot);
             currentSession = snapshot;
             this.#syncResidentToPersistedAndSave(snapshot);
+            if (
+              supersededCascadeId !== null &&
+              !this.#isCascadeTrackedLocally(supersededCascadeId)
+            ) {
+              void host.client
+                .deleteCascadeTrajectory({ cascadeId: supersededCascadeId })
+                .catch(reportDeleteFailure);
+            }
             break;
           }
         }
@@ -2824,6 +2830,7 @@ export class LgsvrRuntime {
             host,
             sessionKey!,
             incomingPrefixKeys,
+            runHostGeneration,
             request.signal,
             turnResetEpoch,
           );
@@ -2850,6 +2857,7 @@ export class LgsvrRuntime {
               host,
               incomingPrefixKeys,
               turnResetEpoch,
+              runHostGeneration,
               request.signal,
               tryForkFromVerifiedCandidate,
             );
@@ -2863,6 +2871,7 @@ export class LgsvrRuntime {
                 host,
                 sessionKey!,
                 incomingPrefixKeys,
+                runHostGeneration,
                 request.signal,
                 turnResetEpoch,
               );
@@ -4222,6 +4231,7 @@ export class LgsvrRuntime {
     sessionKey: string,
     incomingPrefixKeys: readonly string[],
     turnResetEpoch: number,
+    expectedHostGeneration: number,
     signal?: AbortSignal,
   ): Promise<CascadeSession | undefined> {
     const slotDirs = this.#canRunCrossSlotMigration(host.serverHandle);
@@ -4384,6 +4394,7 @@ export class LgsvrRuntime {
     const verifiedOk = await this.#verifySessionTrajectory(
       host,
       migrated,
+      expectedHostGeneration,
       signal,
       turnResetEpoch,
     );
@@ -4403,6 +4414,7 @@ export class LgsvrRuntime {
     host: StartedHost,
     incomingPrefixKeys: readonly string[],
     turnResetEpoch: number,
+    expectedHostGeneration: number,
     signal: AbortSignal | undefined,
     tryForkFromVerifiedCandidate: (candidate: {
       sourceSession: CascadeSession;
@@ -4613,9 +4625,17 @@ export class LgsvrRuntime {
       );
       let verifiedSource = peerSnapshot;
       if (!verifiedSource.verified) {
+        if (this.#disposed || this.#hostGeneration !== expectedHostGeneration) {
+          return false;
+        }
         const res = await this.#computeTrajectoryVerification(host, verifiedSource, signal);
-        if (!isEpochCurrent() || signal?.aborted) {
-          break;
+        if (
+          this.#disposed ||
+          this.#hostGeneration !== expectedHostGeneration ||
+          !isEpochCurrent() ||
+          signal?.aborted
+        ) {
+          return false;
         }
         const currentResident = this.#sessions.get(peerId);
         const currentPersisted = this.#persistedSessions.get(peerId);
@@ -4625,6 +4645,8 @@ export class LgsvrRuntime {
           currentPersisted?.ownerSessionId,
         );
         const canWriteBack =
+          !this.#disposed &&
+          this.#hostGeneration === expectedHostGeneration &&
           isEpochCurrent() &&
           wasIdleBefore &&
           stillIdle &&
@@ -5049,10 +5071,17 @@ export class LgsvrRuntime {
   async #verifySessionTrajectory(
     host: StartedHost,
     session: CascadeSession,
+    expectedHostGeneration: number,
     signal?: AbortSignal,
     expectedEpoch?: number,
   ): Promise<boolean> {
+    if (this.#disposed || this.#hostGeneration !== expectedHostGeneration) {
+      return false;
+    }
     const res = await this.#computeTrajectoryVerification(host, session, signal);
+    if (this.#disposed || this.#hostGeneration !== expectedHostGeneration) {
+      return false;
+    }
     const epochCurrent = expectedEpoch === undefined || this.#resetEpoch === expectedEpoch;
     if (!res.ok) {
       session.cascadeId = '';
@@ -5164,10 +5193,15 @@ export class LgsvrRuntime {
     host: StartedHost,
     targetSessionKey: string,
     incomingPrefixKeys: readonly string[],
+    expectedHostGeneration: number,
     signal?: AbortSignal,
     expectedEpoch?: number,
   ): Promise<Array<{ sourceSession: CascadeSession; anchor: TurnAnchor; index: number }>> {
-    if (expectedEpoch !== undefined && this.#resetEpoch !== expectedEpoch) {
+    if (
+      this.#disposed ||
+      this.#hostGeneration !== expectedHostGeneration ||
+      (expectedEpoch !== undefined && this.#resetEpoch !== expectedEpoch)
+    ) {
       return [];
     }
     this.#ensurePersistedLoaded();
@@ -5258,9 +5292,15 @@ export class LgsvrRuntime {
     }> = [];
 
     for (const candidate of candidates) {
+      if (this.#disposed || this.#hostGeneration !== expectedHostGeneration) {
+        break;
+      }
       let verifiedSource = candidate.snapshot;
       if (!verifiedSource.verified) {
         const res = await this.#computeTrajectoryVerification(host, verifiedSource, signal);
+        if (this.#disposed || this.#hostGeneration !== expectedHostGeneration) {
+          break;
+        }
         const currentResident = this.#sessions.get(candidate.peerId);
         const currentPersisted = this.#persistedSessions.get(candidate.peerId);
         const epochStillCurrent =
@@ -5275,6 +5315,8 @@ export class LgsvrRuntime {
                 currentPersisted?.ownerSessionId,
               );
         const canWriteBack =
+          !this.#disposed &&
+          this.#hostGeneration === expectedHostGeneration &&
           epochStillCurrent &&
           candidate.wasIdleBefore &&
           stillIdle &&
