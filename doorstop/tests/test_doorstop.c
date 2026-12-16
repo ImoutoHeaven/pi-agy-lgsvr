@@ -540,6 +540,7 @@ static void test_parse_curated_mods_dir(const char *dir_utf8) {
     assert(buf && spec);
 
     int count = 0;
+    bool saw_allow_midturn_fork = false;
     bool saw_context_1m = false;
     bool saw_no_sonar_monitoring = false;
     bool saw_no_tool_output_truncation = false;
@@ -567,7 +568,10 @@ static void test_parse_curated_mods_dir(const char *dir_utf8) {
         }
         assert(spec->enabled);
         assert(spec->patch_count > 0 && spec->patch_count <= MOD_MAX_PATCHES);
-        if (strcmp(spec->name, "context-1m") == 0) {
+        if (strcmp(spec->name, "allow-midturn-fork") == 0) {
+            assert(spec->patch_count == 1);
+            saw_allow_midturn_fork = true;
+        } else if (strcmp(spec->name, "context-1m") == 0) {
             assert(spec->patch_count == 3);
             saw_context_1m = true;
         } else if (strcmp(spec->name, "no-sonar-monitoring") == 0) {
@@ -587,11 +591,12 @@ static void test_parse_curated_mods_dir(const char *dir_utf8) {
     HeapFree(GetProcessHeap(), 0, spec);
     HeapFree(GetProcessHeap(), 0, buf);
 
+    assert(saw_allow_midturn_fork);
     assert(saw_context_1m);
     assert(saw_no_sonar_monitoring);
     assert(saw_no_tool_output_truncation);
     assert(saw_parallel_mcp_tools);
-    assert(count == 20);
+    assert(count == 21);
     printf("[PASS] test_parse_curated_mods_dir (%d mods parsed by C11 mod_parse_json)\n", count);
 }
 

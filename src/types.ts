@@ -142,10 +142,11 @@ export function getEnvCaseInsensitive(env: NodeJS.ProcessEnv, key: string): stri
 }
 
 // ---------------------------------------------------------------------------
-// Required Doorstop Mods (20 Cascade-Engine Mods, Spec §3.3)
+// Required Doorstop Mods (21 Cascade-Engine Mods, Spec §3.3)
 // ---------------------------------------------------------------------------
 
 export const REQUIRED_MOD_NAMES = [
+  'allow-midturn-fork',
   'context-1m',
   'no-builtin-tools',
   'no-checkpoint',
@@ -675,6 +676,9 @@ export interface ActiveTurnHandle {
   readonly parkedCallCount: number;
   readonly parkedCallIds: readonly string[];
   readonly resumedParkedCallsInCurrentPhase: boolean;
+  readonly activePlannerStepIndex: number;
+  readonly phaseMetaWatermark: number;
+  readonly settledDeltaSteps: readonly CortexStep[] | undefined;
   expectedPreToolPrefixKeys: string[];
   handleToolCall: McpToolCallHandler;
   noteShortCircuitedToolCall(rawName: string, rawArgs: Record<string, unknown>): void;

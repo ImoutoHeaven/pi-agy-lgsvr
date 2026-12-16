@@ -714,6 +714,7 @@ export class TurnCoordinator implements ActiveTurnHandle {
   #consumedThroughStepIndex: number;
   readonly #stepUsageByIndex = new Map<number, CortexStepUsage>();
   readonly #emittedUsageStepIndices = new Set<number>();
+  #settledDeltaSteps: readonly CortexStep[] | undefined = undefined;
   #yieldingToolBatch = false;
   #enqueuingMidTurnMessages = false;
 
@@ -796,6 +797,18 @@ export class TurnCoordinator implements ActiveTurnHandle {
 
   get resumedParkedCallsInCurrentPhase(): boolean {
     return this.#resumedParkedCallsInCurrentPhase;
+  }
+
+  get activePlannerStepIndex(): number {
+    return this.#activePlannerStepIndex;
+  }
+
+  get phaseMetaWatermark(): number {
+    return this.#phaseMetaWatermark;
+  }
+
+  get settledDeltaSteps(): readonly CortexStep[] | undefined {
+    return this.#settledDeltaSteps;
   }
 
   readonly handleToolCall: McpToolCallHandler = (
@@ -2608,6 +2621,7 @@ export class TurnCoordinator implements ActiveTurnHandle {
         stepsWithIndices,
       });
 
+      this.#settledDeltaSteps = newSteps;
       this.#terminated = true;
       this.#clearInactivityTimer();
       this.#abortStreamSync();

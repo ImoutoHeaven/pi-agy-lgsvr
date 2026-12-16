@@ -133,9 +133,10 @@ function buildAllOkLines(pid) {
   );
 }
 
-test('REQUIRED_MOD_NAMES has all 20 mods in lexicographical order including context-1m, no-default-prompt, no-sonar-monitoring, and parallel-mcp-tools', () => {
-  assert.equal(REQUIRED_MOD_NAMES.length, 20);
-  assert.equal(REQUIRED_MOD_NAMES[0], 'context-1m');
+test('REQUIRED_MOD_NAMES has all 21 mods in lexicographical order including allow-midturn-fork, context-1m, no-default-prompt, no-sonar-monitoring, and parallel-mcp-tools', () => {
+  assert.equal(REQUIRED_MOD_NAMES.length, 21);
+  assert.equal(REQUIRED_MOD_NAMES[0], 'allow-midturn-fork');
+  assert.ok(REQUIRED_MOD_NAMES.includes('context-1m'));
   assert.ok(REQUIRED_MOD_NAMES.includes('no-default-prompt'));
   assert.ok(REQUIRED_MOD_NAMES.includes('no-sonar-monitoring'));
   assert.ok(REQUIRED_MOD_NAMES.includes('parallel-mcp-tools'));
@@ -143,7 +144,7 @@ test('REQUIRED_MOD_NAMES has all 20 mods in lexicographical order including cont
   assert.deepEqual([...REQUIRED_MOD_NAMES], sorted);
 });
 
-test('preflight passes on valid 20-mod staged layout and returns logStartOffset', () => {
+test('preflight passes on valid 21-mod staged layout and returns logStartOffset', () => {
   const stage = createValidStage();
   try {
     const res1 = assertDoorstopPreflight(stage.binDir, {});
@@ -163,9 +164,10 @@ test('preflight passes on valid 20-mod staged layout and returns logStartOffset'
   }
 });
 
-test('assertDoorstopModsDir validates all 20 real repo lgsvr-mods with exactSet: true and rejects extra .json only when exactSet is true', () => {
+test('assertDoorstopModsDir validates all 21 real repo lgsvr-mods with exactSet: true and rejects extra .json only when exactSet is true', () => {
   const realModFiles = assertDoorstopModsDir(join(REPO_ROOT, 'lgsvr-mods'), { exactSet: true });
   assert.equal(Object.keys(realModFiles).length, REQUIRED_MOD_NAMES.length);
+  assert.ok(realModFiles['allow-midturn-fork']);
   assert.ok(realModFiles['no-default-prompt']);
   assert.ok(realModFiles['no-sonar-monitoring']);
   assert.ok(realModFiles['parallel-mcp-tools']);
@@ -493,7 +495,7 @@ test('assertDoorstopModsDir enforces full C11 mod_loader.c schema, hex, wildcard
 test('assertDoorstopModsDir enforces dllmain.c MAX_MOD_FILES (128) total .json cap even when exactSet is omitted', () => {
   const stage = createValidStage();
   try {
-    // 20 required + 108 extra = 128 total .json files -> accepted when exactSet is omitted
+    // 21 required + 107 extra = 128 total .json files -> accepted when exactSet is omitted
     const maxExtra = 128 - REQUIRED_MOD_NAMES.length;
     for (let i = 0; i < maxExtra; i++) {
       const extraName = `extra-mod-${i}`;
@@ -691,7 +693,7 @@ test('preflight rejects missing/symlink lgsvr-mods, missing/disabled/invalid/sym
     }
   }
 
-  // Real 20 mods directory copy passes full preflight
+  // Real 21 mods directory copy passes full preflight
   {
     const root = mkdtempSync(join(REAL_TMP, 'pi-agy-lgsvr-real-mods-'));
     try {
@@ -777,7 +779,7 @@ test('symlink doorstop.log is rejected in both preflight and post-launch verific
   }
 });
 
-test('assertDoorstopLogApplied enforces incremental offset, PID filtering, and all 20 mods', () => {
+test('assertDoorstopLogApplied enforces incremental offset, PID filtering, and all 21 mods', () => {
   const stage = createValidStage();
   try {
     const logPath = join(stage.modsDir, 'doorstop.log');
@@ -798,7 +800,7 @@ test('assertDoorstopLogApplied enforces incremental offset, PID filtering, and a
       /no incremental entries/,
     );
 
-    // 2. Only 18 mods logged (missing context-1m) -> fail-closed
+    // 2. Only 20 of 21 mods logged (missing context-1m) -> fail-closed
     const missingContext1m =
       REQUIRED_MOD_NAMES.filter((name) => name !== 'context-1m')
         .map((name) => `[pid=${currentPid}] [OK] ${name} (1 patch applied, first=0x1000)`)

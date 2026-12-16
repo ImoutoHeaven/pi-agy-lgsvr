@@ -5960,4 +5960,394 @@ describe('TurnCoordinator (L2)', () => {
     assert.ok(Date.now() - t0 < 1_000, 'external CANCELING -> IDLE after new steps must not hang until inactivityTimeoutMs');
     assert.equal(events.some((e) => e.type === 'done'), true);
   });
+
+  it('exposes activePlannerStepIndex, phaseMetaWatermark, and settledDeltaSteps on single-round turns without changing TurnEvent done shape', async () => {
+    const historicalSteps = [
+      { type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE' },
+      {
+        type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+        status: 'CORTEX_STEP_STATUS_DONE',
+        plannerResponse: { response: 'prior reply' },
+      },
+    ];
+    const deltaSteps = [
+      { type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE' },
+      {
+        type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+        status: 'CORTEX_STEP_STATUS_DONE',
+        plannerResponse: { response: 'single round answer', stopReason: 'STOP_REASON_STOP_PATTERN' },
+      },
+    ];
+    const stub = createStubClient({
+      steps: [...historicalSteps, ...deltaSteps],
+      async getCascadeTrajectoryGeneratorMetadata() {
+        return {
+          generatorMetadata: [
+            { chatModel: { usage: { inputTokens: 10, outputTokens: 5 } } },
+            { chatModel: { usage: { inputTokens: 50, outputTokens: 12 } } },
+          ],
+        };
+      },
+    });
+
+    const coordinator = new TurnCoordinator({
+      client: stub.client,
+      cascadeId: 'cas-single-contract',
+      baselineStepCount: 2,
+      baselineMetaCount: 1,
+    });
+
+    // Pre-start defaults
+    assert.equal(coordinator.activePlannerStepIndex, -1);
+    assert.equal(coordinator.phaseMetaWatermark, 1);
+    assert.equal(coordinator.settledDeltaSteps, undefined);
+
+    const eventsPromise = collectEvents(
+      coordinator.start({
+        items: [{ text: 'hello' }],
+        modelEnum: 'MODEL_M18',
+      }),
+    );
+    await stub.streamStarted;
+    stub.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: {
+            indices: [2, 3],
+            steps: deltaSteps,
+          },
+        },
+      },
+    });
+    stub.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_IDLE' } });
+
+    const events = await eventsPromise;
+    const done = events.find((e) => e.type === 'done');
+    assert.ok(done);
+    assert.deepEqual(Object.keys(done).sort(), [
+      'finalMetaCount',
+      'finalStepCount',
+      'stopReason',
+      'type',
+      'usage',
+    ]);
+    assert.equal(done.finalStepCount, 4);
+    assert.equal(done.finalMetaCount, 2);
+
+    assert.equal(coordinator.activePlannerStepIndex, 3);
+    assert.equal(coordinator.phaseMetaWatermark, 2);
+    assert.deepEqual(coordinator.settledDeltaSteps, deltaSteps);
+    assert.equal(stub.stepRequests.length, 1);
+  });
+
+  it('tracks activePlannerStepIndex, phaseMetaWatermark, and settledDeltaSteps across multi-round tool turns', async () => {
+    const historicalSteps = [
+      { type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE' },
+      {
+        type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+        status: 'CORTEX_STEP_STATUS_DONE',
+        plannerResponse: { response: 'turn 0' },
+      },
+    ];
+    const turnDeltaSteps = [
+      { type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE' }, // 2
+      {
+        type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+        status: 'CORTEX_STEP_STATUS_DONE',
+        plannerResponse: {
+          response: 'calling tool a',
+          toolCalls: [{ id: 'tc-r1', name: 'tool_a', argumentsJson: '{"x":1}' }],
+        },
+      }, // 3
+      {
+        type: 'CORTEX_STEP_TYPE_MCP_TOOL',
+        status: 'CORTEX_STEP_STATUS_DONE',
+        mcpTool: { toolCall: { id: 'tc-r1', name: 'tool_a', argumentsJson: '{"x":1}' } },
+      }, // 4
+      {
+        type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+        status: 'CORTEX_STEP_STATUS_DONE',
+        plannerResponse: {
+          response: 'calling tool b',
+          toolCalls: [{ id: 'tc-r2', name: 'tool_b', argumentsJson: '{"y":2}' }],
+        },
+      }, // 5
+      {
+        type: 'CORTEX_STEP_TYPE_MCP_TOOL',
+        status: 'CORTEX_STEP_STATUS_DONE',
+        mcpTool: { toolCall: { id: 'tc-r2', name: 'tool_b', argumentsJson: '{"y":2}' } },
+      }, // 6
+      {
+        type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+        status: 'CORTEX_STEP_STATUS_DONE',
+        plannerResponse: { response: 'all done', stopReason: 'STOP_REASON_STOP_PATTERN' },
+      }, // 7
+    ];
+
+    const metaEntries = [{ chatModel: { usage: { inputTokens: 10, outputTokens: 2 } } }];
+    const stub = createStubClient({
+      steps: [...historicalSteps, ...turnDeltaSteps],
+      async getCascadeTrajectoryGeneratorMetadata() {
+        return { generatorMetadata: [...metaEntries] };
+      },
+    });
+
+    const coordinator = new TurnCoordinator({
+      client: stub.client,
+      cascadeId: 'cas-multi-contract',
+      baselineStepCount: 2,
+      baselineMetaCount: 1,
+    });
+
+    // Round 1
+    const r1Promise = collectEvents(
+      coordinator.start({
+        items: [{ text: 'run two rounds' }],
+        modelEnum: 'MODEL_M18',
+      }),
+    );
+    await stub.streamStarted;
+    metaEntries.push({ chatModel: { usage: { inputTokens: 100, outputTokens: 15 } } });
+    stub.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: {
+            indices: [2, 3, 4],
+            steps: [
+              turnDeltaSteps[0],
+              turnDeltaSteps[1],
+              {
+                type: 'CORTEX_STEP_TYPE_MCP_TOOL',
+                status: 'CORTEX_STEP_STATUS_RUNNING',
+                mcpTool: { toolCall: { id: 'tc-r1', name: 'tool_a', argumentsJson: '{"x":1}' } },
+              },
+            ],
+          },
+        },
+      },
+    });
+    const r1ToolCallPromise = coordinator.handleToolCall(
+      'tool_a',
+      { x: 1 },
+      new AbortController().signal,
+    );
+    const r1Events = await r1Promise;
+    assert.equal(r1Events.some((e) => e.type === 'tool_use'), true);
+    assert.equal(coordinator.activePlannerStepIndex, 3);
+    assert.equal(coordinator.phaseMetaWatermark, 2);
+    assert.equal(coordinator.settledDeltaSteps, undefined);
+
+    // Round 2
+    const r2Promise = collectEvents(
+      coordinator.resumeWithToolResults(
+        new Map([['tc-r1', { content: [{ type: 'text', text: 'A_OK' }] }]]),
+      ),
+    );
+    const r1Result = await r1ToolCallPromise;
+    assert.equal(r1Result.content[0].text, 'A_OK');
+
+    metaEntries.push({ chatModel: { usage: { inputTokens: 150, outputTokens: 20 } } });
+    stub.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: {
+            indices: [4, 5, 6],
+            steps: [
+              turnDeltaSteps[2],
+              turnDeltaSteps[3],
+              {
+                type: 'CORTEX_STEP_TYPE_MCP_TOOL',
+                status: 'CORTEX_STEP_STATUS_RUNNING',
+                mcpTool: { toolCall: { id: 'tc-r2', name: 'tool_b', argumentsJson: '{"y":2}' } },
+              },
+            ],
+          },
+        },
+      },
+    });
+    const r2ToolCallPromise = coordinator.handleToolCall(
+      'tool_b',
+      { y: 2 },
+      new AbortController().signal,
+    );
+    const r2Events = await r2Promise;
+    assert.equal(r2Events.some((e) => e.type === 'tool_use'), true);
+    assert.equal(coordinator.activePlannerStepIndex, 5);
+    assert.equal(coordinator.phaseMetaWatermark, 3);
+    assert.equal(coordinator.settledDeltaSteps, undefined);
+
+    // Round 3 -> final IDLE settlement
+    const r3Promise = collectEvents(
+      coordinator.resumeWithToolResults(
+        new Map([['tc-r2', { content: [{ type: 'text', text: 'B_OK' }] }]]),
+      ),
+    );
+    const r2Result = await r2ToolCallPromise;
+    assert.equal(r2Result.content[0].text, 'B_OK');
+
+    metaEntries.push({ chatModel: { usage: { inputTokens: 200, outputTokens: 30 } } });
+    stub.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: {
+            indices: [6, 7],
+            steps: [turnDeltaSteps[4], turnDeltaSteps[5]],
+          },
+        },
+      },
+    });
+    stub.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_IDLE' } });
+
+    const r3Events = await r3Promise;
+    const done = r3Events.find((e) => e.type === 'done');
+    assert.ok(done);
+    assert.deepEqual(Object.keys(done).sort(), [
+      'finalMetaCount',
+      'finalStepCount',
+      'stopReason',
+      'type',
+      'usage',
+    ]);
+    assert.equal(done.finalStepCount, 8);
+    assert.equal(done.finalMetaCount, 4);
+
+    assert.equal(coordinator.activePlannerStepIndex, 7);
+    assert.equal(coordinator.phaseMetaWatermark, 4);
+    assert.deepEqual(coordinator.settledDeltaSteps, turnDeltaSteps);
+    assert.equal(stub.stepRequests.length, 1);
+  });
+
+  it('keeps settledDeltaSteps undefined when #settleIdle fails on empty-output guard', async () => {
+    const emptySteps = [
+      { type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE' },
+      {
+        type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+        status: 'CORTEX_STEP_STATUS_DONE',
+        plannerResponse: { response: '' },
+      },
+    ];
+    const stub = createStubClient({
+      steps: emptySteps,
+      async getCascadeTrajectoryGeneratorMetadata() {
+        return {
+          generatorMetadata: [{ chatModel: { usage: { inputTokens: 20, outputTokens: 0 } } }],
+        };
+      },
+    });
+
+    const coordinator = new TurnCoordinator({
+      client: stub.client,
+      cascadeId: 'cas-empty-fail',
+      baselineStepCount: 0,
+      baselineMetaCount: 0,
+    });
+
+    const eventsPromise = collectEvents(
+      coordinator.start({
+        items: [{ text: 'hello' }],
+        modelEnum: 'MODEL_M18',
+      }),
+    );
+    await stub.streamStarted;
+    stub.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: {
+            indices: [0, 1],
+            steps: emptySteps,
+          },
+        },
+      },
+    });
+    stub.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_IDLE' } });
+
+    const events = await eventsPromise;
+    const errEvent = events.find((e) => e.type === 'error');
+    assert.ok(errEvent);
+    assert.equal(errEvent.error.message, 'provider stopped with: malformed_response');
+    assert.equal(coordinator.settledDeltaSteps, undefined);
+  });
+
+  it('keeps settledDeltaSteps undefined after cancelAndSettle while CancelTurnResult.deltaSteps carries the canceled delta', async () => {
+    const historicalSteps = [
+      { type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE' },
+      {
+        type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+        status: 'CORTEX_STEP_STATUS_DONE',
+        plannerResponse: { response: 'prior' },
+      },
+    ];
+    const canceledDelta = [
+      { type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE' },
+      {
+        type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+        status: 'CORTEX_STEP_STATUS_CANCELED',
+        plannerResponse: { response: 'partial before cancel' },
+      },
+    ];
+    const stub = createStubClient({
+      steps: [...historicalSteps, ...canceledDelta],
+      async getCascadeTrajectoryGeneratorMetadata() {
+        return {
+          generatorMetadata: [
+            { chatModel: { usage: { inputTokens: 10, outputTokens: 2 } } },
+            { chatModel: { usage: { inputTokens: 30, outputTokens: 4 } } },
+          ],
+        };
+      },
+      async cancelCascadeInvocation() {
+        queueMicrotask(() => {
+          stub.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_IDLE' } });
+        });
+        return {};
+      },
+    });
+
+    const coordinator = new TurnCoordinator({
+      client: stub.client,
+      cascadeId: 'cas-cancel-delta',
+      baselineStepCount: 2,
+      baselineMetaCount: 1,
+    });
+
+    const eventsPromise = collectEvents(
+      coordinator.start({
+        items: [{ text: 'hello' }],
+        modelEnum: 'MODEL_M18',
+      }),
+    );
+    await stub.streamStarted;
+    stub.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: {
+            indices: [2, 3],
+            steps: [
+              canceledDelta[0],
+              {
+                type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                status: 'CORTEX_STEP_STATUS_GENERATING',
+                plannerResponse: { response: 'partial before cancel' },
+              },
+            ],
+          },
+        },
+      },
+    });
+
+    const cancelResult = await coordinator.cancelAndSettle({ timeoutMs: 1_000 });
+    await eventsPromise;
+
+    assert.equal(cancelResult.settledIdle, true);
+    assert.equal(cancelResult.finalStepCount, 4);
+    assert.equal(cancelResult.finalMetaCount, 2);
+    assert.deepEqual(cancelResult.deltaSteps, canceledDelta);
+    assert.equal(coordinator.settledDeltaSteps, undefined);
+  });
 });

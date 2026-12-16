@@ -1351,15 +1351,23 @@ export async function createFakeLgsvr(options = {}) {
             return;
           }
 
+          const targetStep = source.steps[forkAt];
+          const nextStep = forkAt + 1 < source.steps.length ? source.steps[forkAt + 1] : null;
+          const isMidTurnToolBoundary =
+            Boolean(targetStep) &&
+            (targetStep.type === 'CORTEX_STEP_TYPE_GENERIC' ||
+              targetStep.type === 'CORTEX_STEP_TYPE_MCP_TOOL') &&
+            targetStep.status === 'CORTEX_STEP_STATUS_DONE' &&
+            nextStep?.type === 'CORTEX_STEP_TYPE_PLANNER_RESPONSE';
+
           if (requireForkAtTurnBoundary) {
-            const targetStep = source.steps[forkAt];
-            const nextStep = forkAt + 1 < source.steps.length ? source.steps[forkAt + 1] : null;
-            const validBoundary =
+            const isTurnBoundary =
               targetStep &&
               targetStep.type !== 'CORTEX_STEP_TYPE_USER_INPUT' &&
               (targetStep.status === 'CORTEX_STEP_STATUS_DONE' ||
                 targetStep.status === 'CORTEX_STEP_STATUS_CANCELED') &&
               (nextStep === null || nextStep.type === 'CORTEX_STEP_TYPE_USER_INPUT');
+            const validBoundary = isTurnBoundary || isMidTurnToolBoundary;
             if (!validBoundary) {
               sendConnectJson(res, 412, {
                 code: 'failed_precondition',
@@ -1372,7 +1380,10 @@ export async function createFakeLgsvr(options = {}) {
           const newCascadeId = allocateCascadeId();
           const { nextMeta, nextIndices } = sliceMetadataUpToStep(source, forkAt);
           const forkedSteps = structuredClone(source.steps.slice(0, forkAt + 1));
-          if (source.steps[forkAt]?.status === 'CORTEX_STEP_STATUS_CANCELED') {
+          if (
+            source.steps[forkAt]?.status === 'CORTEX_STEP_STATUS_CANCELED' ||
+            isMidTurnToolBoundary
+          ) {
             forkedSteps.push({
               type: 'CORTEX_STEP_TYPE_SYSTEM_MESSAGE',
               status: 'CORTEX_STEP_STATUS_DONE',

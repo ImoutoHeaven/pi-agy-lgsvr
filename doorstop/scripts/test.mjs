@@ -15,6 +15,11 @@ const srcDir = join(doorstopRoot, 'src')
 const modsDir = join(repoRoot, 'lgsvr-mods')
 
 const CURATED_MOD_CHECKS = [
+  {
+    name: 'allow-midturn-fork',
+    patchCount: 1,
+    requiredSymbolSuffixes: ['fork.requireForkAtTurnBoundary'],
+  },
   { name: 'context-1m', patchCount: 3 },
   {
     name: 'no-tool-output-truncation',
@@ -50,12 +55,13 @@ function verifyCuratedMods() {
 
   for (const check of CURATED_MOD_CHECKS) {
     const mod = JSON.parse(readFileSync(modFiles[check.name], 'utf8'))
-    if (!Array.isArray(mod.patches) || mod.patches.length !== check.patchCount) {
+    const patches = Array.isArray(mod.patches) ? mod.patches : [mod]
+    if (patches.length !== check.patchCount) {
       throw new Error(
-        `${check.name}.json must contain exactly ${check.patchCount} verified patches, got ${mod.patches?.length}`,
+        `${check.name}.json must contain exactly ${check.patchCount} verified patches, got ${patches.length}`,
       )
     }
-    const symbols = mod.patches.map((p) => p.symbol)
+    const symbols = patches.map((p) => p.symbol)
     for (const forbidden of check.forbiddenSymbolSubstrings ?? []) {
       if (symbols.some((s) => typeof s === 'string' && s.includes(forbidden))) {
         throw new Error(`${check.name}.json must not include ${forbidden}`)
