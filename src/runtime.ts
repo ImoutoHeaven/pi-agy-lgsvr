@@ -227,11 +227,16 @@ interface PersistedCascadeSession {
   knownTools: Record<string, string>;
   routedViaCallTool: string[];
   lastUsedAt: number;
+  ownerSessionId?: string;
 }
 
 interface PersistedSessionsFile {
   version: 1;
   sessions: PersistedCascadeSession[];
+}
+
+function makeArchivedBranchKey(cascadeId: string): string {
+  return `branch:${cascadeId}`;
 }
 
 function samePath(a: string, b: string): boolean {
@@ -271,10 +276,23 @@ function parsePersistedSessionEntries(rawText: string): PersistedCascadeSession[
       typeof raw['modelId'] === 'string' &&
       typeof raw['modelEnum'] === 'string'
     ) {
-      entries.push({
+      const rawOwner = raw['ownerSessionId'];
+      const validOwnerSessionId =
+        typeof rawOwner === 'string' &&
+        rawOwner.trim().length > 0 &&
+        rawOwner !== raw['sessionId']
+          ? rawOwner
+          : undefined;
+      const sanitized: PersistedCascadeSession = {
         ...(raw as unknown as PersistedCascadeSession),
         lastUsedAt: sanitizeLastUsedAt(raw['lastUsedAt']),
-      });
+      };
+      if (validOwnerSessionId !== undefined) {
+        sanitized.ownerSessionId = validOwnerSessionId;
+      } else {
+        delete sanitized.ownerSessionId;
+      }
+      entries.push(sanitized);
     }
   }
   return entries;
@@ -1492,7 +1510,10 @@ function buildAnchorToolBaseline(
   };
 }
 
-function serializeSessionForDisk(session: CascadeSession): PersistedCascadeSession {
+function serializeSessionForDisk(
+  session: CascadeSession,
+  ownerSessionId?: string,
+): PersistedCascadeSession {
   return {
     sessionId: session.sessionId,
     cascadeId: session.cascadeId,
@@ -1507,6 +1528,7 @@ function serializeSessionForDisk(session: CascadeSession): PersistedCascadeSessi
     knownTools: Object.fromEntries(session.knownTools),
     routedViaCallTool: Array.from(session.routedViaCallTool),
     lastUsedAt: session.lastUsedAt,
+    ...(ownerSessionId !== undefined && ownerSessionId.length > 0 ? { ownerSessionId } : {}),
   };
 }
 
@@ -1857,12 +1879,26 @@ export class LgsvrRuntime {
         const overflowOrDeletedCascades: string[] = [];
         const resident = this.#sessions.get(sessionId);
         const persisted = this.#persistedSessions.get(sessionId);
-        if (!resident && !persisted) {
+        const ownedBranches: Array<{ key: string; cascadeId: string }> = [];
+        for (const [key, entry] of this.#persistedSessions.entries()) {
+          if (entry.ownerSessionId === sessionId) {
+            ownedBranches.push({ key, cascadeId: entry.cascadeId });
+          }
+        }
+        if (!resident && !persisted && ownedBranches.length === 0) {
           return;
         }
         this.#sessions.delete(sessionId);
         this.#persistedSessions.delete(sessionId);
         this.#deleteVerifiedPersistedBySessionId(sessionId);
+
+        for (const branch of ownedBranches) {
+          this.#persistedSessions.delete(branch.key);
+          this.#deleteVerifiedPersistedBySessionId(branch.key);
+          if (branch.cascadeId.length > 0) {
+            overflowOrDeletedCascades.push(branch.cascadeId);
+          }
+        }
 
         if (resident) {
           const cid = await this.#cancelResidentSessionTurn(resident);
@@ -2305,6 +2341,199 @@ export class LgsvrRuntime {
         let pendingToolDelta: ToolDeltaResult | null = null;
 
         // -------------------------------------------------------------------
+        // Step 3a: Owned archived branch zero-copy tip adoption (Pre-Step-3)
+        // -------------------------------------------------------------------
+        if (
+          isPersistent &&
+          sessionKey !== undefined &&
+          isEpochCurrent() &&
+          !request.signal?.aborted
+        ) {
+          const currentMatchLen = currentSession?.verified
+            ? (findLongestMatchingAnchorAnyTail(currentSession.turnAnchors, incomingPrefixKeys)
+                ?.anchor.prefixKeys.length ?? 0)
+            : 0;
+
+          interface OwnedTipCandidate {
+            branchKey: string;
+            snapshot: CascadeSession;
+            matchLen: number;
+            dirty: boolean;
+            lastUsedAt: number;
+          }
+
+          const ownedTipCandidates: OwnedTipCandidate[] = [];
+          for (const persisted of this.#persistedSessions.values()) {
+            if (
+              persisted.ownerSessionId !== sessionKey ||
+              persisted.cascadeId.length === 0 ||
+              persisted.cascadeId === currentSession?.cascadeId
+            ) {
+              continue;
+            }
+            const snapshot = hydrateSessionFromDisk(persisted);
+            if (snapshot.turnAnchors.length === 0) {
+              continue;
+            }
+            const tipAnchor = snapshot.turnAnchors[snapshot.turnAnchors.length - 1]!;
+            if (
+              tipAnchor.stepCount < 1 ||
+              !isStrictPrefix(tipAnchor.prefixKeys, incomingPrefixKeys) ||
+              tipAnchor.prefixKeys.length <= currentMatchLen
+            ) {
+              continue;
+            }
+            ownedTipCandidates.push({
+              branchKey: persisted.sessionId,
+              snapshot,
+              matchLen: tipAnchor.prefixKeys.length,
+              dirty: snapshot.dirty,
+              lastUsedAt: persisted.lastUsedAt,
+            });
+          }
+
+          ownedTipCandidates.sort((a, b) => {
+            if (b.matchLen !== a.matchLen) {
+              return b.matchLen - a.matchLen;
+            }
+            if (a.dirty !== b.dirty) {
+              return Number(a.dirty) - Number(b.dirty);
+            }
+            return b.lastUsedAt - a.lastUsedAt;
+          });
+
+          for (const candidate of ownedTipCandidates) {
+            if (this.#disposed || !isEpochCurrent() || this.#hostGeneration !== runHostGeneration) {
+              break;
+            }
+            if (request.signal?.aborted) {
+              throw new LgsvrError('canceled', 'Turn canceled', {
+                retryable: false,
+                cause: request.signal.reason,
+              });
+            }
+
+            const { branchKey } = candidate;
+            let snapshot = candidate.snapshot;
+            if (
+              this.#verifiedPersistedCascades.has(verifiedCascadeKey(branchKey, snapshot.cascadeId))
+            ) {
+              snapshot.verified = true;
+            }
+
+            if (!snapshot.verified) {
+              const res = await this.#computeTrajectoryVerification(
+                host,
+                snapshot,
+                request.signal,
+              );
+              if (request.signal?.aborted) {
+                throw new LgsvrError('canceled', 'Turn canceled', {
+                  retryable: false,
+                  cause: request.signal.reason,
+                });
+              }
+              if (
+                this.#disposed ||
+                !isEpochCurrent() ||
+                this.#hostGeneration !== runHostGeneration
+              ) {
+                break;
+              }
+              const currentPersisted = this.#persistedSessions.get(branchKey);
+              if (
+                currentPersisted === undefined ||
+                currentPersisted.cascadeId !== snapshot.cascadeId
+              ) {
+                continue;
+              }
+              if (!res.ok) {
+                this.#persistedSessions.delete(branchKey);
+                this.#verifiedPersistedCascades.delete(
+                  verifiedCascadeKey(branchKey, snapshot.cascadeId),
+                );
+                this.#persistSessionsSync();
+                if (
+                  res.staleCascadeIdToDelete !== null &&
+                  !this.#isCascadeTrackedLocally(res.staleCascadeIdToDelete)
+                ) {
+                  void host.client
+                    .deleteCascadeTrajectory({ cascadeId: res.staleCascadeIdToDelete })
+                    .catch(reportDeleteFailure);
+                }
+                continue;
+              }
+
+              this.#verifiedPersistedCascades.add(
+                verifiedCascadeKey(branchKey, res.verifiedSnapshot.cascadeId),
+              );
+              const nextPersisted = serializeSessionForDisk(res.verifiedSnapshot, sessionKey);
+              if (stableCanonicalJson(nextPersisted) !== stableCanonicalJson(currentPersisted)) {
+                this.#persistedSessions.set(branchKey, nextPersisted);
+                this.#persistSessionsSync();
+              }
+              snapshot = res.verifiedSnapshot;
+
+              const verifiedMatch = findLongestMatchingAnchorAnyTail(
+                snapshot.turnAnchors,
+                incomingPrefixKeys,
+              );
+              if (
+                verifiedMatch === null ||
+                verifiedMatch.index !== snapshot.turnAnchors.length - 1 ||
+                verifiedMatch.anchor.prefixKeys.length <= currentMatchLen
+              ) {
+                continue;
+              }
+            }
+
+            if (currentSession === undefined) {
+              const livePersisted = this.#persistedSessions.get(branchKey);
+              if (livePersisted === undefined || livePersisted.cascadeId !== snapshot.cascadeId) {
+                continue;
+              }
+              livePersisted.lastUsedAt = Date.now();
+              await this.#ensureSessionCapacity(sessionKey);
+              if (request.signal?.aborted) {
+                throw new LgsvrError('canceled', 'Turn canceled', {
+                  retryable: false,
+                  cause: request.signal.reason,
+                });
+              }
+              if (
+                this.#disposed ||
+                !isEpochCurrent() ||
+                this.#hostGeneration !== runHostGeneration ||
+                !this.#persistedSessions.has(branchKey)
+              ) {
+                break;
+              }
+            }
+
+            if (
+              currentSession !== undefined &&
+              currentSession.verified &&
+              currentSession.cascadeId.length > 0 &&
+              currentSession.turnAnchors.length > 0 &&
+              currentSession.cascadeId !== snapshot.cascadeId
+            ) {
+              this.#archiveSessionToBranch(currentSession, sessionKey);
+            }
+            this.#persistedSessions.delete(branchKey);
+            this.#verifiedPersistedCascades.delete(
+              verifiedCascadeKey(branchKey, snapshot.cascadeId),
+            );
+            snapshot.sessionId = sessionKey;
+            snapshot.verified = true;
+            snapshot.lastUsedAt = Date.now();
+            this.#sessions.set(sessionKey, snapshot);
+            currentSession = snapshot;
+            this.#syncResidentToPersistedAndSave(snapshot);
+            break;
+          }
+        }
+
+        // -------------------------------------------------------------------
         // Step 3: Live prefix continuation
         // -------------------------------------------------------------------
         if (
@@ -2336,9 +2565,76 @@ export class LgsvrRuntime {
           }
         }
 
+        const tryInPlaceRevert = async (match: {
+          anchor: TurnAnchor;
+          index: number;
+        }): Promise<boolean> => {
+          if (currentSession === undefined) {
+            return false;
+          }
+          const deltaMessages = request.messages.slice(match.anchor.prefixKeys.length - 1);
+          const anchorBaseline = buildAnchorToolBaseline(currentSession, match.anchor);
+          const toolDelta = consumeToolDelta(anchorBaseline, clonedTools);
+          const candidatePayload = buildOutgoingTurnPayload({
+            toolDeltaText: toolDelta.deltaText,
+            deltaMessages,
+            resolvedModel,
+          });
+
+          try {
+            if (currentSession.dirty || currentSession.lastStepCount > match.anchor.stepCount) {
+              const trailingSteps = await fetchTrajectoryStepsFrom(
+                host.client,
+                currentSession.cascadeId,
+                match.anchor.stepCount,
+                { signal: request.signal },
+              );
+              if (trailingSteps.length > 0) {
+                await host.client.revertToCascadeStep(
+                  {
+                    cascadeId: currentSession.cascadeId,
+                    stepIndex: match.anchor.stepCount - 1,
+                    conversationOnly: true,
+                  },
+                  { signal: request.signal },
+                );
+              }
+            }
+
+            currentSession.dirty = false;
+            currentSession.lastStepCount = match.anchor.stepCount;
+            currentSession.lastMetaCount = match.anchor.metaCount;
+            currentSession.turnAnchors = currentSession.turnAnchors.slice(0, match.index + 1);
+            currentSession.knownTools = new Map(anchorBaseline.knownTools);
+            currentSession.routedViaCallTool = new Set(anchorBaseline.routedViaCallTool);
+            saveResidentIfCurrent(currentSession);
+
+            targetCascadeId = currentSession.cascadeId;
+            baselineStepCount = currentSession.lastStepCount;
+            baselineMetaCount = currentSession.lastMetaCount;
+            payload = candidatePayload;
+            sessionForTurn = currentSession;
+            pendingToolDelta = toolDelta;
+            return true;
+          } catch (err) {
+            if (
+              request.signal?.aborted ||
+              (err instanceof LgsvrError && err.code === 'canceled')
+            ) {
+              throw new LgsvrError('canceled', 'Turn canceled', {
+                retryable: false,
+                cause: request.signal?.reason ?? err,
+              });
+            }
+            reportRecoveryFailure('runtime: revert cascade', err);
+            return false;
+          }
+        };
+
         // -------------------------------------------------------------------
-        // Step 4: In-place rollback / delta continuation (RevertToCascadeStep)
+        // Step 4: Tip-only in-place rollback / delta continuation (RevertToCascadeStep)
         // -------------------------------------------------------------------
+        let revertFallback: { anchor: TurnAnchor; index: number } | null = null;
         if (
           targetCascadeId === null &&
           isPersistent &&
@@ -2351,61 +2647,17 @@ export class LgsvrRuntime {
             incomingPrefixKeys,
           );
           if (match !== null) {
-            const deltaMessages = request.messages.slice(match.anchor.prefixKeys.length - 1);
-            const anchorBaseline = buildAnchorToolBaseline(currentSession, match.anchor);
-            const toolDelta = consumeToolDelta(anchorBaseline, clonedTools);
-            const candidatePayload = buildOutgoingTurnPayload({
-              toolDeltaText: toolDelta.deltaText,
-              deltaMessages,
-              resolvedModel,
-            });
-
-            try {
-              if (currentSession.dirty || currentSession.lastStepCount > match.anchor.stepCount) {
-                const trailingSteps = await fetchTrajectoryStepsFrom(
-                  host.client,
-                  currentSession.cascadeId,
-                  match.anchor.stepCount,
-                  { signal: request.signal },
-                );
-                if (trailingSteps.length > 0) {
-                  await host.client.revertToCascadeStep(
-                    {
-                      cascadeId: currentSession.cascadeId,
-                      stepIndex: match.anchor.stepCount - 1,
-                      conversationOnly: true,
-                    },
-                    { signal: request.signal },
-                  );
-                }
-              }
-
-              currentSession.dirty = false;
-              currentSession.lastStepCount = match.anchor.stepCount;
-              currentSession.lastMetaCount = match.anchor.metaCount;
-              currentSession.turnAnchors = currentSession.turnAnchors.slice(0, match.index + 1);
-              currentSession.knownTools = new Map(anchorBaseline.knownTools);
-              currentSession.routedViaCallTool = new Set(anchorBaseline.routedViaCallTool);
-              saveResidentIfCurrent(currentSession);
-
-              targetCascadeId = currentSession.cascadeId;
-              baselineStepCount = currentSession.lastStepCount;
-              baselineMetaCount = currentSession.lastMetaCount;
-              payload = candidatePayload;
-              sessionForTurn = currentSession;
-              pendingToolDelta = toolDelta;
-            } catch (err) {
-              if (
-                request.signal?.aborted ||
-                (err instanceof LgsvrError && err.code === 'canceled')
-              ) {
-                throw new LgsvrError('canceled', 'Turn canceled', {
-                  retryable: false,
-                  cause: request.signal?.reason ?? err,
-                });
-              }
-              reportRecoveryFailure('runtime: revert cascade', err);
-              // Fall through to Step 5 (ForkConversation, including self-fork)
+            const isTipMatch = match.index === currentSession.turnAnchors.length - 1;
+            const hasStrictlyLongerOwnedBranch = this.#hasStrictlyLongerOwnedBranchCandidate(
+              sessionKey!,
+              currentSession.cascadeId,
+              incomingPrefixKeys,
+              match.anchor.prefixKeys.length,
+            );
+            if (isTipMatch && !hasStrictlyLongerOwnedBranch) {
+              await tryInPlaceRevert(match);
+            } else {
+              revertFallback = match;
             }
           }
         }
@@ -2460,14 +2712,6 @@ export class LgsvrRuntime {
               if (isEpochCurrent()) {
                 await this.#ensureSessionCapacity(sessionKey!);
               }
-
-              const supersededCascadeId =
-                isEpochCurrent() &&
-                currentSession !== undefined &&
-                currentSession.cascadeId.length > 0 &&
-                currentSession.cascadeId !== forkRes.newCascadeId
-                  ? currentSession.cascadeId
-                  : null;
 
               const copiedAnchors = candidate.sourceSession.turnAnchors
                 .slice(0, candidate.index + 1)
@@ -2531,7 +2775,13 @@ export class LgsvrRuntime {
                 lastUsedAt: Date.now(),
               };
 
+              let supersededCascadeId: string | null = null;
               if (isEpochCurrent()) {
+                supersededCascadeId = this.#retireSupersededSession(
+                  currentSession,
+                  sessionKey!,
+                  forkRes.newCascadeId,
+                );
                 this.#sessions.set(sessionKey!, forkedSession);
                 currentSession = forkedSession;
                 this.#syncResidentToPersistedAndSave(forkedSession);
@@ -2539,7 +2789,10 @@ export class LgsvrRuntime {
                 orphanedResetCascadeId = forkRes.newCascadeId;
               }
 
-              if (supersededCascadeId !== null) {
+              if (
+                supersededCascadeId !== null &&
+                !this.#isCascadeTrackedLocally(supersededCascadeId)
+              ) {
                 void host.client
                   .deleteCascadeTrajectory({ cascadeId: supersededCascadeId })
                   .catch(reportDeleteFailure);
@@ -2626,6 +2879,16 @@ export class LgsvrRuntime {
               }
             }
           }
+          if (
+            targetCascadeId === null &&
+            isPersistent &&
+            revertFallback !== null &&
+            currentSession !== undefined &&
+            isEpochCurrent() &&
+            !request.signal?.aborted
+          ) {
+            await tryInPlaceRevert(revertFallback);
+          }
         }
 
         // -------------------------------------------------------------------
@@ -2664,14 +2927,6 @@ export class LgsvrRuntime {
           pendingToolDelta = toolDelta;
 
           if (isPersistent && sessionKey !== undefined) {
-            const supersededCascadeId =
-              isEpochCurrent() &&
-              currentSession !== undefined &&
-              currentSession.cascadeId.length > 0 &&
-              currentSession.cascadeId !== targetCascadeId
-                ? currentSession.cascadeId
-                : null;
-
             const freshSession: CascadeSession = {
               sessionId: sessionKey,
               cascadeId: targetCascadeId,
@@ -2691,14 +2946,25 @@ export class LgsvrRuntime {
               lastUsedAt: Date.now(),
             };
 
+            let supersededCascadeId: string | null = null;
             if (isEpochCurrent()) {
+              supersededCascadeId = this.#retireSupersededSession(
+                currentSession,
+                sessionKey,
+                targetCascadeId,
+              );
               this.#sessions.set(sessionKey, freshSession);
+              currentSession = freshSession;
+              this.#syncResidentToPersistedAndSave(freshSession);
             } else {
               orphanedResetCascadeId = targetCascadeId;
             }
             sessionForTurn = freshSession;
 
-            if (supersededCascadeId !== null) {
+            if (
+              supersededCascadeId !== null &&
+              !this.#isCascadeTrackedLocally(supersededCascadeId)
+            ) {
               void host.client
                 .deleteCascadeTrajectory({ cascadeId: supersededCascadeId })
                 .catch(reportDeleteFailure);
@@ -3991,7 +4257,9 @@ export class LgsvrRuntime {
           if (entries === null) {
             return null;
           }
-          const entry = entries.find((e) => e.sessionId === sessionKey);
+          const entry = entries.find(
+            (e) => e.sessionId === sessionKey && e.ownerSessionId === undefined,
+          );
           if (entry === undefined) {
             return null;
           }
@@ -4039,7 +4307,10 @@ export class LgsvrRuntime {
             return null;
           }
           const entry = entries.find(
-            (e) => e.sessionId === sessionKey && e.cascadeId === candidate.cascadeId,
+            (e) =>
+              e.sessionId === sessionKey &&
+              e.cascadeId === candidate.cascadeId &&
+              e.ownerSessionId === undefined,
           );
           if (entry === undefined) {
             return null;
@@ -4334,7 +4605,12 @@ export class LgsvrRuntime {
         }
       }
 
-      const wasIdleBefore = this.#isPeerUnlockedAndIdle(peerId, this.#sessions.get(peerId));
+      const initialPersisted = this.#persistedSessions.get(peerId);
+      const wasIdleBefore = this.#isPeerUnlockedAndIdle(
+        peerId,
+        this.#sessions.get(peerId),
+        initialPersisted?.ownerSessionId,
+      );
       let verifiedSource = peerSnapshot;
       if (!verifiedSource.verified) {
         const res = await this.#computeTrajectoryVerification(host, verifiedSource, signal);
@@ -4343,7 +4619,11 @@ export class LgsvrRuntime {
         }
         const currentResident = this.#sessions.get(peerId);
         const currentPersisted = this.#persistedSessions.get(peerId);
-        const stillIdle = this.#isPeerUnlockedAndIdle(peerId, currentResident);
+        const stillIdle = this.#isPeerUnlockedAndIdle(
+          peerId,
+          currentResident,
+          currentPersisted?.ownerSessionId,
+        );
         const canWriteBack =
           isEpochCurrent() &&
           wasIdleBefore &&
@@ -4388,7 +4668,10 @@ export class LgsvrRuntime {
               res.verifiedSnapshot.advertisedToolSchemaDigests;
             this.#syncResidentToPersistedAndSave(currentResident);
           } else {
-            const nextPersisted = serializeSessionForDisk(res.verifiedSnapshot);
+            const nextPersisted = serializeSessionForDisk(
+              res.verifiedSnapshot,
+              currentPersisted?.ownerSessionId,
+            );
             if (stableCanonicalJson(nextPersisted) !== stableCanonicalJson(currentPersisted)) {
               this.#persistedSessions.set(peerId, nextPersisted);
               this.#persistSessionsSync();
@@ -4648,7 +4931,7 @@ export class LgsvrRuntime {
 
     this.#ensurePersistedLoaded();
     const persisted = this.#persistedSessions.get(sessionId);
-    if (persisted === undefined) {
+    if (persisted === undefined || persisted.ownerSessionId !== undefined) {
       return undefined;
     }
 
@@ -4804,7 +5087,72 @@ export class LgsvrRuntime {
     return true;
   }
 
-  #isPeerUnlockedAndIdle(peerId: string, resident: CascadeSession | undefined): boolean {
+  #archiveSessionToBranch(session: CascadeSession, ownerSessionId: string): void {
+    if (session.cascadeId.length === 0 || session.turnAnchors.length === 0) {
+      return;
+    }
+    const branchKey = makeArchivedBranchKey(session.cascadeId);
+    const archived = serializeSessionForDisk(session, ownerSessionId);
+    archived.sessionId = branchKey;
+    this.#persistedSessions.set(branchKey, archived);
+    this.#verifiedPersistedCascades.delete(
+      verifiedCascadeKey(session.sessionId, session.cascadeId),
+    );
+    if (session.verified) {
+      this.#verifiedPersistedCascades.add(verifiedCascadeKey(branchKey, session.cascadeId));
+    }
+  }
+
+  #retireSupersededSession(
+    currentSession: CascadeSession | undefined,
+    sessionKey: string,
+    newCascadeId: string,
+  ): string | null {
+    if (
+      currentSession === undefined ||
+      currentSession.cascadeId.length === 0 ||
+      currentSession.cascadeId === newCascadeId
+    ) {
+      return null;
+    }
+    if (currentSession.verified && currentSession.turnAnchors.length > 0) {
+      this.#archiveSessionToBranch(currentSession, sessionKey);
+      return null;
+    }
+    return currentSession.cascadeId;
+  }
+
+  #hasStrictlyLongerOwnedBranchCandidate(
+    sessionKey: string,
+    currentCascadeId: string,
+    incomingPrefixKeys: readonly string[],
+    currentMatchLen: number,
+  ): boolean {
+    for (const persisted of this.#persistedSessions.values()) {
+      if (
+        persisted.ownerSessionId !== sessionKey ||
+        persisted.cascadeId.length === 0 ||
+        persisted.cascadeId === currentCascadeId
+      ) {
+        continue;
+      }
+      const snapshot = hydrateSessionFromDisk(persisted);
+      const match = findLongestMatchingAnchorAnyTail(snapshot.turnAnchors, incomingPrefixKeys);
+      if (match !== null && match.anchor.prefixKeys.length > currentMatchLen) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  #isPeerUnlockedAndIdle(
+    peerId: string,
+    resident: CascadeSession | undefined,
+    ownerSessionId?: string,
+  ): boolean {
+    if (ownerSessionId !== undefined && this.#sessionLocks.has(ownerSessionId)) {
+      return false;
+    }
     return (
       !this.#sessionLocks.has(peerId) &&
       (resident === undefined || resident.activeTurn === null) &&
@@ -4827,6 +5175,8 @@ export class LgsvrRuntime {
     interface ForkCandidate {
       peerId: string;
       isSelf: boolean;
+      isOwnedBranch: boolean;
+      rankTier: 0 | 1 | 2;
       snapshot: CascadeSession;
       isResident: boolean;
       residentRef: CascadeSession | undefined;
@@ -4851,6 +5201,8 @@ export class LgsvrRuntime {
         candidates.push({
           peerId: resident.sessionId,
           isSelf,
+          isOwnedBranch: false,
+          rankTier: isSelf ? 0 : 2,
           snapshot,
           isResident: true,
           residentRef: resident,
@@ -4866,6 +5218,7 @@ export class LgsvrRuntime {
         continue;
       }
       const isSelf = peerId === targetSessionKey;
+      const isOwnedBranch = !isSelf && persisted.ownerSessionId === targetSessionKey;
       const snapshot = hydrateSessionFromDisk(persisted);
       if (this.#verifiedPersistedCascades.has(verifiedCascadeKey(peerId, persisted.cascadeId))) {
         snapshot.verified = true;
@@ -4875,11 +5228,16 @@ export class LgsvrRuntime {
         candidates.push({
           peerId,
           isSelf,
+          isOwnedBranch,
+          rankTier: isSelf ? 0 : isOwnedBranch ? 1 : 2,
           snapshot,
           isResident: false,
           residentRef: undefined,
           expectedCascadeId: persisted.cascadeId,
-          wasIdleBefore: isSelf ? true : this.#isPeerUnlockedAndIdle(peerId, undefined),
+          wasIdleBefore:
+            isSelf || isOwnedBranch
+              ? true
+              : this.#isPeerUnlockedAndIdle(peerId, undefined, persisted.ownerSessionId),
           matchLen: match.anchor.prefixKeys.length,
         });
       }
@@ -4889,14 +5247,14 @@ export class LgsvrRuntime {
       if (b.matchLen !== a.matchLen) {
         return b.matchLen - a.matchLen;
       }
-      return Number(a.isSelf) - Number(b.isSelf);
+      return a.rankTier - b.rankTier;
     });
 
     const verifiedList: Array<{
       sourceSession: CascadeSession;
       anchor: TurnAnchor;
       index: number;
-      isSelf: boolean;
+      rankTier: 0 | 1 | 2;
     }> = [];
 
     for (const candidate of candidates) {
@@ -4909,7 +5267,13 @@ export class LgsvrRuntime {
           expectedEpoch === undefined || this.#resetEpoch === expectedEpoch;
         const stillIdle = candidate.isSelf
           ? currentResident === undefined || currentResident.activeTurn === null
-          : this.#isPeerUnlockedAndIdle(candidate.peerId, currentResident);
+          : candidate.isOwnedBranch
+            ? true
+            : this.#isPeerUnlockedAndIdle(
+                candidate.peerId,
+                currentResident,
+                currentPersisted?.ownerSessionId,
+              );
         const canWriteBack =
           epochStillCurrent &&
           candidate.wasIdleBefore &&
@@ -4939,7 +5303,10 @@ export class LgsvrRuntime {
               this.#verifiedPersistedCascades.add(
                 verifiedCascadeKey(candidate.peerId, candidate.expectedCascadeId),
               );
-              const nextPersisted = serializeSessionForDisk(res.verifiedSnapshot);
+              const nextPersisted = serializeSessionForDisk(
+                res.verifiedSnapshot,
+                currentPersisted?.ownerSessionId,
+              );
               if (stableCanonicalJson(nextPersisted) !== stableCanonicalJson(currentPersisted)) {
                 this.#persistedSessions.set(candidate.peerId, nextPersisted);
                 this.#persistSessionsSync();
@@ -4975,7 +5342,7 @@ export class LgsvrRuntime {
           sourceSession: verifiedSource,
           anchor: verifiedMatch.anchor,
           index: verifiedMatch.index,
-          isSelf: candidate.isSelf,
+          rankTier: candidate.rankTier,
         });
       }
     }
@@ -4984,7 +5351,7 @@ export class LgsvrRuntime {
       if (b.anchor.prefixKeys.length !== a.anchor.prefixKeys.length) {
         return b.anchor.prefixKeys.length - a.anchor.prefixKeys.length;
       }
-      return Number(a.isSelf) - Number(b.isSelf);
+      return a.rankTier - b.rankTier;
     });
 
     return verifiedList.map(({ sourceSession, anchor, index }) => ({
