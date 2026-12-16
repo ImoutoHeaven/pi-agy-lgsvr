@@ -2038,7 +2038,7 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
       assert.equal(readFileSync(primarySessionsPath, 'utf8'), goldenJson);
 
       // 10b. Full production runtime (NO testHost) falling back to ephemeral --gemini_dir due to owner.lock contention:
-      // Build a tiny offline PE32+ wrapper exe + valid 20-mod doorstop layout delegating Connect-RPC to an in-process fake-lgsvr proxy!
+      // Build a tiny offline PE32+ wrapper exe + valid 21-mod doorstop layout delegating Connect-RPC to an in-process fake-lgsvr proxy!
       // Runs on win32 where PE32+ binaries and MinGW-w64 execute natively (including the Windows CI job).
       if (process.platform === 'win32') {
         const upstreamFake = await createFakeLgsvr({});
@@ -7274,6 +7274,687 @@ int main(void) {
         true,
         'half-canceled parallel batch ending on GENERIC(DONE) must not commit a clean post-cancel anchor',
       );
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it('DP1 happy path: records mid-turn tool-batch sub-anchors and natively /fork + /tree resumes after T1 with zero <conversation_history>', async () => {
+    const { runtime, fakes } = createTestRuntime();
+    try {
+      await runtime.listModels();
+      const fake = fakes[0];
+
+      // 2-round tool turn: U1 -> P1(T1) -> G1(DONE) -> P2(T2) -> G2(DONE) -> P3(final)
+      fake.enqueueScenario(async (ctx) => {
+        const emit = (idx, step) => {
+          ctx.updateStep(idx, step);
+          ctx.pushUpdate({
+            status: 'CASCADE_RUN_STATUS_RUNNING',
+            mainTrajectoryUpdate: { stepsUpdate: { indices: [idx], steps: [structuredClone(step)] } },
+          });
+        };
+
+        emit(ctx.cascade.steps.length, {
+          type: 'CORTEX_STEP_TYPE_USER_INPUT',
+          status: 'CORTEX_STEP_STATUS_DONE',
+        });
+
+        // Round 1
+        const p1 = ctx.cascade.steps.length;
+        emit(p1, {
+          type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+          status: 'CORTEX_STEP_STATUS_DONE',
+          plannerResponse: {
+            toolCalls: [{ id: 'dp1-t1', name: 'read_file', argumentsJson: JSON.stringify({ path: 'r1.txt' }) }],
+          },
+        });
+        ctx.addUsage({ inputTokens: 100, outputTokens: 20, cacheReadTokens: 0, cacheCreationTokens: 0 }, p1);
+
+        const g1 = ctx.cascade.steps.length;
+        const g1Base = {
+          type: 'CORTEX_STEP_TYPE_MCP_TOOL',
+          mcpTool: {
+            toolCall: { id: 'dp1-t1', name: 'read_file', argumentsJson: JSON.stringify({ path: 'r1.txt' }) },
+            toolName: 'read_file',
+          },
+        };
+        emit(g1, { ...g1Base, status: 'CORTEX_STEP_STATUS_RUNNING' });
+        const r1 = await ctx.callMcpTool('read_file', { path: 'r1.txt' });
+        if (ctx.signal.aborted) return;
+        emit(g1, {
+          ...g1Base,
+          status: 'CORTEX_STEP_STATUS_DONE',
+          mcpTool: { ...g1Base.mcpTool, resultString: JSON.stringify(r1.result ?? {}) },
+        });
+
+        // Round 2
+        const p2 = ctx.cascade.steps.length;
+        emit(p2, {
+          type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+          status: 'CORTEX_STEP_STATUS_DONE',
+          plannerResponse: {
+            toolCalls: [{ id: 'dp1-t2', name: 'read_file', argumentsJson: JSON.stringify({ path: 'r2.txt' }) }],
+          },
+        });
+        ctx.addUsage({ inputTokens: 150, outputTokens: 25, cacheReadTokens: 0, cacheCreationTokens: 0 }, p2);
+
+        const g2 = ctx.cascade.steps.length;
+        const g2Base = {
+          type: 'CORTEX_STEP_TYPE_MCP_TOOL',
+          mcpTool: {
+            toolCall: { id: 'dp1-t2', name: 'read_file', argumentsJson: JSON.stringify({ path: 'r2.txt' }) },
+            toolName: 'read_file',
+          },
+        };
+        emit(g2, { ...g2Base, status: 'CORTEX_STEP_STATUS_RUNNING' });
+        const r2 = await ctx.callMcpTool('read_file', { path: 'r2.txt' });
+        if (ctx.signal.aborted) return;
+        emit(g2, {
+          ...g2Base,
+          status: 'CORTEX_STEP_STATUS_DONE',
+          mcpTool: { ...g2Base.mcpTool, resultString: JSON.stringify(r2.result ?? {}) },
+        });
+
+        // Final reply
+        const p3 = ctx.cascade.steps.length;
+        emit(p3, {
+          type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+          status: 'CORTEX_STEP_STATUS_DONE',
+          plannerResponse: { response: 'Final two-round answer' },
+        });
+        ctx.addUsage({ inputTokens: 200, outputTokens: 30, cacheReadTokens: 0, cacheCreationTokens: 0 }, p3);
+        ctx.pushUpdate({ status: 'CASCADE_RUN_STATUS_IDLE' });
+      });
+
+      const phase1 = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-dp1-main',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys',
+          tools: [TOOL_READ],
+          messages: [userMsg('run two rounds')],
+        }),
+      );
+      assert.equal(phase1.toolCalls?.length, 1);
+      assert.equal(phase1.toolCalls[0].id, 'dp1-t1');
+
+      const afterT1Msgs = [
+        userMsg('run two rounds'),
+        assistantMsg('', '', phase1.toolCalls),
+        toolResultMsg('dp1-t1', 'read_file', 'alpha-1'),
+      ];
+      const phase2 = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-dp1-main',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys',
+          tools: [TOOL_READ],
+          messages: afterT1Msgs,
+        }),
+      );
+      assert.equal(phase2.toolCalls?.length, 1);
+      assert.equal(phase2.toolCalls[0].id, 'dp1-t2');
+
+      const phase3 = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-dp1-main',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys',
+          tools: [TOOL_READ],
+          messages: [
+            ...afterT1Msgs,
+            assistantMsg('', '', phase2.toolCalls),
+            toolResultMsg('dp1-t2', 'read_file', 'beta-2'),
+          ],
+        }),
+      );
+      assert.equal(phase3.doneEvent?.stopReason, 'stop');
+      assert.equal(phase3.text, 'Final two-round answer');
+
+      const mainStatus = runtime.getStatus().sessions.find((s) => s.sessionId === 'sess-dp1-main');
+      assert.ok(mainStatus);
+      assert.equal(mainStatus.anchorCount, 3, 'should have T1 sub-anchor, T2 sub-anchor, and final anchor');
+      const mainCid = mainStatus.cascadeId;
+
+      // 1. /fork (new sessionId) to after T1's toolResult -> native ForkConversation at stepIndex 2
+      //    with trailing SYSTEM_MESSAGE alignment and zero <conversation_history>
+      fake.enqueueScenario({ text: ['Forked after T1'] });
+      const forkRes = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-dp1-fork',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys',
+          tools: [TOOL_READ],
+          messages: [...afterT1Msgs, userMsg('branch after T1')],
+        }),
+      );
+      assert.equal(forkRes.text, 'Forked after T1');
+      const forkCalls = fake.rpcLog.filter((r) => r.method === 'ForkConversation');
+      assert.equal(forkCalls.length, 1);
+      assert.equal(forkCalls[0].body.sourceCascadeId, mainCid);
+      assert.equal(forkCalls[0].body.forkAtStepIndex, 2, 'must fork at T1 DONE MCP_TOOL step index 2');
+
+      const forkSend = fake.rpcLog.filter((r) => r.method === 'SendUserCascadeMessage').at(-1);
+      const forkPromptText = (forkSend.body.items ?? []).map((i) => i.text).join('\n');
+      assert.ok(!forkPromptText.includes('<conversation_history>'), 'native mid-turn fork must omit <conversation_history>');
+      assert.ok(forkPromptText.includes('branch after T1'));
+
+      const forkStatus = runtime.getStatus().sessions.find((s) => s.sessionId === 'sess-dp1-fork');
+      assert.equal(forkStatus?.dirty, false);
+      assert.equal(
+        forkStatus?.lastStepCount,
+        6,
+        'forked trajectory includes 3 copied steps + 1 trailing SYSTEM_MESSAGE + 1 USER_INPUT + 1 PLANNER_RESPONSE',
+      );
+
+      // 2. /tree (same sessionId) to after T1's toolResult -> native RevertToCascadeStep at stepIndex 2
+      //    with zero <conversation_history>
+      fake.enqueueScenario({ text: ['Tree reverted after T1'] });
+      const treeRes = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-dp1-main',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys',
+          tools: [TOOL_READ],
+          messages: [...afterT1Msgs, userMsg('tree after T1')],
+        }),
+      );
+      assert.equal(treeRes.text, 'Tree reverted after T1');
+      const revertCalls = fake.rpcLog.filter((r) => r.method === 'RevertToCascadeStep');
+      assert.equal(revertCalls.length, 1);
+      assert.equal(revertCalls[0].body.cascadeId, mainCid);
+      assert.equal(revertCalls[0].body.stepIndex, 2, 'must revert to T1 DONE MCP_TOOL step index 2');
+
+      const treeSend = fake.rpcLog.filter((r) => r.method === 'SendUserCascadeMessage').at(-1);
+      const treePromptText = (treeSend.body.items ?? []).map((i) => i.text).join('\n');
+      assert.ok(!treePromptText.includes('<conversation_history>'), 'native mid-turn revert must omit <conversation_history>');
+      assert.ok(treePromptText.includes('tree after T1'));
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it('DP1 guard: split-batch + steered round on same plannerStepIndex invalidates earlier batch PendingToolRound', async () => {
+    const { runtime, fakes } = createTestRuntime({ microSettleMs: 15 });
+    try {
+      await runtime.listModels();
+      const fake = fakes[0];
+
+      // Single PLANNER_RESPONSE with two sequential mini-batches (split batch on same plannerStepIndex)
+      fake.enqueueScenario({
+        toolBatches: [
+          [{ id: 'sb-1', name: 'read_file', args: { path: 'a.txt' } }],
+          [{ id: 'sb-2', name: 'read_file', args: { path: 'b.txt' } }],
+        ],
+        postToolText: ['Steered split done'],
+      });
+
+      const b1 = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-dp1-split-steer',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys',
+          tools: [TOOL_READ],
+          messages: [userMsg('split batch test')],
+        }),
+      );
+      assert.equal(b1.toolCalls?.length, 1);
+      assert.equal(b1.toolCalls[0].id, 'sb-1');
+
+      // Batch 1 resume WITHOUT steer (records PendingToolRound for plannerStepIndex=1)
+      const afterB1 = [
+        userMsg('split batch test'),
+        assistantMsg('', '', b1.toolCalls),
+        toolResultMsg('sb-1', 'read_file', 'content-a'),
+      ];
+      const b2 = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-dp1-split-steer',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys',
+          tools: [TOOL_READ],
+          messages: afterB1,
+        }),
+      );
+      assert.equal(b2.toolCalls?.length, 1);
+      assert.equal(b2.toolCalls[0].id, 'sb-2');
+
+      // Batch 2 resume WITH mid-turn steer (taints plannerStepIndex=1 and removes Batch 1 PendingToolRound)
+      const doneRes = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-dp1-split-steer',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys',
+          tools: [TOOL_READ],
+          messages: [
+            ...afterB1,
+            assistantMsg('', '', b2.toolCalls),
+            toolResultMsg('sb-2', 'read_file', 'content-b'),
+            userMsg('steer mid-split'),
+          ],
+        }),
+      );
+      assert.equal(doneRes.text, 'Steered split done');
+
+      const sessStatus = runtime
+        .getStatus()
+        .sessions.find((s) => s.sessionId === 'sess-dp1-split-steer');
+      assert.equal(
+        sessStatus?.anchorCount,
+        1,
+        'tainted plannerStepIndex must invalidate earlier split-batch PendingToolRound',
+      );
+
+      // Forking at afterB1 must NOT fork mid-turn (falls back to Step 6 with <conversation_history>)
+      fake.enqueueScenario({ text: ['Fallback after tainted split'] });
+      await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-dp1-split-fork',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys',
+          tools: [TOOL_READ],
+          messages: [...afterB1, userMsg('try fork after b1')],
+        }),
+      );
+      assert.equal(fake.rpcLog.filter((r) => r.method === 'ForkConversation').length, 0);
+      const lastSend = fake.rpcLog.filter((r) => r.method === 'SendUserCascadeMessage').at(-1);
+      const sentText = (lastSend.body.items ?? []).map((i) => i.text).join('\n');
+      assert.ok(sentText.includes('<conversation_history>'));
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it('DP1 guard: max_tokens continuation turn suppresses sub-anchor recording across multiple Step 1 resumes', async () => {
+    const { runtime, fakes } = createTestRuntime({ longDecodeContinuations: 2 });
+    try {
+      await runtime.listModels();
+      const fake = fakes[0];
+
+      // Segment 1 hits max_tokens -> triggers continuationTurn marked in #continuationTurns
+      fake.enqueueScenario({
+        text: ['Part 1 '],
+        stopReason: 'STOP_REASON_MAX_TOKENS',
+      });
+
+      // Segment 2 (on continuationTurn): 2 sequential tool rounds -> final reply
+      fake.enqueueScenario(async (ctx) => {
+        const emit = (idx, step) => {
+          ctx.updateStep(idx, step);
+          ctx.pushUpdate({
+            status: 'CASCADE_RUN_STATUS_RUNNING',
+            mainTrajectoryUpdate: { stepsUpdate: { indices: [idx], steps: [structuredClone(step)] } },
+          });
+        };
+
+        emit(ctx.cascade.steps.length, {
+          type: 'CORTEX_STEP_TYPE_USER_INPUT',
+          status: 'CORTEX_STEP_STATUS_DONE',
+        });
+
+        for (const [id, file] of [
+          ['ct-1', 'c1.txt'],
+          ['ct-2', 'c2.txt'],
+        ]) {
+          const pIdx = ctx.cascade.steps.length;
+          emit(pIdx, {
+            type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+            status: 'CORTEX_STEP_STATUS_DONE',
+            plannerResponse: {
+              toolCalls: [{ id, name: 'read_file', argumentsJson: JSON.stringify({ path: file }) }],
+            },
+          });
+          ctx.addUsage({ inputTokens: 80, outputTokens: 15, cacheReadTokens: 0, cacheCreationTokens: 0 }, pIdx);
+
+          const gIdx = ctx.cascade.steps.length;
+          const gBase = {
+            type: 'CORTEX_STEP_TYPE_MCP_TOOL',
+            mcpTool: {
+              toolCall: { id, name: 'read_file', argumentsJson: JSON.stringify({ path: file }) },
+              toolName: 'read_file',
+            },
+          };
+          emit(gIdx, { ...gBase, status: 'CORTEX_STEP_STATUS_RUNNING' });
+          const res = await ctx.callMcpTool('read_file', { path: file });
+          if (ctx.signal.aborted) return;
+          emit(gIdx, {
+            ...gBase,
+            status: 'CORTEX_STEP_STATUS_DONE',
+            mcpTool: { ...gBase.mcpTool, resultString: JSON.stringify(res.result ?? {}) },
+          });
+        }
+
+        const pFinal = ctx.cascade.steps.length;
+        emit(pFinal, {
+          type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+          status: 'CORTEX_STEP_STATUS_DONE',
+          plannerResponse: { response: 'Done after continuation tools' },
+        });
+        ctx.addUsage({ inputTokens: 120, outputTokens: 20, cacheReadTokens: 0, cacheCreationTokens: 0 }, pFinal);
+        ctx.pushUpdate({ status: 'CASCADE_RUN_STATUS_IDLE' });
+      });
+
+      const r1 = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-dp1-cont',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys',
+          tools: [TOOL_READ],
+          messages: [userMsg('start long turn')],
+        }),
+      );
+      assert.equal(r1.text, 'Part 1 ');
+      assert.equal(r1.toolCalls?.length, 1);
+      assert.equal(r1.toolCalls[0].id, 'ct-1');
+
+      const afterCt1 = [
+        userMsg('start long turn'),
+        assistantMsg('Part 1 ', '', r1.toolCalls),
+        toolResultMsg('ct-1', 'read_file', 'c1-out'),
+      ];
+      const r2 = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-dp1-cont',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys',
+          tools: [TOOL_READ],
+          messages: afterCt1,
+        }),
+      );
+      assert.equal(r2.toolCalls?.length, 1);
+      assert.equal(r2.toolCalls[0].id, 'ct-2');
+
+      const r3 = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-dp1-cont',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys',
+          tools: [TOOL_READ],
+          messages: [
+            ...afterCt1,
+            assistantMsg('', '', r2.toolCalls),
+            toolResultMsg('ct-2', 'read_file', 'c2-out'),
+          ],
+        }),
+      );
+      assert.equal(r3.doneEvent?.stopReason, 'stop');
+      assert.equal(r3.text, 'Done after continuation tools');
+
+      const contStatus = runtime.getStatus().sessions.find((s) => s.sessionId === 'sess-dp1-cont');
+      assert.equal(
+        contStatus?.anchorCount,
+        1,
+        'continuation turn must suppress mid-turn sub-anchor recording across all Step 1 resumes',
+      );
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it('DP1 guard: interrupted Round 2 (Case 2b) commits and persists Round 1 sub-anchor with dirty=true and clamped metaCount', async () => {
+    const tempHome = mkdtempSync(join(tmpdir(), 'lgsvr-dp1-case2b-'));
+    const { runtime, fakes } = createTestRuntime(
+      { cancelTimeoutMs: 1_000 },
+      { persistentHomeDir: tempHome },
+    );
+
+    try {
+      await runtime.listModels();
+      const fake = fakes[0];
+
+      // Round 1 completes (P1 -> G1 DONE); Round 2 emits P2(DONE) + G2(RUNNING) and stalls until abort.
+      // On abort, G2 becomes CANCELED and CASCADE_RUN_STATUS_IDLE fires.
+      // Because P2 is DONE after resumePlannerStepIndex=1, isValidCanceledAnchorResult('step1_resume')
+      // returns false (Case 2b), yet Round 1's sub-anchor MUST still be committed and persisted.
+      fake.enqueueScenario(async (ctx) => {
+        const emit = (idx, step) => {
+          ctx.updateStep(idx, step);
+          ctx.pushUpdate({
+            status: 'CASCADE_RUN_STATUS_RUNNING',
+            mainTrajectoryUpdate: { stepsUpdate: { indices: [idx], steps: [structuredClone(step)] } },
+          });
+        };
+
+        emit(ctx.cascade.steps.length, {
+          type: 'CORTEX_STEP_TYPE_USER_INPUT',
+          status: 'CORTEX_STEP_STATUS_DONE',
+        });
+
+        // Round 1
+        const p1 = ctx.cascade.steps.length;
+        emit(p1, {
+          type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+          status: 'CORTEX_STEP_STATUS_DONE',
+          plannerResponse: {
+            toolCalls: [{ id: 'c2b-r1', name: 'read_file', argumentsJson: JSON.stringify({ path: 'r1.txt' }) }],
+          },
+        });
+        ctx.addUsage({ inputTokens: 100, outputTokens: 20, cacheReadTokens: 0, cacheCreationTokens: 0 }, p1);
+
+        const g1 = ctx.cascade.steps.length;
+        const g1Base = {
+          type: 'CORTEX_STEP_TYPE_MCP_TOOL',
+          mcpTool: {
+            toolCall: { id: 'c2b-r1', name: 'read_file', argumentsJson: JSON.stringify({ path: 'r1.txt' }) },
+            toolName: 'read_file',
+          },
+        };
+        emit(g1, { ...g1Base, status: 'CORTEX_STEP_STATUS_RUNNING' });
+        const r1 = await ctx.callMcpTool('read_file', { path: 'r1.txt' });
+        if (ctx.signal.aborted) return;
+        emit(g1, {
+          ...g1Base,
+          status: 'CORTEX_STEP_STATUS_DONE',
+          mcpTool: { ...g1Base.mcpTool, resultString: JSON.stringify(r1.result ?? {}) },
+        });
+
+        // Round 2: emits P2(DONE) with text + toolCall so text_delta triggers user abort before tool_use
+        const p2 = ctx.cascade.steps.length;
+        emit(p2, {
+          type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+          status: 'CORTEX_STEP_STATUS_DONE',
+          plannerResponse: {
+            response: 'Starting round 2...',
+            toolCalls: [{ id: 'c2b-r2', name: 'read_file', argumentsJson: JSON.stringify({ path: 'r2.txt' }) }],
+          },
+        });
+        const g2 = ctx.cascade.steps.length;
+        const g2Base = {
+          type: 'CORTEX_STEP_TYPE_MCP_TOOL',
+          mcpTool: {
+            toolCall: { id: 'c2b-r2', name: 'read_file', argumentsJson: JSON.stringify({ path: 'r2.txt' }) },
+            toolName: 'read_file',
+          },
+        };
+        emit(g2, { ...g2Base, status: 'CORTEX_STEP_STATUS_RUNNING' });
+
+        // Wait until CancelCascadeInvocation aborts ctx.signal
+        await new Promise((resolve) => {
+          if (ctx.signal.aborted) return resolve();
+          ctx.signal.addEventListener('abort', resolve, { once: true });
+        });
+        emit(g2, { ...g2Base, status: 'CORTEX_STEP_STATUS_CANCELED' });
+        ctx.pushUpdate({ status: 'CASCADE_RUN_STATUS_IDLE' });
+      });
+
+      const p1Res = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-dp1-case2b',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys',
+          tools: [TOOL_READ],
+          messages: [userMsg('run case 2b')],
+        }),
+      );
+      assert.equal(p1Res.toolCalls?.length, 1);
+
+      const afterR1 = [
+        userMsg('run case 2b'),
+        assistantMsg('', '', p1Res.toolCalls),
+        toolResultMsg('c2b-r1', 'read_file', 'r1-content'),
+      ];
+
+      const ac = new AbortController();
+      const gen = runtime.runTurn({
+        sessionId: 'sess-dp1-case2b',
+        ephemeral: false,
+        modelId: 'gemini-3-flash',
+        systemPrompt: 'sys',
+        tools: [TOOL_READ],
+        messages: afterR1,
+        signal: ac.signal,
+      });
+      for await (const ev of gen) {
+        if (ev.type === 'text_delta' && !ac.signal.aborted) {
+          ac.abort(new Error('user Esc during Round 2'));
+        }
+      }
+
+      const memStatus = runtime.getStatus().sessions.find((s) => s.sessionId === 'sess-dp1-case2b');
+      assert.ok(memStatus);
+      assert.equal(memStatus.dirty, true, 'Case 2b must keep dirty=true');
+      assert.equal(memStatus.anchorCount, 1, 'Case 2b must commit Round 1 sub-anchor');
+      assert.equal(memStatus.lastStepCount, 5, 'Case 2b must advance lastStepCount to cancelResult.finalStepCount');
+
+      // Verify persisted sessions.json has Round 1 sub-anchor, dirty=true, lastStepCount=5, and clamped metaCount
+      const persisted = JSON.parse(readFileSync(join(tempHome, 'sessions.json'), 'utf8'));
+      const entry = persisted.sessions.find((s) => s.sessionId === 'sess-dp1-case2b');
+      assert.ok(entry);
+      assert.equal(entry.dirty, true);
+      assert.equal(entry.lastStepCount, 5);
+      assert.equal(entry.turnAnchors.length, 1);
+      assert.equal(entry.turnAnchors[0].stepCount, 3);
+      assert.ok(entry.turnAnchors[0].metaCount <= entry.lastMetaCount);
+
+      // Next turn after Round 1 natively reverts to stepIndex=2 with zero <conversation_history>
+      fake.enqueueScenario({ text: ['Recovered natively after Round 1'] });
+      const recoverRes = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-dp1-case2b',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys',
+          tools: [TOOL_READ],
+          messages: [...afterR1, userMsg('continue from round 1')],
+        }),
+      );
+      assert.equal(recoverRes.text, 'Recovered natively after Round 1');
+      const revertCalls = fake.rpcLog.filter((r) => r.method === 'RevertToCascadeStep');
+      assert.equal(revertCalls.length, 1);
+      assert.equal(revertCalls[0].body.stepIndex, 2);
+      const lastSend = fake.rpcLog.filter((r) => r.method === 'SendUserCascadeMessage').at(-1);
+      const sentText = (lastSend.body.items ?? []).map((i) => i.text).join('\n');
+      assert.ok(!sentText.includes('<conversation_history>'));
+    } finally {
+      await runtime.dispose();
+      rmSync(tempHome, { recursive: true, force: true });
+    }
+  });
+
+  it('DP1 guard: mid-parallel-batch split (selecting 1 of 2 parallel tools) falls back to prior anchor + <conversation_history>', async () => {
+    const { runtime, fakes } = createTestRuntime();
+    try {
+      await runtime.listModels();
+      const fake = fakes[0];
+
+      // Turn 1: baseline anchor at stepCount=2
+      fake.enqueueScenario({ text: ['Turn 1 baseline'] });
+      const t1 = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-dp1-par',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys',
+          tools: [TOOL_READ],
+          messages: [userMsg('turn 1')],
+        }),
+      );
+      assert.equal(t1.text, 'Turn 1 baseline');
+
+      // Turn 2: 2-tool parallel batch -> final reply
+      fake.enqueueScenario({
+        toolBatches: [
+          [
+            { id: 'par-a', name: 'read_file', args: { path: 'a.txt' } },
+            { id: 'par-b', name: 'read_file', args: { path: 'b.txt' } },
+          ],
+        ],
+        postToolText: ['Both parallel tools done'],
+      });
+      const turn1History = [userMsg('turn 1'), assistantMsg('Turn 1 baseline')];
+      const p1 = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-dp1-par',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys',
+          tools: [TOOL_READ],
+          messages: [...turn1History, userMsg('run two parallel')],
+        }),
+      );
+      assert.equal(p1.toolCalls?.length, 2);
+
+      const p2 = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-dp1-par',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys',
+          tools: [TOOL_READ],
+          messages: [
+            ...turn1History,
+            userMsg('run two parallel'),
+            assistantMsg('', '', p1.toolCalls),
+            toolResultMsg('par-a', 'read_file', 'res-a'),
+            toolResultMsg('par-b', 'read_file', 'res-b'),
+          ],
+        }),
+      );
+      assert.equal(p2.text, 'Both parallel tools done');
+
+      // Selecting only 1 of the 2 parallel toolResults cannot match the full parallel sub-anchor;
+      // must fall back to Turn 1's anchor (stepIndex=1) and replay the partial turn via <conversation_history>.
+      fake.enqueueScenario({ text: ['Recovered from prior anchor'] });
+      const splitRes = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-dp1-par',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys',
+          tools: [TOOL_READ],
+          messages: [
+            ...turn1History,
+            userMsg('run two parallel'),
+            assistantMsg('', '', p1.toolCalls),
+            toolResultMsg('par-a', 'read_file', 'res-a'),
+            userMsg('continue with only par-a'),
+          ],
+        }),
+      );
+      assert.equal(splitRes.text, 'Recovered from prior anchor');
+
+      const revertCalls = fake.rpcLog.filter((r) => r.method === 'RevertToCascadeStep');
+      assert.equal(revertCalls.length, 1);
+      assert.equal(revertCalls[0].body.stepIndex, 1, 'must revert to Turn 1 anchor stepIndex=1');
+      const lastSend = fake.rpcLog.filter((r) => r.method === 'SendUserCascadeMessage').at(-1);
+      const sentText = (lastSend.body.items ?? []).map((i) => i.text).join('\n');
+      assert.ok(sentText.includes('<conversation_history>'), 'partial parallel split must replay delta via <conversation_history>');
+      assert.ok(sentText.includes('res-a'));
+      assert.ok(sentText.includes('continue with only par-a'));
     } finally {
       await runtime.dispose();
     }

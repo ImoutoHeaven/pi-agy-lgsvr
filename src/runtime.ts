@@ -194,6 +194,19 @@ interface TurnExecutionOutcome {
 
 type CancelAnchorOrigin = 'initial_turn' | 'step1_resume' | 'step0_parked';
 
+interface PendingToolRound {
+  readonly prefixKeys: readonly string[];
+  readonly plannerStepIndex: number;
+  readonly metaCount: number;
+  readonly knownTools: Readonly<Record<string, string>>;
+  readonly routedViaCallTool: readonly string[];
+}
+
+interface TurnSubAnchorState {
+  readonly rounds: PendingToolRound[];
+  readonly taintedPlannerSteps: Set<number>;
+}
+
 interface ToolDeltaResult {
   deltaText: string;
   nextKnown: Map<string, string>;
@@ -1348,6 +1361,86 @@ function isValidCanceledAnchorResult(
   return sawDoneTool;
 }
 
+function extractCompletedToolRoundAnchors(
+  state: TurnSubAnchorState | undefined,
+  deltaSteps: readonly CortexStep[],
+  finalStepCount: number,
+  finalMetaCount: number,
+): TurnAnchor[] {
+  if (state === undefined || state.rounds.length === 0 || deltaSteps.length === 0) {
+    return [];
+  }
+  const deltaStartIndex = finalStepCount - deltaSteps.length;
+  if (deltaStartIndex < 0) {
+    return [];
+  }
+
+  const latestByPlanner = new Map<number, PendingToolRound>();
+  for (const round of state.rounds) {
+    if (state.taintedPlannerSteps.has(round.plannerStepIndex)) {
+      continue;
+    }
+    latestByPlanner.set(round.plannerStepIndex, round);
+  }
+
+  const orderedRounds = Array.from(latestByPlanner.values()).sort(
+    (a, b) => a.plannerStepIndex - b.plannerStepIndex,
+  );
+
+  const anchors: TurnAnchor[] = [];
+  for (const round of orderedRounds) {
+    if (round.plannerStepIndex < deltaStartIndex) {
+      continue;
+    }
+    const plannerOffset = round.plannerStepIndex - deltaStartIndex;
+    const plannerStep = deltaSteps[plannerOffset];
+    if (
+      !plannerStep ||
+      plannerStep.type !== 'CORTEX_STEP_TYPE_PLANNER_RESPONSE' ||
+      plannerStep.status !== 'CORTEX_STEP_STATUS_DONE'
+    ) {
+      continue;
+    }
+
+    let lastToolOffset = -1;
+    let validRange = true;
+    for (let offset = plannerOffset + 1; offset < deltaSteps.length; offset++) {
+      const step = deltaSteps[offset];
+      if (!step) {
+        validRange = false;
+        break;
+      }
+      if (step.type === 'CORTEX_STEP_TYPE_PLANNER_RESPONSE') {
+        break;
+      }
+      if (!isToolExecutionStepType(step.type) || step.status !== 'CORTEX_STEP_STATUS_DONE') {
+        validRange = false;
+        break;
+      }
+      lastToolOffset = offset;
+    }
+
+    if (!validRange || lastToolOffset < 0) {
+      continue;
+    }
+
+    const stepCount = deltaStartIndex + lastToolOffset + 1;
+    if (stepCount >= finalStepCount) {
+      continue;
+    }
+
+    anchors.push({
+      prefixKeys: [...round.prefixKeys],
+      stepCount,
+      metaCount: Math.min(round.metaCount, finalMetaCount),
+      knownTools: { ...round.knownTools },
+      routedViaCallTool: [...round.routedViaCallTool],
+    });
+  }
+
+  return anchors;
+}
+
 function assertSafePersistencePath(targetPath: string, label: string): void {
   try {
     assertNoSymlinkAncestors(targetPath, label);
@@ -1570,6 +1663,8 @@ export class LgsvrRuntime {
   readonly #persistedSessions = new Map<string, PersistedCascadeSession>();
   readonly #verifiedPersistedCascades = new Set<string>();
   readonly #activeEphemeralTurns = new Set<ActiveTurnHandle>();
+  readonly #turnSubAnchors = new WeakMap<ActiveTurnHandle, TurnSubAnchorState>();
+  readonly #continuationTurns = new WeakSet<ActiveTurnHandle>();
   #lastStartedSessionsHomeDir: string | null | undefined = undefined;
   #loadedSessionsHomeDir: string | null = null;
   #sessionsLoadCorruptedHomeDir: string | null = null;
@@ -2005,6 +2100,33 @@ export class LgsvrRuntime {
                 existingSession.routedViaCallTool = toolDelta.nextRouted;
                 expectedTurn.expectedPreToolPrefixKeys = [...incomingPrefixKeys];
                 saveResidentIfCurrent(existingSession);
+
+                if (!this.#continuationTurns.has(expectedTurn)) {
+                  const plannerIdx = expectedTurn.activePlannerStepIndex;
+                  if (plannerIdx >= 0) {
+                    let subState = this.#turnSubAnchors.get(expectedTurn);
+                    if (subState === undefined) {
+                      subState = { rounds: [], taintedPlannerSteps: new Set<number>() };
+                      this.#turnSubAnchors.set(expectedTurn, subState);
+                    }
+                    if (queuedUserMessages.length > 0) {
+                      subState.taintedPlannerSteps.add(plannerIdx);
+                      for (let i = subState.rounds.length - 1; i >= 0; i--) {
+                        if (subState.rounds[i]?.plannerStepIndex === plannerIdx) {
+                          subState.rounds.splice(i, 1);
+                        }
+                      }
+                    } else if (!subState.taintedPlannerSteps.has(plannerIdx)) {
+                      subState.rounds.push({
+                        prefixKeys: [...incomingPrefixKeys],
+                        plannerStepIndex: plannerIdx,
+                        metaCount: expectedTurn.phaseMetaWatermark,
+                        knownTools: Object.fromEntries(existingSession.knownTools),
+                        routedViaCallTool: Array.from(existingSession.routedViaCallTool),
+                      });
+                    }
+                  }
+                }
 
                 yield* this.#drainTurnWithContinuations({
                   host,
@@ -5078,7 +5200,12 @@ export class LgsvrRuntime {
             this.#sessions.get(boundSession.sessionId) === boundSession &&
             boundSession.activeTurn === currentTurn
           ) {
-            this.#finalizeSessionDone(boundSession, incomingPrefixKeys, state.outcome);
+            this.#finalizeSessionDone(
+              boundSession,
+              incomingPrefixKeys,
+              state.outcome,
+              currentTurn,
+            );
           }
           yield finalDoneEvent;
           return;
@@ -5128,6 +5255,7 @@ export class LgsvrRuntime {
         inactivityTimeoutMs: this.#config.turnInactivityTimeoutMs,
         allowEmptyOutput: true,
       });
+      this.#continuationTurns.add(continuationTurn);
 
       currentTurn = continuationTurn;
       state.activeTurn = continuationTurn;
@@ -5265,11 +5393,42 @@ export class LgsvrRuntime {
     this.#syncResidentToPersistedAndSave(session);
   }
 
+  #appendSubAnchors(session: CascadeSession, subAnchors: readonly TurnAnchor[]): void {
+    if (subAnchors.length === 0) {
+      return;
+    }
+    const ordered = [...subAnchors].sort((a, b) => a.stepCount - b.stepCount);
+    for (const anchor of ordered) {
+      const trailing =
+        session.turnAnchors.length > 0
+          ? session.turnAnchors[session.turnAnchors.length - 1]
+          : undefined;
+      if (
+        trailing !== undefined &&
+        (anchor.stepCount <= trailing.stepCount ||
+          areStringArraysEqual(trailing.prefixKeys, anchor.prefixKeys))
+      ) {
+        continue;
+      }
+      session.turnAnchors.push(anchor);
+    }
+  }
+
   #finalizeSessionDone(
     session: CascadeSession,
     incomingPrefixKeys: readonly string[],
     outcome: TurnExecutionOutcome,
+    currentTurn: ActiveTurnHandle,
   ): void {
+    if (currentTurn.settledDeltaSteps !== undefined) {
+      const subAnchors = extractCompletedToolRoundAnchors(
+        this.#turnSubAnchors.get(currentTurn),
+        currentTurn.settledDeltaSteps,
+        outcome.finalStepCount,
+        outcome.finalMetaCount,
+      );
+      this.#appendSubAnchors(session, subAnchors);
+    }
     const finalAssistantMsg: NormalizedAssistantMessage = {
       role: 'assistant',
       text: outcome.accumulatedText,
@@ -5393,9 +5552,27 @@ export class LgsvrRuntime {
           this.#hostGeneration === expectedHostGeneration &&
           this.#sessions.get(session.sessionId) === session &&
           session.activeTurn === turn &&
-          isValidCanceledAnchorResult(origin, cancelResult, minExclusiveStepCount)
+          cancelResult.settledIdle &&
+          cancelResult.deltaSteps !== undefined &&
+          cancelResult.finalStepCount !== undefined
         ) {
-          this.#finalizeSessionCanceled(session, anchorPrefixKeys, cancelResult);
+          const finalMetaCount = cancelResult.finalMetaCount ?? session.lastMetaCount;
+          const subAnchors = extractCompletedToolRoundAnchors(
+            this.#turnSubAnchors.get(turn),
+            cancelResult.deltaSteps,
+            cancelResult.finalStepCount,
+            finalMetaCount,
+          );
+          if (isValidCanceledAnchorResult(origin, cancelResult, minExclusiveStepCount)) {
+            this.#appendSubAnchors(session, subAnchors);
+            this.#finalizeSessionCanceled(session, anchorPrefixKeys, cancelResult);
+          } else if (subAnchors.length > 0) {
+            this.#appendSubAnchors(session, subAnchors);
+            session.lastStepCount = Math.max(session.lastStepCount, cancelResult.finalStepCount);
+            session.lastMetaCount = Math.max(session.lastMetaCount, finalMetaCount);
+            session.dirty = true;
+            this.#syncResidentToPersistedAndSave(session);
+          }
         }
       } else {
         await turn.cancel();
