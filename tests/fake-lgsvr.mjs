@@ -324,7 +324,6 @@ function sliceMetadataUpToStep(cascade, maxStepIndex) {
  * Creates a programmable 100% offline fake LanguageServerService Connect-RPC server
  * bound to `127.0.0.1:0`, aligned with real `language_server.exe` binary wire contracts:
  * - 256-step `GetCascadeTrajectorySteps` clamping + `stepOffset`
- * - Strict `0 <= stepIndex < steps.length - 1` `RevertToCascadeStep` bounds + non-terminal rejection
  * - 0-based inclusive `ForkConversation` returning `{ newCascadeId, forkedAtStepIndex }`
  * - `RefreshMcpServers({ shallow: true, serverName: 'host' })` in-place reload vs non-shallow skip
  * - Concurrent multi-cascade SSE streaming & `_meta["antigravity.google/conversation_id"]` MCP calls
@@ -338,8 +337,12 @@ export async function createFakeLgsvr(options = {}) {
   const requireForkAtTurnBoundary = options.requireForkAtTurnBoundary ?? true;
   let hasValidAuth = options.hasValidAuth ?? true;
   let modelsMap = structuredClone(options.models ?? DEFAULT_FAKE_MODELS);
-  let failRevert = options.failRevert ?? false;
   let failFork = options.failFork ?? false;
+  let appendForkNotice = options.appendForkNotice ?? false;
+  let extraForkSteps = Array.isArray(options.extraForkSteps)
+    ? structuredClone(options.extraForkSteps)
+    : [];
+  let failNextGetSteps = false;
   let failNextSteerSend = false;
   const sendInitialIdle = options.sendInitialIdle ?? true;
   let cancelSettleDelayMs = options.cancelSettleDelayMs ?? 0;
@@ -1157,6 +1160,14 @@ export async function createFakeLgsvr(options = {}) {
         }
 
         case 'GetCascadeTrajectorySteps': {
+          if (failNextGetSteps) {
+            failNextGetSteps = false;
+            sendConnectJson(res, 503, {
+              code: 'unavailable',
+              message: 'Simulated GetCascadeTrajectorySteps failure',
+            });
+            return;
+          }
           const cascade = cascades.get(body.cascadeId);
           if (!cascade) {
             sendConnectJson(res, 404, {
@@ -1268,58 +1279,6 @@ export async function createFakeLgsvr(options = {}) {
           return;
         }
 
-        case 'RevertToCascadeStep': {
-          if (failRevert) {
-            sendConnectJson(res, 412, {
-              code: 'failed_precondition',
-              message: 'Simulated RevertToCascadeStep failure',
-            });
-            return;
-          }
-          const cascade = cascades.get(body.cascadeId);
-          if (!cascade) {
-            sendConnectJson(res, 404, {
-              code: 'not_found',
-              message: `Unknown cascadeId: ${body.cascadeId}`,
-            });
-            return;
-          }
-
-          const stepIndex = body.stepIndex ?? 0;
-          if (
-            typeof stepIndex !== 'number' ||
-            !Number.isInteger(stepIndex) ||
-            stepIndex < 0 ||
-            stepIndex >= cascade.steps.length - 1
-          ) {
-            sendConnectJson(res, 400, {
-              code: 'invalid_argument',
-              message: `step_index out of bounds: ${String(stepIndex)} (steps=${cascade.steps.length})`,
-            });
-            return;
-          }
-
-          for (let i = stepIndex + 1; i < cascade.steps.length; i++) {
-            const removedStatus = cascade.steps[i]?.status;
-            if (NON_TERMINAL_STEP_STATUSES.has(removedStatus)) {
-              sendConnectJson(res, 412, {
-                code: 'failed_precondition',
-                message: `cannot revert non-terminal step at index ${i} (status=${String(removedStatus)})`,
-              });
-              return;
-            }
-          }
-
-          const { nextMeta, nextIndices } = sliceMetadataUpToStep(cascade, stepIndex);
-          cascade.steps = cascade.steps.slice(0, stepIndex + 1);
-          cascade.generatorMetadata = nextMeta;
-          cascade.metaStepIndices = nextIndices;
-          persistCascade(cascade);
-
-          sendConnectJson(res, 200, {});
-          return;
-        }
-
         case 'ForkConversation': {
           if (failFork) {
             sendConnectJson(res, 412, {
@@ -1380,14 +1339,16 @@ export async function createFakeLgsvr(options = {}) {
           const newCascadeId = allocateCascadeId();
           const { nextMeta, nextIndices } = sliceMetadataUpToStep(source, forkAt);
           const forkedSteps = structuredClone(source.steps.slice(0, forkAt + 1));
-          if (
-            source.steps[forkAt]?.status === 'CORTEX_STEP_STATUS_CANCELED' ||
-            isMidTurnToolBoundary
-          ) {
+          if (appendForkNotice) {
             forkedSteps.push({
               type: 'CORTEX_STEP_TYPE_SYSTEM_MESSAGE',
               status: 'CORTEX_STEP_STATUS_DONE',
             });
+          }
+          if (extraForkSteps.length > 0) {
+            for (const extra of extraForkSteps) {
+              forkedSteps.push(structuredClone(extra));
+            }
           }
           const forkedRecord = {
             cascadeId: newCascadeId,
@@ -1568,11 +1529,17 @@ export async function createFakeLgsvr(options = {}) {
     setHasValidAuth(val) {
       hasValidAuth = Boolean(val);
     },
-    setFailRevert(val) {
-      failRevert = Boolean(val);
-    },
     setFailFork(val) {
       failFork = Boolean(val);
+    },
+    setAppendForkNotice(val) {
+      appendForkNotice = Boolean(val);
+    },
+    setExtraForkSteps(steps) {
+      extraForkSteps = Array.isArray(steps) ? structuredClone(steps) : [];
+    },
+    setFailNextGetSteps(val) {
+      failNextGetSteps = Boolean(val);
     },
     setFailNextSteerSend(val) {
       failNextSteerSend = Boolean(val);

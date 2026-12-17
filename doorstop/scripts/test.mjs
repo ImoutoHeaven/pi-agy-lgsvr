@@ -22,6 +22,11 @@ const CURATED_MOD_CHECKS = [
   },
   { name: 'context-1m', patchCount: 3 },
   {
+    name: 'no-fork-notice',
+    patchCount: 1,
+    requiredSymbolSuffixes: ['(*CascadeManager).appendForkNotice'],
+  },
+  {
     name: 'no-tool-output-truncation',
     patchCount: 5,
     forbiddenSymbolSubstrings: ['newOutputTruncationDecoratorV2026_10'],

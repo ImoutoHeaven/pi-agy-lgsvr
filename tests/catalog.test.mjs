@@ -808,8 +808,8 @@ describe('formatQuotaReport', () => {
   });
 });
 
-describe('fake-lgsvr binary wire contract alignment (pagination, revert, fork, shallow MCP refresh, concurrent turns, durable store)', () => {
-  it('enforces 256-step clamping, strict RevertToCascadeStep/ForkConversation bounds, shallow RefreshMcpServers, per-cascade MCP meta, and trajectoryStore persistence', async () => {
+describe('fake-lgsvr binary wire contract alignment (pagination, fork, shallow MCP refresh, concurrent turns, durable store)', () => {
+  it('enforces 256-step clamping, strict ForkConversation bounds, shallow RefreshMcpServers, per-cascade MCP meta, and trajectoryStore persistence', async () => {
     const bridge = await createMcpBridge();
     const store = createTrajectoryStore();
     let fake1 = null;
@@ -871,9 +871,9 @@ describe('fake-lgsvr binary wire contract alignment (pagination, revert, fork, s
       const all300 = await fetchAllTrajectorySteps(client1, 'cas-300');
       assert.equal(all300.length, 300);
 
-      // 4. RevertToCascadeStep strict 0 <= stepIndex < steps.length - 1 & metadata trimming
+      // 4. ForkConversation: rejects USER_INPUT step (0), accepts turn-boundary step (1), returns { newCascadeId, forkedAtStepIndex }
       fake1.seedSteps(
-        'cas-rev',
+        'cas-fork',
         [
           { type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE' },
           {
@@ -881,74 +881,24 @@ describe('fake-lgsvr binary wire contract alignment (pagination, revert, fork, s
             status: 'CORTEX_STEP_STATUS_DONE',
             plannerResponse: { response: 'turn1' },
           },
-          { type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE' },
-          {
-            type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
-            status: 'CORTEX_STEP_STATUS_RUNNING',
-            plannerResponse: { response: 'turn2-running' },
-          },
         ],
         {
-          generatorMetadata: [
-            { chatModel: { usage: { inputTokens: 10, outputTokens: 5 } } },
-            { chatModel: { usage: { inputTokens: 30, outputTokens: 8 } } },
-          ],
-          metaStepIndices: [1, 3],
+          generatorMetadata: [{ chatModel: { usage: { inputTokens: 10, outputTokens: 5 } } }],
+          metaStepIndices: [1],
         },
       );
-
-      // Non-terminal trailing step (RUNNING) rejected with failed_precondition
       await assert.rejects(
-        () =>
-          client1.revertToCascadeStep({
-            cascadeId: 'cas-rev',
-            stepIndex: 1,
-            conversationOnly: true,
-          }),
-        (err) => err instanceof LgsvrError && err.code === 'failed_precondition',
-      );
-
-      // Mark step 3 DONE, then verify stepIndex === steps.length - 1 (3) is rejected ("step_index out of bounds")
-      fake1.cascades.get('cas-rev').steps[3].status = 'CORTEX_STEP_STATUS_DONE';
-      await assert.rejects(
-        () =>
-          client1.revertToCascadeStep({
-            cascadeId: 'cas-rev',
-            stepIndex: 3,
-            conversationOnly: true,
-          }),
-        (err) =>
-          err instanceof LgsvrError &&
-          err.code === 'invalid_argument' &&
-          /step_index out of bounds/.test(err.message),
-      );
-
-      // Valid revert to stepIndex: 1 keeps steps[0..1] (2 steps) and trims metadata to 1 entry
-      await client1.revertToCascadeStep({
-        cascadeId: 'cas-rev',
-        stepIndex: 1,
-        conversationOnly: true,
-      });
-      const afterRevertSteps = await fetchAllTrajectorySteps(client1, 'cas-rev');
-      const afterRevertMeta = await client1.getCascadeTrajectoryGeneratorMetadata({
-        cascadeId: 'cas-rev',
-      });
-      assert.equal(afterRevertSteps.length, 2);
-      assert.equal(afterRevertMeta.generatorMetadata?.length, 1);
-
-      // 5. ForkConversation: rejects USER_INPUT step (0), accepts turn-boundary step (1), returns { newCascadeId, forkedAtStepIndex }
-      await assert.rejects(
-        () => client1.forkConversation({ sourceCascadeId: 'cas-rev', forkAtStepIndex: 0 }),
+        () => client1.forkConversation({ sourceCascadeId: 'cas-fork', forkAtStepIndex: 0 }),
         (err) => err instanceof LgsvrError && err.code === 'failed_precondition',
       );
       const forkRes = await client1.forkConversation({
-        sourceCascadeId: 'cas-rev',
+        sourceCascadeId: 'cas-fork',
         forkAtStepIndex: 1,
       });
       assert.ok(typeof forkRes.newCascadeId === 'string' && forkRes.newCascadeId.length > 0);
       assert.equal(forkRes.forkedAtStepIndex, 1);
 
-      // 6. Concurrent multi-cascade turns with per-cascade _meta["antigravity.google/conversation_id"]
+      // 5. Concurrent multi-cascade turns with per-cascade _meta["antigravity.google/conversation_id"]
       const cA = (await client1.startCascade({ source: 1, requestedModel: 'MODEL_PLACEHOLDER_M18' }))
         .cascadeId;
       const cB = (await client1.startCascade({ source: 1, requestedModel: 'MODEL_PLACEHOLDER_M18' }))

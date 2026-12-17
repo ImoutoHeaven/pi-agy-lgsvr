@@ -142,7 +142,7 @@ export function getEnvCaseInsensitive(env: NodeJS.ProcessEnv, key: string): stri
 }
 
 // ---------------------------------------------------------------------------
-// Required Doorstop Mods (21 Cascade-Engine Mods, Spec §3.3)
+// Required Doorstop Mods (22 Cascade-Engine Mods, Spec §3.3)
 // ---------------------------------------------------------------------------
 
 export const REQUIRED_MOD_NAMES = [
@@ -153,6 +153,7 @@ export const REQUIRED_MOD_NAMES = [
   'no-customization-truncation',
   'no-default-prompt',
   'no-dynamic-reminders',
+  'no-fork-notice',
   'no-lazy-mcp',
   'no-mcp-desc-prefix',
   'no-mcp-prefix',
@@ -285,7 +286,7 @@ export interface TestHostOverrides {
 }
 
 // ---------------------------------------------------------------------------
-// Connect-RPC Wire DTOs (12 LanguageServerService RPCs, Spec §3.1)
+// Connect-RPC Wire DTOs (11 LanguageServerService RPCs, Spec §3.1)
 // ---------------------------------------------------------------------------
 
 export type EmptyObject = Record<string, never>;
@@ -522,16 +523,7 @@ export interface CancelCascadeInvocationRequest {
 
 export type CancelCascadeInvocationResponse = EmptyObject;
 
-// 10. RevertToCascadeStep
-export interface RevertToCascadeStepRequest {
-  cascadeId: string;
-  stepIndex: number;
-  conversationOnly: true;
-}
-
-export type RevertToCascadeStepResponse = EmptyObject;
-
-// 11. ForkConversation
+// 10. ForkConversation
 export interface ForkConversationRequest {
   sourceCascadeId: string;
   forkAtStepIndex: number;
@@ -542,7 +534,7 @@ export interface ForkConversationResponse {
   forkedAtStepIndex?: number;
 }
 
-// 12. DeleteCascadeTrajectory
+// 11. DeleteCascadeTrajectory
 export interface DeleteCascadeTrajectoryRequest {
   cascadeId: string;
 }

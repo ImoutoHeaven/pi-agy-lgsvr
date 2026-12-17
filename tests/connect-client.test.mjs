@@ -76,7 +76,7 @@ describe('ConnectClient & L0 redactSecrets', () => {
     );
   });
 
-  it('covers all 12 LanguageServerService RPC paths, updated wire DTOs, headers, and JSON framing', async () => {
+  it('covers all 11 LanguageServerService RPC paths, updated wire DTOs, headers, and JSON framing', async () => {
     const csrfToken = 'csrf-secret-token-12345';
     const seen = [];
 
@@ -148,7 +148,6 @@ describe('ConnectClient & L0 redactSecrets', () => {
             generatorMetadata: [{ chatModel: { usage: { inputTokens: 10, outputTokens: 20 } } }],
           },
           CancelCascadeInvocation: {},
-          RevertToCascadeStep: {},
           ForkConversation: {
             newCascadeId: `fork-of-${reqJson.sourceCascadeId}`,
             forkedAtStepIndex: reqJson.forkAtStepIndex,
@@ -201,12 +200,6 @@ describe('ConnectClient & L0 redactSecrets', () => {
 
         await client.cancelCascadeInvocation({ cascadeId: 'cas-1' });
 
-        await client.revertToCascadeStep({
-          cascadeId: 'cas-1',
-          stepIndex: 2,
-          conversationOnly: true,
-        });
-
         const forked = await client.forkConversation({
           sourceCascadeId: 'cas-1',
           forkAtStepIndex: 2,
@@ -218,7 +211,7 @@ describe('ConnectClient & L0 redactSecrets', () => {
       },
     );
 
-    assert.equal(seen.length, 12);
+    assert.equal(seen.length, 11);
     const expectedMethods = [
       'GetAuthStatus',
       'GetAvailableModels',
@@ -229,7 +222,6 @@ describe('ConnectClient & L0 redactSecrets', () => {
       'GetCascadeTrajectorySteps',
       'GetCascadeTrajectoryGeneratorMetadata',
       'CancelCascadeInvocation',
-      'RevertToCascadeStep',
       'ForkConversation',
       'DeleteCascadeTrajectory',
     ];

@@ -11,24 +11,24 @@ Host Harness
   └── index.ts (L5: provider "antigravity-lgsvr", globalThis singleton, quota status pill & alerts, cache_warming_decision, /agy-lgsvr)
         ├── src/pi-adapter.ts (L4: TranscriptContext <-> RuntimeLike, wire-honest thinkingLevelMap, error formatting)
         └── src/daemon.ts (L3.5: per-toolsetHash shared HTTP+NDJSON daemon pool, daemon.lock election, auto-restart, /v1/lease)
-              └── src/runtime.ts (L3: 64 concurrent sessions, pure native tools/list, sessions.json, 6-step recovery)
+              └── src/runtime.ts (L3: 64 concurrent sessions, pure native tools/list, sessions.json, 4-stage fork-only recovery)
                     ├── src/catalog.ts (L2: live GetAvailableModels catalog + 120s TTL quota cache)
                     ├── src/turn-coordinator.ts (L2: StreamAgentStateUpdates + dual watermarks + batch parking)
                     ├── src/mcp-bridge.ts (L1: 127.0.0.1:0 Streamable HTTP/SSE per-cascade MCP bridge, server name "host")
                     ├── src/server-process.ts (L2: owner.lock + per-spawn --config_dir + GetAuthStatus readiness)
-                    │     └── src/doorstop.ts (L1: 21-mod C11 parity preflight & per-PID doorstop.log verification)
+                    │     └── src/doorstop.ts (L1: 22-mod C11 parity preflight & per-PID doorstop.log verification)
                     └── src/connect-client.ts (L1: node:http Connect-RPC unary JSON + 5-byte framed streaming)
                           └── src/types.ts (L0: domain types, wire DTOs, LgsvrError, redactSecrets, RuntimeLike contracts)
 ```
 
 Core capabilities and invariants:
 - **Cascade RPC only**: Zero ACP stdio JSON-RPC, zero `agy -p` / `agy usage` CLI shelling, zero SQLite trajectory DB truncation, and zero log scraping.
-- **Doorstop-only production runtime**: Production execution requires `dbghelp.dll` and all 21 enabled `lgsvr-mods/*.json` (including `allow-midturn-fork` for mid-turn tool-batch forks and `context-1m` for full 1M context retention alongside `no-builtin-tools`, `no-default-prompt`, `no-sonar-monitoring`, `parallel-mcp-tools`, `no-checkpoint`, and truncation/timeout removal mods) next to `language_server.exe`. Missing/disabled mods, symlinks, or `AGY_DOORSTOP_DISABLE=1` fail closed.
+- **Doorstop-only production runtime**: Production execution requires `dbghelp.dll` and all 22 enabled `lgsvr-mods/*.json` (including `allow-midturn-fork` for mid-turn tool-batch forks, `no-fork-notice` for 1:1 `<fork_notice>`-free forks, and `context-1m` for full 1M context retention alongside `no-builtin-tools`, `no-default-prompt`, `no-sonar-monitoring`, `parallel-mcp-tools`, `no-checkpoint`, and truncation/timeout removal mods) next to `language_server.exe`. Missing/disabled mods, symlinks, or `AGY_DOORSTOP_DISABLE=1` fail closed.
 - **Toolset-sharded shared daemon & pure native tools**: Concurrent Pi processes and RPC subagents with identical outbound toolsets share one `language_server.exe` daemon under `<home>/toolsets/<toolsetKey>/` (supporting up to 64 concurrent live sessions per daemon, auto-restarting cleanly on code/binary updates, and auto-exiting after 60s idle). Distinct toolsets shard cleanly onto separate daemons with 100% pure native typed `FunctionDeclaration`s (zero `call_tool` wrapper or `<harness_tool_update>` prompt workarounds).
-- **Durable trajectory recovery, native `/tree` & `/fork`, and multimodal replay**: Persists a 512-session LRU index in `<toolsetDir>/sessions.json`, verifies trajectories lazily across restarts via `GetCascadeTrajectorySteps`, records authoritative mid-turn tool-batch `TurnAnchor`s for native `/tree` and `/fork` without `<conversation_history>` replay, preserves sibling `/tree` branches non-destructively via `ForkConversation` and zero-copy tip adoption (reserving in-place `RevertToCascadeStep` for tip-only cleanup), and replays up to 32 historical images (20 MiB cap) on fallback/delta turns.
+- **Durable trajectory recovery, native `/tree` & `/fork`, and multimodal replay**: Persists a 512-session LRU index in `<toolsetDir>/sessions.json`, verifies trajectories lazily across restarts via `GetCascadeTrajectorySteps`, records authoritative mid-turn tool-batch `TurnAnchor`s for native `/tree` and `/fork` without `<conversation_history>` replay, resolves every persistent turn through a monotonic 4-stage fork-only pipeline (`Adopt → Continue → Fork → Replay`, zero `RevertToCascadeStep`) that preserves sibling `/tree` branches non-destructively while immediately deleting superseded failed-tail cascades, and replays up to 32 historical images (20 MiB cap) on fallback/delta turns.
 - **Loopback & secret hygiene**: Local Connect-RPC, daemon HTTP/NDJSON, and MCP HTTP/SSE servers bind strictly to `127.0.0.1`. `--csrf_token` flags, CSRF headers, bearer tokens, `ya29.*` tokens, OAuth query parameters, and JSON-quoted credential fields are redacted across errors and diagnostics.
 
-Full technical specifications: [`docs/specs/pi-agy-lgsvr-mva.md`](docs/specs/pi-agy-lgsvr-mva.md), [`docs/specs/native-tree-and-midturn-anchors.md`](docs/specs/native-tree-and-midturn-anchors.md), and [`docs/specs/shared-runtime-daemon.md`](docs/specs/shared-runtime-daemon.md).
+Full technical specifications: [`docs/specs/pi-agy-lgsvr-mva.md`](docs/specs/pi-agy-lgsvr-mva.md), [`docs/specs/native-tree-and-midturn-anchors.md`](docs/specs/native-tree-and-midturn-anchors.md), [`docs/specs/shared-runtime-daemon.md`](docs/specs/shared-runtime-daemon.md), and [`docs/specs/fork-only-recovery.md`](docs/specs/fork-only-recovery.md).
 
 ## Prerequisites
 
@@ -45,7 +45,7 @@ Full technical specifications: [`docs/specs/pi-agy-lgsvr-mva.md`](docs/specs/pi-
    npm run build:doorstop
    ```
 
-2. Stage `language_server.exe`, `dbghelp.dll`, and all 21 `lgsvr-mods/*.json` into `vendor/lgsvr/` (auto-discovers the official installation when `--source` is omitted and verifies all 21 mods against the binary's Go pclntab and bytecode patterns):
+2. Stage `language_server.exe`, `dbghelp.dll`, and all 22 `lgsvr-mods/*.json` into `vendor/lgsvr/` (auto-discovers the official installation when `--source` is omitted and verifies all 22 mods against the binary's Go pclntab and bytecode patterns):
 
    ```bash
    npm run pin:lgsvr
@@ -61,10 +61,10 @@ Full technical specifications: [`docs/specs/pi-agy-lgsvr-mva.md`](docs/specs/pi-
 
 ## Configuration & Environment Variables
 
-- `PI_AGY_LGSVR_COMMAND`: Optional override path to a staged `language_server.exe` (defaults to `vendor/lgsvr/language_server.exe`). Its directory must contain non-symlink `dbghelp.dll` and all 21 enabled `lgsvr-mods/*.json`.
+- `PI_AGY_LGSVR_COMMAND`: Optional override path to a staged `language_server.exe` (defaults to `vendor/lgsvr/language_server.exe`). Its directory must contain non-symlink `dbghelp.dll` and all 22 enabled `lgsvr-mods/*.json`.
 - `PI_AGY_LGSVR_HOME`: Optional override path for the durable root state directory (defaults to `~/.cache/antigravity-lgsvr`), storing root-shared `model-catalog.json` (quota-free cold-start model catalog cache) and `quota-display.json` alongside per-toolset shared daemon directories `<home>/toolsets/<toolsetKey>/` (`daemon.json`, `daemon.lock`, `owner.lock`, `sessions.json`, and `antigravity/`).
 - `PI_AGY_LGSVR_QUOTA_DISPLAY`: Optional override (`remaining` or `used`) for the quota display mode persisted in `quota-display.json`.
-- `AGY_DOORSTOP_LOG`: Managed automatically by `src/server-process.ts` (`AGY_DOORSTOP_LOG=1`) so post-launch preflight verifies incremental per-PID `[OK] <modName>` entries across all 21 mods in `lgsvr-mods/doorstop.log`.
+- `AGY_DOORSTOP_LOG`: Managed automatically by `src/server-process.ts` (`AGY_DOORSTOP_LOG=1`) so post-launch preflight verifies incremental per-PID `[OK] <modName>` entries across all 22 mods in `lgsvr-mods/doorstop.log`.
 - `AGY_DOORSTOP_DISABLE`: Setting `AGY_DOORSTOP_DISABLE=1` is rejected and fails closed (`doorstop_misconfigured`).
 
 ## Slash Commands (`/agy-lgsvr`)
@@ -86,7 +86,7 @@ All automated checks run **100% offline** against local fakes and ephemeral `127
 # TypeScript 7 strict type check (erasableSyntaxOnly + verbatimModuleSyntax)
 npm run check
 
-# C11 doorstop loader unit tests + 21-mod validation (MinGW-w64)
+# C11 doorstop loader unit tests + 22-mod validation (MinGW-w64)
 npm run test:doorstop
 
 # Full offline Connect-RPC, MCP, Runtime, Adapter, and Extension E2E test suite

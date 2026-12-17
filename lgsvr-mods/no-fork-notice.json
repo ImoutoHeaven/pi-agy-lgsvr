@@ -1,0 +1,9 @@
+{
+  "name": "no-fork-notice",
+  "enabled": true,
+  "symbol": "google3/third_party/jetski/cortex/cortex.(*CascadeManager).appendForkNotice",
+  "match_mode": "offset",
+  "offset": 0,
+  "expected": "49 3b 66 10 0f 86 2b 01 00 00",
+  "patch": "c3"
+}

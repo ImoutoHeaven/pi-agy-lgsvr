@@ -294,7 +294,7 @@ function makeWorkspace() {
   };
 }
 
-test('pins controlled 21-mod layout offline, verifies via --check (CLI & in-process), and prunes stale .json on re-pin', () => {
+test('pins controlled 22-mod layout offline, verifies via --check (CLI & in-process), and prunes stale .json on re-pin', () => {
   const ws = makeWorkspace();
   try {
     const destDir = join(ws.root, 'pinned');
@@ -305,11 +305,12 @@ test('pins controlled 21-mod layout offline, verifies via --check (CLI & in-proc
       [PIN_SCRIPT, '--source', ws.exeV1, '--dll', ws.dllV1, '--dest', destDir],
       { encoding: 'utf8', env: { ...process.env, AGY_DOORSTOP_DISABLE: '' } },
     );
-    assert.match(pinStdout, /lgsvr-mods \(21\/21\)/);
-    assert.match(pinStdout, /doorstop match\s+:\s+21\/21 mods \(\d+ patches verified against Go pclntab\)/);
+    assert.match(pinStdout, /lgsvr-mods \(22\/22\)/);
+    assert.match(pinStdout, /doorstop match\s+:\s+22\/22 mods \(\d+ patches verified against Go pclntab\)/);
     assert.match(pinStdout, /allow-midturn-fork/);
     assert.match(pinStdout, /context-1m/);
     assert.match(pinStdout, /no-default-prompt/);
+    assert.match(pinStdout, /no-fork-notice/);
     assert.match(pinStdout, /no-sonar-monitoring/);
     assert.match(pinStdout, /parallel-mcp-tools/);
 
@@ -317,7 +318,7 @@ test('pins controlled 21-mod layout offline, verifies via --check (CLI & in-proc
     assert.equal(sha256File(join(destDir, 'dbghelp.dll')), sha256File(ws.dllV1));
 
     const modEntries = readdirSync(join(destDir, 'lgsvr-mods')).sort();
-    assert.equal(modEntries.length, 21);
+    assert.equal(modEntries.length, 22);
     assert.deepEqual(
       modEntries,
       REQUIRED_MOD_NAMES.map((name) => `${name}.json`),

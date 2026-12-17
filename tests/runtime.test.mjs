@@ -966,7 +966,7 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
     }
   });
 
-  it('6. handles Step 0 pre-aborted parked teardown, Step 2 divergence teardown, Step 3 thinking-strip invariance, Step 4 zero-trailing-step Revert skip vs >0 revert + delta replay, and Step 5 ForkConversation newCascadeId', async () => {
+  it('6. handles Step 0 pre-aborted parked teardown, Step 2 divergence teardown, Step 3 thinking-strip invariance & dirty-zero-trailing fast path, Step 4 ForkConversation recovery + delta replay, and Step 5 fallback', async () => {
     const { runtime, fakes } = createTestRuntime();
     try {
       await runtime.listModels();
@@ -1008,9 +1008,12 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
       assert.equal(fake.rpcLog.filter((r) => r.method === 'StartCascade').length, 1);
       assert.equal(fake.rpcLog.filter((r) => r.method === 'RevertToCascadeStep').length, 0);
 
-      // 6c. Step 4 ZERO-TRAILING-STEP RevertToCascadeStep skip:
+      // 6c. Step 3 DIRTY-ZERO-TRAILING fast path:
       // Make session dirty WITHOUT adding any server steps beyond Anchor 2 (`t2.doneEvent.finalStepCount`):
       // We enqueue a scenario that delays BEFORE appending any step, and abort the turn mid-flight!
+      const cidBeforeZeroSkip = runtime
+        .getStatus()
+        .sessions.find((s) => s.sessionId === 'sess-6step').cascadeId;
       let enteredDelay;
       const delayStarted = new Promise((r) => {
         enteredDelay = r;
@@ -1047,9 +1050,9 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
       );
 
       // Now retry from Anchor 2: session.dirty is true, BUT serverSteps.length === Anchor 2 stepCount!
-      // Step 4 MUST skip RevertToCascadeStep (avoiding fake-lgsvr's "step_index out of bounds") and succeed!
-      const revertsBeforeZeroSkip = fake.rpcLog.filter(
-        (r) => r.method === 'RevertToCascadeStep',
+      // Step 3 dirty-zero-trailing probe MUST continue on the same cascade with 0 ForkConversation and 0 StartCascade!
+      const forksBeforeZeroSkip = fake.rpcLog.filter(
+        (r) => r.method === 'ForkConversation',
       ).length;
       fake.enqueueScenario({ text: ['Turn 3 after zero-step skip'] });
       const t3AfterZeroSkip = await collectTurn(
@@ -1070,13 +1073,17 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
       );
       assert.equal(t3AfterZeroSkip.text, 'Turn 3 after zero-step skip');
       assert.equal(
-        fake.rpcLog.filter((r) => r.method === 'RevertToCascadeStep').length,
-        revertsBeforeZeroSkip,
+        runtime.getStatus().sessions.find((s) => s.sessionId === 'sess-6step').cascadeId,
+        cidBeforeZeroSkip,
+      );
+      assert.equal(
+        fake.rpcLog.filter((r) => r.method === 'ForkConversation').length,
+        forksBeforeZeroSkip,
       );
       assert.equal(fake.rpcLog.filter((r) => r.method === 'StartCascade').length, 1);
 
-      // 6d. Dirty-tip Step 4 WITH >0 trailing steps calls RevertToCascadeStep in place,
-      // while clean non-tip rewind to Anchor 1 uses non-destructive Step 5 ForkConversation + delta replay!
+      // 6d. Dirty-tip WITH >0 trailing steps uses Step 4 ForkConversation + deletes superseded failed cascade,
+      // while clean non-tip rewind to Anchor 1 also uses non-destructive Step 4 ForkConversation + delta replay!
       const tipCid = runtime.getStatus().sessions.find((s) => s.sessionId === 'sess-6step').cascadeId;
       const tipStepCount = runtime
         .getStatus()
@@ -1126,8 +1133,8 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
         true,
       );
 
-      fake.enqueueScenario({ text: ['Tip reverted cleanly'] });
-      const tTipRevert = await collectTurn(
+      fake.enqueueScenario({ text: ['Tip forked cleanly'] });
+      const tTipFork = await collectTurn(
         runtime.runTurn({
           sessionId: 'sess-6step',
           ephemeral: false,
@@ -1145,17 +1152,20 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
           ],
         }),
       );
-      assert.equal(tTipRevert.text, 'Tip reverted cleanly');
-      const tipReverts = fake.rpcLog.filter((r) => r.method === 'RevertToCascadeStep');
-      assert.equal(tipReverts.length, 1);
-      assert.equal(tipReverts[0].body.cascadeId, tipCid);
-      assert.equal(tipReverts[0].body.stepIndex, tipStepCount - 1);
-      assert.equal(tipReverts[0].body.conversationOnly, true);
+      assert.equal(tTipFork.text, 'Tip forked cleanly');
+      assert.equal(fake.rpcLog.filter((r) => r.method === 'RevertToCascadeStep').length, 0);
+      const tipForks = fake.rpcLog.filter((r) => r.method === 'ForkConversation');
+      assert.equal(tipForks.length, 1);
+      assert.equal(tipForks[0].body.sourceCascadeId, tipCid);
+      assert.equal(tipForks[0].body.forkAtStepIndex, tipStepCount - 1);
+      const recoveredTipCid = runtime
+        .getStatus()
+        .sessions.find((s) => s.sessionId === 'sess-6step').cascadeId;
+      assert.notEqual(recoveredTipCid, tipCid);
 
       // Now rewind back to non-tip Anchor 1 (`t1.doneEvent.finalStepCount`, 0-based `forkAtStepIndex = stepCount - 1`),
-      // passing synthetic assistant history in the delta after Anchor 1 -> non-destructive Step 5 ForkConversation!
+      // passing synthetic assistant history in the delta after Anchor 1 -> non-destructive Step 4 ForkConversation!
       const forksBefore6d = fake.rpcLog.filter((r) => r.method === 'ForkConversation').length;
-      const revertsBefore6d = fake.rpcLog.filter((r) => r.method === 'RevertToCascadeStep').length;
       fake.enqueueScenario({ text: ['Rewound with delta history'] });
       const t4RewindDelta = await collectTurn(
         runtime.runTurn({
@@ -1176,12 +1186,12 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
       assert.equal(t4RewindDelta.text, 'Rewound with delta history');
       assert.equal(
         fake.rpcLog.filter((r) => r.method === 'RevertToCascadeStep').length,
-        revertsBefore6d,
-        'clean non-tip rewind must preserve branch via ForkConversation instead of RevertToCascadeStep',
+        0,
+        'fork-only runtime must never call RevertToCascadeStep',
       );
       const forksAfter6d = fake.rpcLog.filter((r) => r.method === 'ForkConversation');
       assert.equal(forksAfter6d.length, forksBefore6d + 1);
-      assert.equal(forksAfter6d.at(-1).body.sourceCascadeId, tipCid);
+      assert.equal(forksAfter6d.at(-1).body.sourceCascadeId, recoveredTipCid);
       assert.equal(forksAfter6d.at(-1).body.forkAtStepIndex, t1.doneEvent.finalStepCount - 1);
       const rewindSend = fake.rpcLog
         .filter((r) => r.method === 'SendUserCascadeMessage')
@@ -1274,11 +1284,10 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
       assert.notEqual(forkedCascadeId, origCascadeId);
       assert.ok(forkedCascadeId.length > 0);
 
-      // Step 2 divergence teardown on duplicate/extra toolResult + Step 4/5 RPC failure fallback to Step 6
-      fake.setFailRevert(true);
+      // Step 2 divergence teardown on duplicate/extra toolResult + Step 4 Fork RPC failure fallback to Step 5
       fake.setFailFork(true);
       const startsBeforeFallback = fake.rpcLog.filter((r) => r.method === 'StartCascade').length;
-      fake.enqueueScenario({ text: ['Step 6 after revert failure'] });
+      fake.enqueueScenario({ text: ['Step 5 after fork failure'] });
       const revFailRes = await collectTurn(
         runtime.runTurn({
           sessionId: 'sess-6step',
@@ -1289,7 +1298,7 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
           messages: [userMsg('Turn 1'), assistantMsg('Anchor 1 reply'), userMsg('Alt after fail')],
         }),
       );
-      assert.equal(revFailRes.text, 'Step 6 after revert failure');
+      assert.equal(revFailRes.text, 'Step 5 after fork failure');
       assert.equal(
         fake.rpcLog.filter((r) => r.method === 'StartCascade').length,
         startsBeforeFallback + 1,
@@ -1423,8 +1432,8 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
         );
 
         // Resume 'sess-durable-dirty' from Anchor 1 on fake2 -> lazily verifies trailing terminal error steps > anchor 1,
-        // runs Step 4 RevertToCascadeStep(stepCount - 1), and continues WITHOUT StartCascade!
-        fake2.enqueueScenario({ text: ['Dirty recovered via Step 4'] });
+        // runs Step 4 ForkConversation(forkAtStepIndex = stepCount - 1), and continues WITHOUT StartCascade!
+        fake2.enqueueScenario({ text: ['Dirty recovered via Step 4 fork'] });
         const dirtyRecovered = await collectTurn(
           rt1.runTurn({
             sessionId: 'sess-durable-dirty',
@@ -1439,15 +1448,19 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
             ],
           }),
         );
-        assert.equal(dirtyRecovered.text, 'Dirty recovered via Step 4');
+        assert.equal(dirtyRecovered.text, 'Dirty recovered via Step 4 fork');
         assert.equal(fake2.rpcLog.filter((r) => r.method === 'StartCascade').length, 0);
-        const revertsOnFake2 = fake2.rpcLog.filter((r) => r.method === 'RevertToCascadeStep');
-        assert.equal(revertsOnFake2.length, 1);
-        assert.equal(revertsOnFake2[0].body.stepIndex, dirtyBase.doneEvent.finalStepCount - 1);
+        assert.equal(fake2.rpcLog.filter((r) => r.method === 'RevertToCascadeStep').length, 0);
+        const dirtyForksOnFake2 = fake2.rpcLog.filter((r) => r.method === 'ForkConversation');
+        assert.equal(dirtyForksOnFake2.length, 1);
+        assert.equal(
+          dirtyForksOnFake2[0].body.forkAtStepIndex,
+          dirtyBase.doneEvent.finalStepCount - 1,
+        );
 
         // Resume 'sess-durable-midtool' (whose crashed SQLite trajectory has a non-terminal RUNNING MCP_TOOL step):
-        // Step 4 tries RevertToCascadeStep -> fake2 rejects with 412 failed_precondition -> Step 5 self-forks via ForkConversation!
-        fake2.enqueueScenario({ text: ['Midtool recovered via Step 5 self-fork'] });
+        // Step 4 self-forks directly via ForkConversation without RevertToCascadeStep!
+        fake2.enqueueScenario({ text: ['Midtool recovered via Step 4 self-fork'] });
         const midtoolRecovered = await collectTurn(
           rt1.runTurn({
             sessionId: 'sess-durable-midtool',
@@ -1462,8 +1475,8 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
             ],
           }),
         );
-        assert.equal(midtoolRecovered.text, 'Midtool recovered via Step 5 self-fork');
-        assert.equal(fake2.rpcLog.filter((r) => r.method === 'ForkConversation').length, 1);
+        assert.equal(midtoolRecovered.text, 'Midtool recovered via Step 4 self-fork');
+        assert.equal(fake2.rpcLog.filter((r) => r.method === 'ForkConversation').length, 2);
         assert.equal(fake2.rpcLog.filter((r) => r.method === 'StartCascade').length, 0);
 
         // Non-destructive idle sweep: evicts all 3 from memory (#sessions) WITHOUT calling DeleteCascadeTrajectory!
@@ -5008,7 +5021,7 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
           'whitespace-only systemPrompt difference must reuse live cascade via Step 3',
         );
 
-        // Step 4 (dirty-tip RevertToCascadeStep with >0 trailing steps)
+        // Step 4 (dirty-tip ForkConversation with >0 trailing steps)
         fake.enqueueScenario(async (ctx) => {
           const uIdx = ctx.appendStep({
             type: 'CORTEX_STEP_TYPE_USER_INPUT',
@@ -5041,8 +5054,8 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
         );
         assert.ok(t3Err.errorEvent);
 
-        fake.enqueueScenario({ text: ['A3-tip-reverted'] });
-        const t3TipRevert = await collectTurn(
+        fake.enqueueScenario({ text: ['A3-tip-forked'] });
+        const t3TipFork = await collectTurn(
           runtime.runTurn({
             sessionId: 'sess-native',
             ephemeral: false,
@@ -5054,14 +5067,15 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
               assistantMsg('A1'),
               userMsg('U2'),
               assistantMsg('A2'),
-              userMsg('U3-after-tip-revert'),
+              userMsg('U3-after-tip-fork'),
             ],
           }),
         );
-        assert.equal(t3TipRevert.text, 'A3-tip-reverted');
-        assert.equal(fake.rpcLog.filter((r) => r.method === 'RevertToCascadeStep').length, 1);
+        assert.equal(t3TipFork.text, 'A3-tip-forked');
+        assert.equal(fake.rpcLog.filter((r) => r.method === 'RevertToCascadeStep').length, 0);
+        assert.equal(fake.rpcLog.filter((r) => r.method === 'ForkConversation').length, 1);
 
-        // Step 5 (non-tip self-fork preserving prior branch)
+        // Step 4 (non-tip self-fork preserving prior branch)
         fake.enqueueScenario({ text: ['A2-forked'] });
         const t4 = await collectTurn(
           runtime.runTurn({
@@ -5074,7 +5088,7 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
           }),
         );
         assert.equal(t4.text, 'A2-forked');
-        assert.equal(fake.rpcLog.filter((r) => r.method === 'ForkConversation').length, 1);
+        assert.equal(fake.rpcLog.filter((r) => r.method === 'ForkConversation').length, 2);
 
         // Direct max_tokens auto-continuation (Step 3 -> continuationTurn.start)
         fake.enqueueScenario({ text: ['Long part 1'], stopReason: 'STOP_REASON_MAX_TOKENS' });
@@ -5762,8 +5776,8 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
           'mixed parallel batch abort must stay dirty and fall back to Step 4',
         );
 
-        const revertsBefore = fake.rpcLog.filter((r) => r.method === 'RevertToCascadeStep').length;
-        fake.enqueueScenario({ text: ['Recovered mixed via Step 4'] });
+        const forksBefore = fake.rpcLog.filter((r) => r.method === 'ForkConversation').length;
+        fake.enqueueScenario({ text: ['Recovered mixed via Step 4 fork'] });
         const rec = await collectTurn(
           runtime.runTurn({
             sessionId: 'sess-mixed-step0',
@@ -5782,10 +5796,11 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
             ],
           }),
         );
-        assert.equal(rec.text, 'Recovered mixed via Step 4');
+        assert.equal(rec.text, 'Recovered mixed via Step 4 fork');
+        assert.equal(fake.rpcLog.filter((r) => r.method === 'RevertToCascadeStep').length, 0);
         assert.equal(
-          fake.rpcLog.filter((r) => r.method === 'RevertToCascadeStep').length,
-          revertsBefore + 1,
+          fake.rpcLog.filter((r) => r.method === 'ForkConversation').length,
+          forksBefore + 1,
         );
       }
 
@@ -5829,7 +5844,7 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
           true,
           'abort during max_tokens continuation segment 2 must remain dirty',
         );
-        const revertsBefore = fake.rpcLog.filter((r) => r.method === 'RevertToCascadeStep').length;
+        const forksBefore = fake.rpcLog.filter((r) => r.method === 'ForkConversation').length;
         fake.enqueueScenario({ text: ['Recovered after max_tokens abort'] });
         const rec = await collectTurn(
           runtime.runTurn({
@@ -5847,9 +5862,10 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
           }),
         );
         assert.equal(rec.text, 'Recovered after max_tokens abort');
+        assert.equal(fake.rpcLog.filter((r) => r.method === 'RevertToCascadeStep').length, 0);
         assert.equal(
-          fake.rpcLog.filter((r) => r.method === 'RevertToCascadeStep').length,
-          revertsBefore + 1,
+          fake.rpcLog.filter((r) => r.method === 'ForkConversation').length,
+          forksBefore + 1,
         );
       }
 
@@ -5891,7 +5907,7 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
     }
   });
 
-  it('persists CANCELED post-cancel anchors across restart verification and aligns Step 5 ForkConversation trailing SYSTEM_MESSAGE', async () => {
+  it('persists CANCELED post-cancel anchors across restart verification and preserves exact Step 4 ForkConversation step count with no-fork-notice', async () => {
     const tempHome = makeTempDir('pi-agy-cancel-persist-');
     const sharedStore = createTrajectoryStore();
     let fake1 = null;
@@ -5972,8 +5988,8 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
           revertsBefore,
         );
 
-        // 2. Peer session forks from the CANCELED anchor (fake-lgsvr appends SYSTEM_MESSAGE DONE,
-        //    so forked trajectory has stepCount = forkAtStepIndex + 2); verify clean Step 5 fork & follow-up Step 3
+        // 2. Peer session forks from the CANCELED anchor (with `no-fork-notice` default,
+        //    forked trajectory has exact stepCount = forkAtStepIndex + 1); verify clean Step 4 fork & exact lastStepCount
         fake2.enqueueScenario({ text: ['Forked branch reply'] });
         const forked = await collectTurn(
           rt2.runTurn({
@@ -5989,7 +6005,7 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
         assert.equal(
           fake2.rpcLog.filter((r) => r.method === 'ForkConversation').length,
           1,
-          'peer branch from CANCELED anchor must use Step 5 ForkConversation',
+          'peer branch from CANCELED anchor must use Step 4 ForkConversation',
         );
         const peerStatus = rt2
           .getStatus()
@@ -5997,8 +6013,8 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
         assert.equal(peerStatus?.dirty, false);
         assert.equal(
           peerStatus?.lastStepCount,
-          5,
-          'forked trajectory includes trailing SYSTEM_MESSAGE (+1) plus new USER_INPUT & PLANNER_RESPONSE',
+          4,
+          'forked trajectory with no-fork-notice has 2 copied steps + new USER_INPUT & PLANNER_RESPONSE',
         );
       } finally {
         await rt2.dispose();
@@ -6336,7 +6352,7 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
       const mainCid = mainStatus.cascadeId;
 
       // 1. /fork (new sessionId) to after T1's toolResult -> native ForkConversation at stepIndex 2
-      //    with trailing SYSTEM_MESSAGE alignment and zero <conversation_history>
+      //    with exact step count (no-fork-notice) and zero <conversation_history>
       fake.enqueueScenario({ text: ['Forked after T1'] });
       const forkRes = await collectTurn(
         runtime.runTurn({
@@ -6363,8 +6379,8 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
       assert.equal(forkStatus?.dirty, false);
       assert.equal(
         forkStatus?.lastStepCount,
-        6,
-        'forked trajectory includes 3 copied steps + 1 trailing SYSTEM_MESSAGE + 1 USER_INPUT + 1 PLANNER_RESPONSE',
+        5,
+        'forked trajectory with no-fork-notice includes 3 copied steps + 1 USER_INPUT + 1 PLANNER_RESPONSE',
       );
 
       // 2. /tree (same sessionId) to after T1's toolResult -> non-destructive Step 5 ForkConversation
@@ -6757,7 +6773,7 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
       assert.equal(entry.turnAnchors[0].stepCount, 3);
       assert.ok(entry.turnAnchors[0].metaCount <= entry.lastMetaCount);
 
-      // Next turn after Round 1 natively reverts to stepIndex=2 with zero <conversation_history>
+      // Next turn after Round 1 natively forks at stepIndex=2 with zero <conversation_history> and zero RevertToCascadeStep
       fake.enqueueScenario({ text: ['Recovered natively after Round 1'] });
       const recoverRes = await collectTurn(
         runtime.runTurn({
@@ -6770,9 +6786,10 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
         }),
       );
       assert.equal(recoverRes.text, 'Recovered natively after Round 1');
-      const revertCalls = fake.rpcLog.filter((r) => r.method === 'RevertToCascadeStep');
-      assert.equal(revertCalls.length, 1);
-      assert.equal(revertCalls[0].body.stepIndex, 2);
+      assert.equal(fake.rpcLog.filter((r) => r.method === 'RevertToCascadeStep').length, 0);
+      const forkCalls = fake.rpcLog.filter((r) => r.method === 'ForkConversation');
+      assert.equal(forkCalls.length, 1);
+      assert.equal(forkCalls[0].body.forkAtStepIndex, 2);
       const lastSend = fake.rpcLog.filter((r) => r.method === 'SendUserCascadeMessage').at(-1);
       const sentText = (lastSend.body.items ?? []).map((i) => i.text).join('\n');
       assert.ok(!sentText.includes('<conversation_history>'));
@@ -7404,7 +7421,7 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
     }
   });
 
-  it('DP2: dirty-tip recovery uses in-place Step 4 RevertToCascadeStep and non-tip ForkConversation failure falls back to Step 4 without duplicate self-fork retry', async () => {
+  it('DP2: dirty-tip recovery uses Step 4 ForkConversation + failed-tail GC and non-tip ForkConversation failure falls back to Step 5 StartCascade without duplicate self-fork retry', async () => {
     const { runtime, fakes } = createTestRuntime();
     try {
       await runtime.listModels();
@@ -7435,7 +7452,7 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
       );
       const origCid = runtime.getStatus().sessions.find((s) => s.sessionId === 'sess-dp2-fallback').cascadeId;
 
-      // 1. Dirty-tip recovery uses in-place Step 4 RevertToCascadeStep (0 ForkConversation)
+      // 1. Dirty-tip recovery uses Step 4 ForkConversation (0 RevertToCascadeStep) and deletes superseded origCid
       fake.enqueueScenario(async (ctx) => {
         const uIdx = ctx.appendStep({
           type: 'CORTEX_STEP_TYPE_USER_INPUT',
@@ -7482,18 +7499,24 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
       );
       assert.equal(dirtyTipRes.text, 'A3-recovered');
       const dirtyTipRpcs = fake.rpcLog.slice(rpcsBeforeDirtyTip);
-      assert.equal(dirtyTipRpcs.filter((r) => r.method === 'RevertToCascadeStep').length, 1);
-      assert.equal(dirtyTipRpcs.filter((r) => r.method === 'ForkConversation').length, 0);
-      assert.equal(
-        runtime.getStatus().sessions.find((s) => s.sessionId === 'sess-dp2-fallback').cascadeId,
-        origCid,
+      assert.equal(dirtyTipRpcs.filter((r) => r.method === 'RevertToCascadeStep').length, 0);
+      assert.equal(dirtyTipRpcs.filter((r) => r.method === 'ForkConversation').length, 1);
+      const recoveredCid = runtime
+        .getStatus()
+        .sessions.find((s) => s.sessionId === 'sess-dp2-fallback').cascadeId;
+      assert.notEqual(recoveredCid, origCid);
+      assert.ok(
+        dirtyTipRpcs.some(
+          (r) => r.method === 'DeleteCascadeTrajectory' && r.body.cascadeId === origCid,
+        ),
+        'superseded failed-tail cascade must be deleted rather than archived',
       );
 
-      // 2. Non-tip ForkConversation failure falls back cleanly to Step 4 RevertToCascadeStep
-      //    with exactly 1 ForkConversation attempt (no duplicate self-fork retry) and 0 StartCascade
+      // 2. Non-tip ForkConversation failure falls back cleanly to Step 5 StartCascade
+      //    with exactly 1 ForkConversation attempt (no duplicate self-fork retry) and 0 RevertToCascadeStep
       fake.setFailFork(true);
       const rpcsBeforeForkFail = fake.rpcLog.length;
-      fake.enqueueScenario({ text: ['A2-reverted-fallback'] });
+      fake.enqueueScenario({ text: ['A2-replayed-fallback'] });
       const fallbackRes = await collectTurn(
         runtime.runTurn({
           sessionId: 'sess-dp2-fallback',
@@ -7504,7 +7527,7 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
           messages: [userMsg('U1'), assistantMsg('A1'), userMsg('U2-alt')],
         }),
       );
-      assert.equal(fallbackRes.text, 'A2-reverted-fallback');
+      assert.equal(fallbackRes.text, 'A2-replayed-fallback');
       const forkFailRpcs = fake.rpcLog.slice(rpcsBeforeForkFail);
       assert.equal(
         forkFailRpcs.filter((r) => r.method === 'ForkConversation').length,
@@ -7513,13 +7536,13 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
       );
       assert.equal(
         forkFailRpcs.filter((r) => r.method === 'RevertToCascadeStep').length,
-        1,
-        'must fall back cleanly to Step 4 in-place RevertToCascadeStep',
+        0,
+        'fork-only runtime must never call RevertToCascadeStep',
       );
-      assert.equal(forkFailRpcs.filter((r) => r.method === 'StartCascade').length, 0);
-      assert.equal(
+      assert.equal(forkFailRpcs.filter((r) => r.method === 'StartCascade').length, 1);
+      assert.notEqual(
         runtime.getStatus().sessions.find((s) => s.sessionId === 'sess-dp2-fallback').cascadeId,
-        origCid,
+        recoveredCid,
       );
     } finally {
       await runtime.dispose();
@@ -7996,6 +8019,554 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
       }
     } finally {
       rmSync(isolatedHome, { recursive: true, force: true });
+    }
+  });
+
+  it('Fork-Only: opt-in appendForkNotice aligns defensive SYSTEM_MESSAGE (DONE) step count and sustains Step 3 Continue', async () => {
+    const { runtime, fakes } = createTestRuntime({}, { appendForkNotice: true });
+    try {
+      await runtime.listModels();
+      const fake = fakes[0];
+
+      fake.enqueueScenario({ text: ['A1'] });
+      await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-fork-notice-src',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys-fn',
+          tools: [],
+          messages: [userMsg('U1')],
+        }),
+      );
+
+      // Peer forks from Turn 1 (stepCount=2). With appendForkNotice: true, fake appends
+      // CORTEX_STEP_TYPE_SYSTEM_MESSAGE (DONE), so forkedStepCount calibrates to 3, then +2 = 5.
+      fake.enqueueScenario({ text: ['A2-forked'] });
+      const forked = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-fork-notice-peer',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys-fn',
+          tools: [],
+          messages: [userMsg('U1'), assistantMsg('A1'), userMsg('U2')],
+        }),
+      );
+      assert.equal(forked.text, 'A2-forked');
+      const peerStatus = runtime
+        .getStatus()
+        .sessions.find((s) => s.sessionId === 'sess-fork-notice-peer');
+      assert.equal(peerStatus?.dirty, false);
+      assert.equal(
+        peerStatus?.lastStepCount,
+        5,
+        'defensive calibration must count 2 copied + 1 SYSTEM_MESSAGE (DONE) + 2 new steps',
+      );
+
+      // Subsequent turn continues cleanly via Step 3 with 0 extra ForkConversation or StartCascade
+      const forksBeforeContinue = fake.rpcLog.filter((r) => r.method === 'ForkConversation').length;
+      const startsBeforeContinue = fake.rpcLog.filter((r) => r.method === 'StartCascade').length;
+      fake.enqueueScenario({ text: ['A3-continued'] });
+      const cont = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-fork-notice-peer',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys-fn',
+          tools: [],
+          messages: [
+            userMsg('U1'),
+            assistantMsg('A1'),
+            userMsg('U2'),
+            assistantMsg('A2-forked'),
+            userMsg('U3'),
+          ],
+        }),
+      );
+      assert.equal(cont.text, 'A3-continued');
+      assert.equal(
+        fake.rpcLog.filter((r) => r.method === 'ForkConversation').length,
+        forksBeforeContinue,
+      );
+      assert.equal(
+        fake.rpcLog.filter((r) => r.method === 'StartCascade').length,
+        startsBeforeContinue,
+      );
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it('Fork-Only: fail-closed post-fork calibration deletes newCascadeId and falls back on query error and unexpected extra step', async () => {
+    const { runtime, fakes } = createTestRuntime();
+    try {
+      await runtime.listModels();
+      const fake = fakes[0];
+
+      // Seed base session with Turn 1 + Turn 2
+      fake.enqueueScenario({ text: ['A1'] });
+      await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-calib-src',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys-calib',
+          tools: [],
+          messages: [userMsg('U1')],
+        }),
+      );
+
+      // (a) Post-fork GetCascadeTrajectorySteps query error -> deletes forked cascade and falls back to Step 5 StartCascade
+      fake.setFailNextGetSteps(true);
+      const rpcsBeforeErr = fake.rpcLog.length;
+      fake.enqueueScenario({ text: ['Fallback after query err'] });
+      const resErr = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-calib-err',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys-calib',
+          tools: [],
+          messages: [userMsg('U1'), assistantMsg('A1'), userMsg('U2-err')],
+        }),
+      );
+      assert.equal(resErr.text, 'Fallback after query err');
+      await new Promise((r) => setTimeout(r, 30));
+
+      const errRpcs = fake.rpcLog.slice(rpcsBeforeErr);
+      assert.equal(errRpcs.filter((r) => r.method === 'ForkConversation').length, 1);
+      assert.equal(errRpcs.filter((r) => r.method === 'StartCascade').length, 1);
+      const errDeletes = errRpcs.filter((r) => r.method === 'DeleteCascadeTrajectory');
+      assert.equal(
+        errDeletes.length,
+        1,
+        'failed post-fork calibration query must delete the orphaned forked cascade',
+      );
+      assert.equal(
+        fake.cascades.has(errDeletes[0].body.cascadeId),
+        false,
+        'deleted forked cascade must not remain on fake server',
+      );
+
+      // (b) Unexpected non-SYSTEM_MESSAGE/DONE extra step after fork -> deletes forked cascade and falls back to Step 5 StartCascade
+      fake.setExtraForkSteps([
+        { type: 'CORTEX_STEP_TYPE_ERROR_MESSAGE', status: 'CORTEX_STEP_STATUS_ERROR' },
+      ]);
+      const rpcsBeforeUnexpected = fake.rpcLog.length;
+      fake.enqueueScenario({ text: ['Fallback after unexpected step'] });
+      const resUnexpected = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-calib-unexpected',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys-calib',
+          tools: [],
+          messages: [userMsg('U1'), assistantMsg('A1'), userMsg('U2-unexpected')],
+        }),
+      );
+      fake.setExtraForkSteps([]);
+      assert.equal(resUnexpected.text, 'Fallback after unexpected step');
+      await new Promise((r) => setTimeout(r, 30));
+
+      const unexpectedRpcs = fake.rpcLog.slice(rpcsBeforeUnexpected);
+      assert.ok(unexpectedRpcs.filter((r) => r.method === 'ForkConversation').length >= 1);
+      assert.equal(unexpectedRpcs.filter((r) => r.method === 'StartCascade').length, 1);
+      const unexpectedDeletes = unexpectedRpcs.filter(
+        (r) => r.method === 'DeleteCascadeTrajectory',
+      );
+      assert.ok(
+        unexpectedDeletes.length >= 1,
+        'unexpected extra fork step must fail closed and delete every aborted fork cascade',
+      );
+      for (const del of unexpectedDeletes) {
+        assert.equal(fake.cascades.has(del.body.cascadeId), false);
+      }
+    } finally {
+      await runtime.dispose();
+    }
+  });
+
+  it('Fork-Only: failed-tail retry GC deletes superseded failed cascades without archiving while preserving /tree rewind and cross-toolset archival', async () => {
+    const isolatedHome = makeTempDir('pi-agy-gc-vs-archive-');
+    try {
+      const { runtime, fakes } = createTestRuntime(
+        { isolatedHome },
+        { persistentHomeDir: isolatedHome },
+      );
+      try {
+        await runtime.listModels();
+        const fake = fakes[0];
+
+        // Turn 1 + Turn 2 -> cid1
+        fake.enqueueScenario({ text: ['A1'] });
+        await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-gc',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-gc',
+            tools: [TOOL_READ],
+            messages: [userMsg('U1')],
+          }),
+        );
+        fake.enqueueScenario({ text: ['A2'] });
+        await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-gc',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-gc',
+            tools: [TOOL_READ],
+            messages: [userMsg('U1'), assistantMsg('A1'), userMsg('U2')],
+          }),
+        );
+        const cid1 = runtime.getStatus().sessions.find((s) => s.sessionId === 'sess-gc').cascadeId;
+
+        // Fail Turn 3 twice in a row with trailing error steps -> each retry forks from tip [A1, A2]
+        // and MUST delete the superseded failed-tail cascade without creating any archived branch:* entry!
+        const failTurn3Scenario = async (ctx) => {
+          const uIdx = ctx.appendStep({
+            type: 'CORTEX_STEP_TYPE_USER_INPUT',
+            status: 'CORTEX_STEP_STATUS_DONE',
+          });
+          const eIdx = ctx.appendStep({
+            type: 'CORTEX_STEP_TYPE_ERROR_MESSAGE',
+            status: 'CORTEX_STEP_STATUS_ERROR',
+            errorMessage: { error: { userErrorMessage: 'retryable tip error' } },
+          });
+          ctx.pushUpdate({
+            status: 'CASCADE_RUN_STATUS_IDLE',
+            mainTrajectoryUpdate: {
+              stepsUpdate: {
+                indices: [uIdx, eIdx],
+                steps: [ctx.cascade.steps[uIdx], ctx.cascade.steps[eIdx]],
+              },
+            },
+          });
+        };
+
+        fake.enqueueScenario(failTurn3Scenario);
+        const err1 = await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-gc',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-gc',
+            tools: [TOOL_READ],
+            messages: [userMsg('U1'), assistantMsg('A1'), userMsg('U2'), assistantMsg('A2'), userMsg('U3-fail-1')],
+          }),
+        );
+        assert.ok(err1.errorEvent);
+
+        fake.enqueueScenario(failTurn3Scenario);
+        const err2 = await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-gc',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-gc',
+            tools: [TOOL_READ],
+            messages: [userMsg('U1'), assistantMsg('A1'), userMsg('U2'), assistantMsg('A2'), userMsg('U3-fail-2')],
+          }),
+        );
+        assert.ok(err2.errorEvent);
+        const cid2 = runtime.getStatus().sessions.find((s) => s.sessionId === 'sess-gc').cascadeId;
+        assert.notEqual(cid2, cid1);
+
+        fake.enqueueScenario({ text: ['A3-ok'] });
+        const ok3 = await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-gc',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-gc',
+            tools: [TOOL_READ],
+            messages: [userMsg('U1'), assistantMsg('A1'), userMsg('U2'), assistantMsg('A2'), userMsg('U3-ok')],
+          }),
+        );
+        assert.equal(ok3.text, 'A3-ok');
+        const cid3 = runtime.getStatus().sessions.find((s) => s.sessionId === 'sess-gc').cascadeId;
+        assert.notEqual(cid3, cid2);
+
+        await new Promise((r) => setTimeout(r, 40));
+
+        const diskAfterRetries = JSON.parse(
+          readFileSync(join(isolatedHome, 'sessions.json'), 'utf8'),
+        ).sessions;
+        assert.equal(
+          diskAfterRetries.filter((s) => s.sessionId.startsWith('branch:')).length,
+          0,
+          'failed-tail tip retries must NOT archive covered cascades',
+        );
+        assert.equal(fake.cascades.has(cid1), false, 'superseded failed cid1 must be deleted');
+        assert.equal(fake.cascades.has(cid2), false, 'superseded failed cid2 must be deleted');
+
+        // /tree non-tip rewind to Turn 1 MUST archive cid3 (since cid3 has A2, A3 not covered by rewind)
+        fake.enqueueScenario({ text: ['A2-branchB'] });
+        const rewindRes = await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-gc',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-gc',
+            tools: [TOOL_READ],
+            messages: [userMsg('U1'), assistantMsg('A1'), userMsg('U2-branchB')],
+          }),
+        );
+        assert.equal(rewindRes.text, 'A2-branchB');
+        const cid4 = runtime.getStatus().sessions.find((s) => s.sessionId === 'sess-gc').cascadeId;
+        assert.notEqual(cid4, cid3);
+        const diskAfterRewind = JSON.parse(
+          readFileSync(join(isolatedHome, 'sessions.json'), 'utf8'),
+        ).sessions;
+        assert.ok(
+          diskAfterRewind.some((s) => s.sessionId === `branch:${cid3}` && s.ownerSessionId === 'sess-gc'),
+          'non-tip /tree rewind must archive cid3 as an owned branch',
+        );
+        assert.equal(fake.cascades.has(cid3), true, 'archived cid3 must NOT be deleted');
+
+        // Cross-toolset switch (different tools -> different toolsetDigest) MUST archive cid4
+        fake.enqueueScenario({ text: ['Cross-toolset reply'] });
+        const crossToolRes = await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-gc',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-gc',
+            tools: [TOOL_READ, TOOL_WRITE],
+            messages: [
+              userMsg('U1'),
+              assistantMsg('A1'),
+              userMsg('U2-branchB'),
+              assistantMsg('A2-branchB'),
+              userMsg('U3-new-tools'),
+            ],
+          }),
+        );
+        assert.equal(crossToolRes.text, 'Cross-toolset reply');
+        const diskAfterToolset = JSON.parse(
+          readFileSync(join(isolatedHome, 'sessions.json'), 'utf8'),
+        ).sessions;
+        assert.ok(
+          diskAfterToolset.some((s) => s.sessionId === `branch:${cid4}` && s.ownerSessionId === 'sess-gc'),
+          'cross-toolset replacement must archive cid4 instead of deleting it',
+        );
+        assert.equal(fake.cascades.has(cid4), true, 'cross-toolset archived cid4 must NOT be deleted');
+      } finally {
+        await runtime.dispose();
+      }
+    } finally {
+      rmSync(isolatedHome, { recursive: true, force: true });
+    }
+  });
+
+  it('Fork-Only: non-user-only tail falls through Step 3 to Step 4 longest-prefix Fork', async () => {
+    const isolatedHome = makeTempDir('pi-agy-nonuser-tail-');
+    try {
+      const { runtime, fakes } = createTestRuntime(
+        { isolatedHome },
+        { persistentHomeDir: isolatedHome },
+      );
+      try {
+        await runtime.listModels();
+        const fake = fakes[0];
+
+        // Build a 3-turn branch A: [U1, A1, U2, A2, U3, A3] -> cidA
+        fake.enqueueScenario({ text: ['A1'] });
+        await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-nonuser',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-nu',
+            tools: [],
+            messages: [userMsg('U1')],
+          }),
+        );
+        fake.enqueueScenario({ text: ['A2'] });
+        await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-nonuser',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-nu',
+            tools: [],
+            messages: [userMsg('U1'), assistantMsg('A1'), userMsg('U2')],
+          }),
+        );
+        fake.enqueueScenario({ text: ['A3'] });
+        await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-nonuser',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-nu',
+            tools: [],
+            messages: [
+              userMsg('U1'),
+              assistantMsg('A1'),
+              userMsg('U2'),
+              assistantMsg('A2'),
+              userMsg('U3'),
+            ],
+          }),
+        );
+        const cidA = runtime.getStatus().sessions.find((s) => s.sessionId === 'sess-nonuser').cascadeId;
+
+        // Rewind to root-jump/branch B so currentSession is now [U1, A1] on cidB?
+        // Wait: rewind to Turn 1 [U1, A1] + U2-B -> currentSession is cidB with [A1, B2], cidA is archived.
+        // Better: create a peer session with only [U1, A1] as its tip anchor, while sess-nonuser has [U1, A1, U2, A2, U3, A3].
+        fake.enqueueScenario({ text: ['A1'] });
+        await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-short-tip',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-nu',
+            tools: [],
+            messages: [userMsg('U1')],
+          }),
+        );
+        const shortCid = runtime
+          .getStatus()
+          .sessions.find((s) => s.sessionId === 'sess-short-tip').cascadeId;
+
+        // Now sess-short-tip (whose clean tip is [U1, A1]) receives [U1, A1, U2, A2, U3-new].
+        // Tail after [U1, A1] is [U2, A2, U3-new] (NOT user-only!).
+        // Step 3 MUST skip continuing shortCid, falling through to Step 4 which forks from cidA's longer [U1, A1, U2, A2] anchor!
+        const rpcsBefore = fake.rpcLog.length;
+        fake.enqueueScenario({ text: ['Forked from longer peer'] });
+        const res = await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-short-tip',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-nu',
+            tools: [],
+            messages: [
+              userMsg('U1'),
+              assistantMsg('A1'),
+              userMsg('U2'),
+              assistantMsg('A2'),
+              userMsg('U3-new'),
+            ],
+          }),
+        );
+        assert.equal(res.text, 'Forked from longer peer');
+        const rpcs = fake.rpcLog.slice(rpcsBefore);
+        const forkCalls = rpcs.filter((r) => r.method === 'ForkConversation');
+        assert.equal(forkCalls.length, 1);
+        assert.equal(
+          forkCalls[0].body.sourceCascadeId,
+          cidA,
+          'Step 3 must skip non-user-only tail so Step 4 forks from longer-prefix cidA',
+        );
+        assert.equal(forkCalls[0].body.forkAtStepIndex, 3);
+        const sendRpc = rpcs.find((r) => r.method === 'SendUserCascadeMessage');
+        assert.notEqual(sendRpc.body.cascadeId, shortCid);
+        assert.equal(sendRpc.body.items[0].text.includes('<conversation_history>'), false);
+      } finally {
+        await runtime.dispose();
+      }
+    } finally {
+      rmSync(isolatedHome, { recursive: true, force: true });
+    }
+  });
+
+  it('Fork-Only: #ensureSessionCapacity fails fast before ForkConversation with zero leaked cascades', async () => {
+    const { runtime, fakes } = createTestRuntime({ maxLiveSessions: 1 });
+    try {
+      await runtime.listModels();
+      const fake = fakes[0];
+
+      // Seed sess-busy with Turn 1 anchor
+      fake.enqueueScenario({ text: ['A1'] });
+      await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-busy',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys-cap',
+          tools: [],
+          messages: [userMsg('U1')],
+        }),
+      );
+
+      // Start an in-flight turn on sess-busy so it occupies the 1 live session slot and is NOT evictable
+      let enteredBusy;
+      let releaseBusy;
+      const busyStarted = new Promise((r) => {
+        enteredBusy = r;
+      });
+      const busyGate = new Promise((r) => {
+        releaseBusy = r;
+      });
+      fake.enqueueScenario(async (ctx) => {
+        enteredBusy();
+        await busyGate;
+        const uIdx = ctx.appendStep({
+          type: 'CORTEX_STEP_TYPE_USER_INPUT',
+          status: 'CORTEX_STEP_STATUS_DONE',
+        });
+        const pIdx = ctx.appendStep({
+          type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+          status: 'CORTEX_STEP_STATUS_DONE',
+          plannerResponse: { response: 'Busy done' },
+        });
+        ctx.addUsage({ inputTokens: 10, outputTokens: 5 }, pIdx);
+        ctx.pushUpdate({
+          status: 'CASCADE_RUN_STATUS_IDLE',
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [uIdx, pIdx],
+              steps: [ctx.cascade.steps[uIdx], ctx.cascade.steps[pIdx]],
+            },
+          },
+        });
+      });
+
+      const busyTurnPromise = collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-busy',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys-cap',
+          tools: [],
+          messages: [userMsg('U1'), assistantMsg('A1'), userMsg('U2-busy')],
+        }),
+      );
+      await busyStarted;
+
+      // Now sess-peer matches sess-busy's Turn 1 anchor as a fork candidate, but maxLiveSessions=1 is full!
+      // Step 4 MUST fail fast with resource_exhausted BEFORE calling ForkConversation (0 forks, 0 leaked cascades).
+      const forksBefore = fake.rpcLog.filter((r) => r.method === 'ForkConversation').length;
+      const cascadesBefore = fake.cascades.size;
+      await assert.rejects(
+        collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-peer',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-cap',
+            tools: [],
+            messages: [userMsg('U1'), assistantMsg('A1'), userMsg('U2-peer')],
+          }),
+        ),
+        (err) => err instanceof LgsvrError && err.code === 'resource_exhausted',
+      );
+      assert.equal(
+        fake.rpcLog.filter((r) => r.method === 'ForkConversation').length,
+        forksBefore,
+        '#ensureSessionCapacity must fail fast before ForkConversation',
+      );
+      assert.equal(fake.cascades.size, cascadesBefore, 'zero cascades may be leaked');
+
+      releaseBusy();
+      const busyRes = await busyTurnPromise;
+      assert.equal(busyRes.text, 'Busy done');
+    } finally {
+      await runtime.dispose();
     }
   });
 });

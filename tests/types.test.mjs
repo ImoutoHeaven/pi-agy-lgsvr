@@ -35,9 +35,10 @@ describe('L0 types & shared helpers', () => {
     assert.equal(DEFAULT_CONTEXT_WINDOW, 1_000_000);
     assert.equal(DEFAULT_MAX_OUTPUT_TOKENS, 65_536);
     assert.deepEqual(THINKING_LEVEL_ORDER, ['minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
-    assert.equal(REQUIRED_MOD_NAMES.length, 21);
+    assert.equal(REQUIRED_MOD_NAMES.length, 22);
     assert.equal(REQUIRED_MOD_NAMES[0], 'allow-midturn-fork');
     assert.ok(REQUIRED_MOD_NAMES.includes('no-default-prompt'));
+    assert.ok(REQUIRED_MOD_NAMES.includes('no-fork-notice'));
     assert.ok(REQUIRED_MOD_NAMES.includes('no-sonar-monitoring'));
     assert.ok(REQUIRED_MOD_NAMES.includes('parallel-mcp-tools'));
     assert.deepEqual([...REQUIRED_MOD_NAMES], [...REQUIRED_MOD_NAMES].sort());

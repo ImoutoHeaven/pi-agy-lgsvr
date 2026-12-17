@@ -37,8 +37,6 @@ import type {
   LgsvrErrorCode,
   RefreshMcpServersRequest,
   RefreshMcpServersResponse,
-  RevertToCascadeStepRequest,
-  RevertToCascadeStepResponse,
   SendUserCascadeMessageRequest,
   SendUserCascadeMessageResponse,
   StartCascadeRequest,
@@ -874,7 +872,7 @@ export class ConnectClient {
   }
 
   // -------------------------------------------------------------------------
-  // 12 LanguageServerService RPCs (Spec §3.1)
+  // 11 LanguageServerService RPCs (Spec §3.1)
   // -------------------------------------------------------------------------
 
   getAuthStatus(
@@ -973,17 +971,6 @@ export class ConnectClient {
       ...options,
       timeoutMs: options?.timeoutMs ?? DEFAULT_CONFIG.cancelTimeoutMs,
     });
-  }
-
-  revertToCascadeStep(
-    request: RevertToCascadeStepRequest,
-    options?: ConnectCallOptions,
-  ): Promise<RevertToCascadeStepResponse> {
-    return this.callUnary<RevertToCascadeStepRequest, RevertToCascadeStepResponse>(
-      'RevertToCascadeStep',
-      request,
-      options,
-    );
   }
 
   forkConversation(
