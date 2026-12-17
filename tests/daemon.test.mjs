@@ -69,6 +69,31 @@ function assistantMsg(text, thinking = '', toolCalls = []) {
   return { role: 'assistant', text, thinking, toolCalls };
 }
 
+function makeTextScenarioHandler(text) {
+  return (ctx) => {
+    const uIdx = ctx.appendStep({
+      type: 'CORTEX_STEP_TYPE_USER_INPUT',
+      status: 'CORTEX_STEP_STATUS_DONE',
+    });
+    const pIdx = ctx.appendStep({
+      type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+      status: 'CORTEX_STEP_STATUS_DONE',
+      plannerResponse: { modifiedResponse: text },
+    });
+    ctx.pushUpdate({
+      status: 'CASCADE_RUN_STATUS_RUNNING',
+      mainTrajectoryUpdate: {
+        stepsUpdate: {
+          indices: [uIdx, pIdx],
+          steps: [ctx.cascade.steps[uIdx], ctx.cascade.steps[pIdx]],
+        },
+      },
+    });
+    ctx.addUsage({ inputTokens: 10, outputTokens: 5 });
+    ctx.pushUpdate({ status: 'CASCADE_RUN_STATUS_IDLE' });
+  };
+}
+
 async function collectTurn(gen) {
   const events = [];
   let text = '';
@@ -301,7 +326,7 @@ describe('L3.5 Toolset-Sharded Shared Runtime Daemon (src/daemon.ts)', () => {
       rootHomeDir,
       commandPath,
       onFakeCreated(fake) {
-        fake.setScenarioHandler(() => ({ text: ['ok-reply'] }));
+        fake.setScenarioHandler(makeTextScenarioHandler('ok-reply'));
       },
     });
 
@@ -458,7 +483,7 @@ describe('L3.5 Toolset-Sharded Shared Runtime Daemon (src/daemon.ts)', () => {
       rootHomeDir,
       commandPath,
       onFakeCreated(fake) {
-        fake.setScenarioHandler(() => ({ text: ['elected'] }));
+        fake.setScenarioHandler(makeTextScenarioHandler('elected'));
       },
     });
 
@@ -504,7 +529,7 @@ describe('L3.5 Toolset-Sharded Shared Runtime Daemon (src/daemon.ts)', () => {
       rootHomeDir,
       commandPath,
       onFakeCreated(fake) {
-        fake.setScenarioHandler(() => ({ text: ['hi'] }));
+        fake.setScenarioHandler(makeTextScenarioHandler('hi'));
       },
     });
 
@@ -586,7 +611,7 @@ describe('L3.5 Toolset-Sharded Shared Runtime Daemon (src/daemon.ts)', () => {
       buildHash: 'build-v1',
       drainGraceMs: 2_000,
       onFakeCreated(fake) {
-        fake.setScenarioHandler(() => ({ text: ['from-v1'] }));
+        fake.setScenarioHandler(makeTextScenarioHandler('from-v1'));
       },
     });
     const harnessV2 = createInProcessDaemonHarness({
@@ -595,7 +620,7 @@ describe('L3.5 Toolset-Sharded Shared Runtime Daemon (src/daemon.ts)', () => {
       buildHash: 'build-v2',
       drainGraceMs: 2_000,
       onFakeCreated(fake) {
-        fake.setScenarioHandler(() => ({ text: ['from-v2'] }));
+        fake.setScenarioHandler(makeTextScenarioHandler('from-v2'));
       },
     });
 
@@ -650,7 +675,6 @@ describe('L3.5 Toolset-Sharded Shared Runtime Daemon (src/daemon.ts)', () => {
           toolBatches: [[{ id: 'tc-park', name: 'read_file', args: { path: 'x.txt' } }]],
           postToolText: ['never'],
         });
-        fake.enqueueScenario({ text: ['sibling-ok'] });
       },
     });
 
@@ -739,6 +763,7 @@ describe('L3.5 Toolset-Sharded Shared Runtime Daemon (src/daemon.ts)', () => {
       assert.equal(cleared, true, 'lease close must tear down parked session owned by disconnected client');
 
       // Sibling clientB continues unaffected on the same daemon
+      fake.enqueueScenario({ text: ['sibling-ok'] });
       const sibRes = await collectTurn(
         clientB.runTurn({
           sessionId: 'sess-sib',
@@ -786,11 +811,9 @@ describe('L3.5 Toolset-Sharded Shared Runtime Daemon (src/daemon.ts)', () => {
       buildHash: 'err-test',
       onFakeCreated(fake) {
         fake.enqueueScenario({
-          errorMessage: {
-            error: {
-              shortError: 'Quota exceeded for model',
-              errorCode: 'RESOURCE_EXHAUSTED',
-            },
+          errorStep: {
+            shortError: 'Quota exceeded for model',
+            code: 'RESOURCE_EXHAUSTED',
           },
         });
       },
@@ -1024,6 +1047,235 @@ describe('L3.5 Toolset-Sharded Shared Runtime Daemon (src/daemon.ts)', () => {
     } finally {
       await daemon.shutdown();
       rmSync(rootHomeDir, { recursive: true, force: true });
+    }
+  });
+
+  it('11. waits for parked turn during drain-restart, retries once on 503 draining, isolates sibling connect aborts, and transfers session lease ownership', async () => {
+    const rootHomeDir = makeTempDir();
+    const commandPath = join(rootHomeDir, 'language_server.exe');
+    const readKey = computeToolsDigest([TOOL_READ]).slice(0, 16);
+
+    // A. Active parked turn delays drain-restart until cleared, and another client hitting 503 draining retries cleanly
+    let daemonVersion = 'v1';
+    const harness = createInProcessDaemonHarness({
+      rootHomeDir,
+      commandPath,
+      buildHash: 'hash-v1',
+      drainGraceMs: 2_000,
+      onFakeCreated(fake) {
+        if (daemonVersion === 'v1') {
+          fake.enqueueScenario({
+            toolBatches: [[{ id: 'tc-drain', name: 'read_file', args: { path: 'a.txt' } }]],
+            postToolText: ['completed-before-drain'],
+          });
+        } else {
+          fake.setScenarioHandler(makeTextScenarioHandler('served-by-v2'));
+        }
+      },
+    });
+
+    const clientV1 = harness.makeClient({ buildHashOverride: 'hash-v1' });
+    const clientRetry = harness.makeClient({ buildHashOverride: 'hash-v2' });
+    const clientV2 = harness.makeClient({ buildHashOverride: 'hash-v2' });
+
+    try {
+      // Park a turn on V1
+      const parked = await collectTurn(
+        clientV1.runTurn({
+          sessionId: 'sess-drain',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys',
+          tools: [TOOL_READ],
+          messages: [userMsg('park before drain')],
+        }),
+      );
+      assert.equal(parked.toolCalls?.length, 1);
+      const daemonV1 = harness.daemons[0];
+      assert.equal(daemonV1.runtime.getStatus().parkedSessionCount, 1);
+
+      // Trigger drain-restart via V2 while V1 still holds a parked turn
+      daemonVersion = 'v2';
+      const v2TurnPromise = collectTurn(
+        clientV2.runTurn({
+          sessionId: 'sess-v2',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys',
+          tools: [TOOL_READ],
+          messages: [userMsg('hello v2')],
+        }),
+      );
+
+      // Wait until V1 enters draining state while still waiting for the parked turn
+      const enteredDraining = await waitUntil(async () => {
+        const res = await rawHttpRequest({
+          port: daemonV1.port,
+          token: daemonV1.token,
+          method: 'GET',
+          path: '/v1/health',
+        }).catch(() => null);
+        return res?.json?.draining === true;
+      }, 2_000);
+      assert.equal(enteredDraining, true, 'V1 should enter draining while waiting for parked turn');
+      assert.equal(daemonV1.runtime.getStatus().parkedSessionCount, 1);
+
+      // Concurrent client hitting V1 while draining gets 503 and retries once onto V2
+      const retryTurnPromise = collectTurn(
+        clientRetry.runTurn({
+          sessionId: 'sess-retry',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys',
+          tools: [TOOL_READ],
+          messages: [userMsg('retry after 503')],
+        }),
+      );
+
+      // Finish V1's parked turn so V1 drains cleanly and V2 starts
+      await clientV1.teardownSessionTurn('sess-drain');
+      const [v2Res, retryRes] = await Promise.all([v2TurnPromise, retryTurnPromise]);
+      assert.equal(v2Res.text, 'served-by-v2');
+      assert.equal(retryRes.text, 'served-by-v2');
+
+      // B. Session lease ownership transfer: when clientB takes over sess-shared, clientA closing must NOT tear down clientB's parked turn
+      const fakeV2 = harness.fakesByToolsetKey.get(readKey);
+      assert.ok(fakeV2);
+      const daemonV2 = harness.daemons[harness.daemons.length - 1];
+      const clientOwnerA = harness.makeClient({ buildHashOverride: 'hash-v2' });
+      const clientOwnerB = harness.makeClient({ buildHashOverride: 'hash-v2' });
+      try {
+        await collectTurn(
+          clientOwnerA.runTurn({
+            sessionId: 'sess-shared',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys',
+            tools: [TOOL_READ],
+            messages: [userMsg('turn from A')],
+          }),
+        );
+        fakeV2.enqueueScenario({
+          toolBatches: [[{ id: 'tc-b', name: 'read_file', args: { path: 'b.txt' } }]],
+          postToolText: ['done-b'],
+        });
+        const parkedB = await collectTurn(
+          clientOwnerB.runTurn({
+            sessionId: 'sess-shared',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys',
+            tools: [TOOL_READ],
+            messages: [userMsg('turn from B')],
+          }),
+        );
+        assert.equal(parkedB.toolCalls?.length, 1);
+        assert.equal(daemonV2.runtime.getStatus().parkedSessionCount, 1);
+
+        // Old owner A disconnects -> must NOT tear down B's parked session
+        await clientOwnerA.dispose();
+        await new Promise((r) => setTimeout(r, 80));
+        assert.equal(
+          daemonV2.runtime.getStatus().parkedSessionCount,
+          1,
+          'disconnecting prior owner lease must not tear down active new owner parked turn',
+        );
+      } finally {
+        await clientOwnerA.dispose();
+        await clientOwnerB.dispose();
+      }
+    } finally {
+      await clientV1.dispose();
+      await clientRetry.dispose();
+      await clientV2.dispose();
+      await harness.cleanup();
+      rmSync(rootHomeDir, { recursive: true, force: true });
+    }
+
+    // C. Sibling AbortSignal isolation during shared #ensureConnected
+    const isoRoot = makeTempDir('pi-agy-daemon-abort-iso-');
+    const isoCmd = join(isoRoot, 'language_server.exe');
+    let releaseSpawn;
+    const spawnGate = new Promise((r) => {
+      releaseSpawn = r;
+    });
+    const isoHarness = createInProcessDaemonHarness({
+      rootHomeDir: isoRoot,
+      commandPath: isoCmd,
+      buildHash: 'iso-v1',
+      onFakeCreated(fake) {
+        fake.setScenarioHandler(makeTextScenarioHandler('iso-ok'));
+      },
+    });
+    const slowClient = new DaemonRuntimeClient(
+      { isolatedHome: isoRoot, command: isoCmd, microSettleMs: 15 },
+      {
+        buildHashOverride: 'iso-v1',
+        spawnDaemonImpl: async (params) => {
+          await spawnGate;
+          const handle = await startDaemonServer({
+            config: { ...params.config, microSettleMs: 15 },
+            rootHomeDir: params.rootHomeDir,
+            toolsetKey: params.toolsetKey,
+            toolsetDigest: params.toolsetDigest,
+            buildHash: params.buildHash,
+            commandPath: params.commandPath,
+            testHost: {
+              async startServer(mcpUrl, mcpToken) {
+                const fake = await createFakeLgsvr({ mcpUrl, mcpToken });
+                fake.setScenarioHandler(makeTextScenarioHandler('iso-ok'));
+                return fake.toServerHandle({ persistentHomeDir: params.toolsetDir });
+              },
+            },
+          });
+          isoHarness.daemons.push(handle);
+          return { pid: handle.pid };
+        },
+      },
+    );
+
+    try {
+      const ac1 = new AbortController();
+      const ac2 = new AbortController();
+      const p1 = collectTurn(
+        slowClient.runTurn({
+          sessionId: 'iso-1',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys',
+          tools: [TOOL_READ],
+          messages: [userMsg('caller 1')],
+          signal: ac1.signal,
+        }),
+      );
+      const p2 = collectTurn(
+        slowClient.runTurn({
+          sessionId: 'iso-2',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys',
+          tools: [TOOL_READ],
+          messages: [userMsg('caller 2')],
+          signal: ac2.signal,
+        }),
+      );
+
+      // Abort Caller 1 while shared election is in flight
+      await new Promise((r) => setTimeout(r, 30));
+      ac1.abort();
+      await assert.rejects(
+        () => p1,
+        (err) => err instanceof LgsvrError && err.code === 'canceled',
+      );
+
+      // Release spawn -> Caller 2 must still succeed unaffected
+      releaseSpawn();
+      const res2 = await p2;
+      assert.equal(res2.text, 'iso-ok');
+    } finally {
+      await slowClient.dispose();
+      await isoHarness.cleanup();
+      rmSync(isoRoot, { recursive: true, force: true });
     }
   });
 });

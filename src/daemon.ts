@@ -5,7 +5,7 @@
  *
  * Strictly L3.5: depends only on L0 (`./types.ts`), L1 (`./doorstop.ts`),
  * L2 (`./server-process.ts`, `./catalog.ts`), L3 (`./runtime.ts`), and Node built-ins.
- * Zero `@earendil-works/*` imports.
+ * Zero Pi AI/agent package imports.
  */
 
 import { spawn } from 'node:child_process';
@@ -389,8 +389,18 @@ export function pruneInactiveToolsetDirs(
       continue;
     }
 
-    const sessionsStat = lstatSync(join(dirPath, 'sessions.json'), { throwIfNoEntry: false });
-    const daemonStat = lstatSync(join(dirPath, 'daemon.json'), { throwIfNoEntry: false });
+    let sessionsStat: ReturnType<typeof lstatSync> | undefined;
+    let daemonStat: ReturnType<typeof lstatSync> | undefined;
+    try {
+      sessionsStat = lstatSync(join(dirPath, 'sessions.json'), { throwIfNoEntry: false });
+    } catch {
+      sessionsStat = undefined;
+    }
+    try {
+      daemonStat = lstatSync(join(dirPath, 'daemon.json'), { throwIfNoEntry: false });
+    } catch {
+      daemonStat = undefined;
+    }
     const recency = Math.max(
       dirStat.mtimeMs,
       sessionsStat && !sessionsStat.isSymbolicLink() ? sessionsStat.mtimeMs : 0,
@@ -855,10 +865,14 @@ export async function startDaemonServer(
   assertSafePathNoSymlinks(toolsetDir, 'toolset directory');
   mkdirSync(toolsetDir, { recursive: true, mode: 0o700 });
 
-  pruneInactiveToolsetDirs(rootHomeDir, toolsetKey, {
-    ...(options.maxToolsetDirs !== undefined ? { maxToolsetDirs: options.maxToolsetDirs } : {}),
-    ...(options.pruneGraceMs !== undefined ? { graceMs: options.pruneGraceMs } : {}),
-  });
+  try {
+    pruneInactiveToolsetDirs(rootHomeDir, toolsetKey, {
+      ...(options.maxToolsetDirs !== undefined ? { maxToolsetDirs: options.maxToolsetDirs } : {}),
+      ...(options.pruneGraceMs !== undefined ? { graceMs: options.pruneGraceMs } : {}),
+    });
+  } catch (err) {
+    reportError('daemon: prune inactive toolset directories', err);
+  }
 
   const token = randomBytes(32).toString('hex');
   const tokenBuf = Buffer.from(token, 'utf8');
@@ -869,6 +883,7 @@ export async function startDaemonServer(
   let idleTimer: ReturnType<typeof setTimeout> | null = null;
 
   const activeLeases = new Map<string, LeaseEntry>();
+  const sessionOwnerLease = new Map<string, LeaseEntry>();
   const activeTurns = new Set<AbortController>();
   const drainWaiters = new Set<() => void>();
 
@@ -1203,8 +1218,16 @@ export async function startDaemonServer(
         const ownedSids = [...entry.ownedSessionIds];
         entry.ownedSessionIds.clear();
 
+        const sidsToTeardown: string[] = [];
+        for (const sid of ownedSids) {
+          if (sessionOwnerLease.get(sid) === entry) {
+            sessionOwnerLease.delete(sid);
+            sidsToTeardown.push(sid);
+          }
+        }
+
         void (async () => {
-          for (const sid of ownedSids) {
+          for (const sid of sidsToTeardown) {
             try {
               await runtime.teardownSessionTurn(sid);
             } catch (err) {
@@ -1288,6 +1311,11 @@ export async function startDaemonServer(
       activeTurns.add(ac);
       lease.activeTurnControllers.add(ac);
       if (!turnRequest.ephemeral && typeof turnRequest.sessionId === 'string' && turnRequest.sessionId.length > 0) {
+        const prevOwner = sessionOwnerLease.get(turnRequest.sessionId);
+        if (prevOwner !== undefined && prevOwner !== lease) {
+          prevOwner.ownedSessionIds.delete(turnRequest.sessionId);
+        }
+        sessionOwnerLease.set(turnRequest.sessionId, lease);
         lease.ownedSessionIds.add(turnRequest.sessionId);
       }
 
@@ -2506,8 +2534,45 @@ export class DaemonRuntimeClient implements RuntimeLike {
     }
   }
 
+  #raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal, message = 'Operation canceled'): Promise<T> {
+    if (signal === undefined) {
+      return promise;
+    }
+    if (signal.aborted) {
+      promise.catch(() => {});
+      return Promise.reject(
+        new LgsvrError('canceled', message, { retryable: false, cause: signal.reason }),
+      );
+    }
+    return new Promise<T>((resolvePromise, rejectPromise) => {
+      const onAbort = (): void => {
+        promise.catch(() => {});
+        rejectPromise(
+          new LgsvrError('canceled', message, { retryable: false, cause: signal.reason }),
+        );
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      promise.then(
+        (value) => {
+          signal.removeEventListener('abort', onAbort);
+          resolvePromise(value);
+        },
+        (err) => {
+          signal.removeEventListener('abort', onAbort);
+          rejectPromise(err);
+        },
+      );
+    });
+  }
+
   async #ensureConnected(toolsetDigest: string, signal?: AbortSignal): Promise<DaemonConnection> {
     this.#assertNotDisposed();
+    if (signal?.aborted) {
+      throw new LgsvrError('canceled', 'Daemon connection canceled', {
+        retryable: false,
+        cause: signal.reason,
+      });
+    }
     const toolsetKey = toolsetDigest.slice(0, 16);
 
     const existing = this.#connections.get(toolsetKey);
@@ -2519,9 +2584,11 @@ export class DaemonRuntimeClient implements RuntimeLike {
 
     const inFlight = this.#connectPromises.get(toolsetKey);
     if (inFlight !== undefined) {
-      return inFlight;
+      return this.#raceWithAbort(inFlight, signal, 'Daemon connection canceled');
     }
 
+    // Shared connectTask is intentionally decoupled from any individual caller's AbortSignal
+    // so aborting one caller neither aborts sibling waiters nor force-kills a draining daemon.
     const connectTask = (async (): Promise<DaemonConnection> => {
       const rootHomeDir = this.#getRootHomeDir();
       const commandPath = this.#getLocalCommandPath();
@@ -2538,10 +2605,10 @@ export class DaemonRuntimeClient implements RuntimeLike {
       // Fast path: existing daemon.json + healthy matching daemon.
       const fastRec = readDaemonDiscoverySync(toolsetDir);
       if (fastRec !== undefined) {
-        const health = await this.#probeHealth(fastRec.port, fastRec.token, signal);
+        const health = await this.#probeHealth(fastRec.port, fastRec.token);
         if (health !== undefined && matchesLocal(health)) {
           try {
-            return await this.#openLease(fastRec, signal);
+            return await this.#openLease(fastRec);
           } catch (err) {
             if (!isRetryableResetError(err)) {
               throw err;
@@ -2554,15 +2621,15 @@ export class DaemonRuntimeClient implements RuntimeLike {
       assertSafePathNoSymlinks(toolsetDir, 'toolset directory');
       mkdirSync(toolsetDir, { recursive: true, mode: 0o700 });
       const lockPath = join(toolsetDir, 'daemon.lock');
-      await this.#acquireDaemonLock(lockPath, signal);
+      await this.#acquireDaemonLock(lockPath);
 
       try {
         const lockedRec = readDaemonDiscoverySync(toolsetDir);
         if (lockedRec !== undefined) {
-          const health = await this.#probeHealth(lockedRec.port, lockedRec.token, signal);
+          const health = await this.#probeHealth(lockedRec.port, lockedRec.token);
           if (health !== undefined && matchesLocal(health)) {
             try {
-              return await this.#openLease(lockedRec, signal);
+              return await this.#openLease(lockedRec);
             } catch (err) {
               if (!isRetryableResetError(err)) {
                 throw err;
@@ -2582,7 +2649,6 @@ export class DaemonRuntimeClient implements RuntimeLike {
                 path: '/v1/drain-restart',
                 body: {},
                 timeoutMs: this.#healthProbeTimeoutMs,
-                ...(signal !== undefined ? { signal } : {}),
               });
             } catch {
               // Best effort; proceed to wait / terminate.
@@ -2590,7 +2656,12 @@ export class DaemonRuntimeClient implements RuntimeLike {
           }
 
           if (isExternalOld && isPidAliveSync(oldPid)) {
-            const exited = await this.#waitForPidExit(oldPid, this.#drainWaitMs, signal);
+            const exited = await this.#waitForPidExit(oldPid, this.#drainWaitMs);
+            if (this.#disposed) {
+              throw new LgsvrError('failed_precondition', 'DaemonRuntimeClient has been disposed', {
+                retryable: false,
+              });
+            }
             if (!exited && isPidAliveSync(oldPid)) {
               await terminatePidTree(oldPid);
             }
@@ -2598,11 +2669,16 @@ export class DaemonRuntimeClient implements RuntimeLike {
             // In-process test server: wait briefly for daemon.json removal or health failure.
             const deadline = Date.now() + this.#drainWaitMs;
             while (Date.now() < deadline) {
-              const probe = await this.#probeHealth(lockedRec.port, lockedRec.token, signal);
+              if (this.#disposed) {
+                throw new LgsvrError('failed_precondition', 'DaemonRuntimeClient has been disposed', {
+                  retryable: false,
+                });
+              }
+              const probe = await this.#probeHealth(lockedRec.port, lockedRec.token);
               if (probe === undefined) {
                 break;
               }
-              await sleepAsync(40, signal);
+              await sleepAsync(40);
             }
           }
         }
@@ -2614,22 +2690,21 @@ export class DaemonRuntimeClient implements RuntimeLike {
           toolsetDigest,
           buildHash,
           commandPath,
-          ...(signal !== undefined ? { signal } : {}),
         });
-        return await this.#openLease(freshRec, signal);
+        return await this.#openLease(freshRec);
       } finally {
         releaseOwnedLockSync(lockPath, 'daemon.lock');
       }
     })();
 
     this.#connectPromises.set(toolsetKey, connectTask);
-    try {
-      return await connectTask;
-    } finally {
+    const cleanupPromise = connectTask.finally(() => {
       if (this.#connectPromises.get(toolsetKey) === connectTask) {
         this.#connectPromises.delete(toolsetKey);
       }
-    }
+    });
+    cleanupPromise.catch(() => {});
+    return this.#raceWithAbort(connectTask, signal, 'Daemon connection canceled');
   }
 
   async #ensureAnyConnected(signal?: AbortSignal): Promise<DaemonConnection> {
@@ -2975,8 +3050,10 @@ export class DaemonRuntimeClient implements RuntimeLike {
       res.on('error', (err) => push({ kind: 'throw', error: err }));
     });
 
-    req.write(bodyBuf);
-    req.end();
+    if (!done) {
+      req.write(bodyBuf);
+      req.end();
+    }
 
     try {
       while (true) {
@@ -3010,7 +3087,15 @@ export class DaemonRuntimeClient implements RuntimeLike {
   async *runTurn(request: RuntimeTurnRequest): AsyncGenerator<TurnEvent, void, undefined> {
     this.#assertNotDisposed();
 
-    const toolsetDigest = computeToolsDigest(request.tools);
+    let toolsetDigest: string;
+    try {
+      toolsetDigest = computeToolsDigest(request.tools);
+    } catch (err) {
+      throw new LgsvrError('invalid_argument', 'Invalid tool definitions (cannot serialize schema)', {
+        retryable: false,
+        cause: err,
+      });
+    }
     const toolsetKey = toolsetDigest.slice(0, 16);
     const sessionId = !request.ephemeral ? request.sessionId : undefined;
 
