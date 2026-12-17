@@ -4,10 +4,9 @@
  * L4 Pi AI 1.9.1 streaming & provider adapter (Spec §2.2, §3.8.A).
  *
  * Translates between Pi 1.9.1 `TranscriptContext` / `SimpleStreamOptions` /
- * `AssistantMessageEventStream` / `LgsvrProviderModelConfig` and L3 `LgsvrRuntime`.
+ * `AssistantMessageEventStream` / `LgsvrProviderModelConfig` and L0 `RuntimeLike`.
  *
- * Strictly L4: imports ONLY from `./types.ts`, `./runtime.ts`,
- * `@earendil-works/pi-ai`, and Node built-ins.
+ * Strictly L4: imports ONLY from `./types.ts`, `@earendil-works/pi-ai`, and Node built-ins.
  */
 
 import {
@@ -36,7 +35,6 @@ import type {
   TranscriptContext,
   Usage,
 } from '@earendil-works/pi-ai';
-import type { LgsvrRuntime } from './runtime.ts';
 import {
   DEFAULT_CONTEXT_WINDOW,
   DEFAULT_MAX_OUTPUT_TOKENS,
@@ -55,6 +53,7 @@ import type {
   NormalizedToolResultMessage,
   NormalizedUserMessage,
   PiToolDef,
+  RuntimeLike,
   RuntimeTurnRequest,
   TurnEvent,
   TurnToolCall,
@@ -971,13 +970,13 @@ function validateAndRebindTurnRequest(
 }
 
 /**
- * Creates the Pi 1.9.1 `refreshModels` callback backed by `LgsvrRuntime` (Spec §3.8.A).
+ * Creates the Pi 1.9.1 `refreshModels` callback backed by `RuntimeLike` (Spec §3.5.1).
  *
  * When `context.allowNetwork === false`, returns `toProviderModelConfigs(runtime.peekCachedModels())`
  * with zero network / server-spawn I/O (never spawning `language_server.exe` and never clobbering cached live models).
  */
 export function createRefreshModels(
-  runtime: LgsvrRuntime,
+  runtime: RuntimeLike,
 ): (context: RefreshModelsContext) => Promise<LgsvrProviderModelConfig[]> {
   return async (context: RefreshModelsContext): Promise<LgsvrProviderModelConfig[]> => {
     if (context?.allowNetwork === false) {
@@ -994,10 +993,10 @@ export function createRefreshModels(
 }
 
 /**
- * Creates the Pi 1.9.1 `streamSimple` handler backed by `LgsvrRuntime` (Spec §3.8.A).
+ * Creates the Pi 1.9.1 `streamSimple` handler backed by `RuntimeLike` (Spec §3.5.1).
  */
 export function createStreamSimple(
-  runtime: LgsvrRuntime,
+  runtime: RuntimeLike,
 ): (
   model: Model<Api>,
   context: TranscriptContext,

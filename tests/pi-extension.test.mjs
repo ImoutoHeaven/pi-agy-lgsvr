@@ -127,6 +127,10 @@ describe('L5 Pi Coding Agent Extension Lifecycle & /agy-lgsvr Suite (100% offlin
       .split(/\r?\n/)
       .filter((line) => /^\s*(?:import|export)\b.*?\bfrom\s+['"]/.test(line));
 
+    assert.ok(
+      importLines.some((line) => /['"]\.\/src\/daemon\.ts['"]/.test(line)),
+      'index.ts must import DaemonRuntimeClient from ./src/daemon.ts',
+    );
     for (const line of importLines) {
       assert.doesNotMatch(line, /\/connect-client\.ts|\/doorstop\.ts|\/mcp-bridge\.ts/);
       assert.doesNotMatch(line, /\/server-process\.ts|\/catalog\.ts|\/turn-coordinator\.ts/);
@@ -2633,6 +2637,239 @@ describe('L5 Pi Coding Agent Extension Lifecycle & /agy-lgsvr Suite (100% offlin
       if (fake) {
         await fake.close();
       }
+    }
+  });
+
+  it('keeps DaemonRuntimeClient cold-start zero-I/O across init, teardownSessionTurn, and /agy-lgsvr status', async () => {
+    await cleanupGlobalSingleton();
+    try {
+      const pi = createMockPi();
+      agyLgsvrExtension(pi.api);
+
+      const singleton = globalThis[SINGLETON_KEY];
+      assert.ok(singleton);
+      const runtime = singleton.runtime;
+      assert.equal(runtime.getStatus().running, false);
+      assert.equal(runtime.getStatus().disposed, false);
+      assert.equal(runtime.getStatus().daemon, undefined);
+
+      // Cold teardownSessionTurn and /agy-lgsvr status must not spawn a daemon
+      await runtime.teardownSessionTurn('cold-unconnected-sid');
+      const statusOut = createMockCommandContext();
+      await pi.commands.get('agy-lgsvr').handler('status', statusOut.ctx);
+      assert.equal(runtime.getStatus().running, false);
+      assert.equal(runtime.getStatus().daemon, undefined);
+      assert.match(statusOut.notifications[0].message, /running: no/);
+      assert.doesNotMatch(statusOut.notifications[0].message, /- daemon:/);
+    } finally {
+      await cleanupGlobalSingleton();
+    }
+  });
+
+  it('disposes headless daemon-mode client on session_shutdown even when daemon reports parkedSessionCount > 0, and recreates singleton after quit', async () => {
+    await cleanupGlobalSingleton();
+    try {
+      const pi = createMockPi();
+      agyLgsvrExtension(pi.api);
+      const sharedState = globalThis[SINGLETON_KEY];
+      await sharedState.runtime.dispose();
+
+      let disposed = false;
+      let disposeCalls = 0;
+      sharedState.runtime = {
+        getStatus() {
+          return {
+            running: !disposed,
+            disposed,
+            mcpUrl: 'http://127.0.0.1:4321/mcp',
+            serverBaseUrl: 'http://127.0.0.1:4322',
+            liveSessionCount: 2,
+            parkedSessionCount: 1, // simulates a parked parent TUI on the shared daemon
+            activeTurnCount: 1, // simulates sibling process activity on the shared daemon
+            cachedModelCount: 3,
+            sessions: [],
+            daemon: {
+              pid: 42424,
+              port: 43210,
+              buildHash: 'deadbeef',
+              leaseCount: 2,
+              toolsetKey: '0123456789abcdef',
+            },
+          };
+        },
+        peekCachedModels() {
+          return [];
+        },
+        onModelsChanged() {
+          return () => {};
+        },
+        async listModels() {
+          return [];
+        },
+        async getQuota() {
+          return { models: [], summary: '', level: 'info' };
+        },
+        getQuotaStatusPill() {
+          return null;
+        },
+        getQuotaDisplayMode() {
+          return 'remaining';
+        },
+        setQuotaDisplayMode() {},
+        async teardownSessionTurn() {},
+        async resetSession() {},
+        async *runTurn() {},
+        async dispose() {
+          disposeCalls += 1;
+          disposed = true;
+        },
+      };
+
+      const headlessPi = createMockPi();
+      agyLgsvrExtension(headlessPi.api);
+      const headlessCtx = createSessionCtx('subagent-child-1', false);
+      await headlessPi.emit('session_start', { type: 'session_start', reason: 'startup' }, headlessCtx);
+
+      // Headless child quits -> MUST call dispose() to release its lease even though daemon reports parkedSessionCount: 1
+      await headlessPi.emit('session_shutdown', { type: 'session_shutdown', reason: 'quit' }, headlessCtx);
+      assert.equal(disposeCalls, 1);
+      assert.equal(disposed, true);
+
+      // Next activation recreates a fresh non-disposed singleton
+      const freshPi = createMockPi();
+      agyLgsvrExtension(freshPi.api);
+      assert.notEqual(globalThis[SINGLETON_KEY], sharedState);
+      assert.equal(globalThis[SINGLETON_KEY].runtime.getStatus().disposed, false);
+    } finally {
+      await cleanupGlobalSingleton();
+    }
+  });
+
+  it('scopes /agy-lgsvr reset locally in daemon mode, supports --all and <sessionId>, and refreshes daemon fields in /agy-lgsvr status', async () => {
+    await cleanupGlobalSingleton();
+    try {
+      const seedPi = createMockPi();
+      agyLgsvrExtension(seedPi.api);
+      const sharedState = globalThis[SINGLETON_KEY];
+      await sharedState.runtime.dispose();
+
+      const resetCalls = [];
+      let refreshStatusCalls = 0;
+      let activeDaemonCount = 1;
+      let connected = true;
+
+      const makeStatus = () => ({
+        running: connected,
+        disposed: false,
+        mcpUrl: connected ? 'http://127.0.0.1:4321/mcp' : null,
+        serverBaseUrl: connected ? 'http://127.0.0.1:4322' : null,
+        liveSessionCount: connected ? 2 : 0,
+        parkedSessionCount: 0,
+        activeTurnCount: 0,
+        cachedModelCount: 3,
+        sessions: [],
+        ...(connected
+          ? {
+              daemon: {
+                pid: 51515,
+                port: 44444,
+                buildHash: 'cafebabe',
+                leaseCount: 3,
+                toolsetKey: 'fedcba9876543210',
+                activeDaemonCount,
+              },
+            }
+          : {}),
+      });
+
+      sharedState.runtime = {
+        getStatus: makeStatus,
+        async refreshStatus() {
+          refreshStatusCalls += 1;
+          return makeStatus();
+        },
+        peekCachedModels() {
+          return [];
+        },
+        onModelsChanged() {
+          return () => {};
+        },
+        async listModels() {
+          return [];
+        },
+        async getQuota() {
+          return { models: [], summary: '', level: 'info' };
+        },
+        getQuotaStatusPill() {
+          return null;
+        },
+        getQuotaDisplayMode() {
+          return 'remaining';
+        },
+        setQuotaDisplayMode() {},
+        async teardownSessionTurn() {},
+        async resetSession(sessionId) {
+          resetCalls.push(sessionId);
+        },
+        async *runTurn() {},
+        async dispose() {},
+      };
+
+      const pi = createMockPi();
+      agyLgsvrExtension(pi.api);
+      const cmd = pi.commands.get('agy-lgsvr');
+
+      // 1. Connected /agy-lgsvr status calls refreshStatus() and displays daemon fields (omitting activeDaemons when <= 1)
+      const status1 = createMockCommandContext();
+      await cmd.handler('status', status1.ctx);
+      assert.equal(refreshStatusCalls, 1);
+      assert.match(
+        status1.notifications[0].message,
+        /daemon: pid=51515, port=44444, toolsetKey=fedcba9876543210, leaseCount=3/,
+      );
+      assert.doesNotMatch(status1.notifications[0].message, /activeDaemons=/);
+
+      // 2. When activeDaemonCount > 1, status displays activeDaemons
+      activeDaemonCount = 3;
+      const status2 = createMockCommandContext();
+      await cmd.handler('status', status2.ctx);
+      assert.equal(refreshStatusCalls, 2);
+      assert.match(status2.notifications[0].message, /activeDaemons=3/);
+
+      // 3. When unconnected (daemon: undefined), status uses cached getStatus() without calling refreshStatus()
+      connected = false;
+      const status3 = createMockCommandContext();
+      await cmd.handler('status', status3.ctx);
+      assert.equal(refreshStatusCalls, 2);
+      assert.doesNotMatch(status3.notifications[0].message, /- daemon:/);
+      connected = true;
+
+      // 4. No-arg /agy-lgsvr reset in daemon mode with no tracked local sessions does NOT wipe sibling sessions
+      const resetEmpty = createMockCommandContext();
+      await cmd.handler('reset', resetEmpty.ctx);
+      assert.deepEqual(resetCalls, []);
+      assert.match(resetEmpty.notifications[0].message, /No local sessions tracked/);
+
+      // 5. With a tracked local session, no-arg /agy-lgsvr reset resets ONLY that local session
+      const uiCtx = createSessionCtx('local-tui-sid', true);
+      await pi.emit('session_start', { type: 'session_start', reason: 'startup' }, uiCtx);
+      const resetLocal = createMockCommandContext();
+      await cmd.handler('reset', resetLocal.ctx);
+      assert.deepEqual(resetCalls, ['local-tui-sid']);
+      assert.match(resetLocal.notifications[0].message, /Reset local session "local-tui-sid"/);
+
+      // 6. Explicit sessionId resets that specific session
+      const resetExplicit = createMockCommandContext();
+      await cmd.handler('reset explicit-sid', resetExplicit.ctx);
+      assert.deepEqual(resetCalls, ['local-tui-sid', 'explicit-sid']);
+
+      // 7. --all invokes resetSession(undefined) to reset all daemon sessions
+      const resetAll = createMockCommandContext();
+      await cmd.handler('reset --all', resetAll.ctx);
+      assert.deepEqual(resetCalls, ['local-tui-sid', 'explicit-sid', undefined]);
+      assert.match(resetAll.notifications[0].message, /Reset all live antigravity-lgsvr sessions/);
+    } finally {
+      await cleanupGlobalSingleton();
     }
   });
 });

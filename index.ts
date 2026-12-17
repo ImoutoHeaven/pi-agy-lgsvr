@@ -4,7 +4,8 @@
  * L5 Pi Coding Agent extension composition root (Spec §2.2, §3.8.B).
  *
  * Strictly L5: imports ONLY from L0 (`./src/types.ts`), L3 (`./src/runtime.ts`),
- * L4 (`./src/pi-adapter.ts`), and `@earendil-works/pi-coding-agent`.
+ * L3.5 (`./src/daemon.ts`), L4 (`./src/pi-adapter.ts`), `@earendil-works/pi-coding-agent`,
+ * and Node built-ins.
  *
  * Guarantees zero network / server-spawn I/O at cold startup (`models: toProviderModelConfigs(runtime.peekCachedModels())`),
  * shares a single `LgsvrRuntime` across `/reload` and in-process subagents via
@@ -23,6 +24,7 @@ import type {
   ExtensionContext,
   ProviderConfig,
 } from '@earendil-works/pi-coding-agent';
+import { DaemonRuntimeClient } from './src/daemon.ts';
 import {
   createRefreshModels,
   createStreamSimple,
@@ -34,9 +36,13 @@ import {
   toProviderModelConfigs,
 } from './src/pi-adapter.ts';
 import { LgsvrRuntime } from './src/runtime.ts';
-import type { RuntimeStatus } from './src/runtime.ts';
 import { isPlainRecord, redactSecrets, reportError } from './src/types.ts';
-import type { CatalogModel, TestHostOverrides } from './src/types.ts';
+import type {
+  CatalogModel,
+  RuntimeLike,
+  RuntimeStatus,
+  TestHostOverrides,
+} from './src/types.ts';
 
 export { PROVIDER_API, PROVIDER_ID };
 
@@ -52,7 +58,7 @@ const COMMAND_USAGE = [
   '  quota [remaining|used]   Display live model quota (persists mode; default: remaining)',
   '  refresh                  Force-refresh live model catalog from language_server.exe',
   '  models                   List available models and capabilities',
-  '  reset [sessionId]        Reset one session (or all live sessions if omitted)',
+  '  reset [sessionId|--all]  Reset current/specified session (or --all on connected daemons)',
   '  help                     Show this help message',
 ].join('\n');
 
@@ -73,7 +79,8 @@ interface DetachedRunnerCleanupBatch {
 }
 
 interface LgsvrSingletonState {
-  runtime: LgsvrRuntime;
+  runtime: RuntimeLike;
+  localActiveTurns: number;
   activeSessions: Set<string>;
   uiSessions: Set<string>;
   mountedInstances: Set<symbol>;
@@ -92,7 +99,11 @@ interface LgsvrSingletonState {
 
 function createSingletonState(testHost?: TestHostOverrides): LgsvrSingletonState {
   return {
-    runtime: new LgsvrRuntime(undefined, testHost),
+    runtime:
+      testHost !== undefined
+        ? new LgsvrRuntime(undefined, testHost)
+        : new DaemonRuntimeClient(undefined),
+    localActiveTurns: 0,
     activeSessions: new Set<string>(),
     uiSessions: new Set<string>(),
     mountedInstances: new Set<symbol>(),
@@ -463,7 +474,7 @@ function detachStaleRunnersSync(state: LgsvrSingletonState): DetachedRunnerClean
 }
 
 function startDetachedRunnerCleanup(
-  runtime: LgsvrRuntime,
+  runtime: RuntimeLike,
   batch: DetachedRunnerCleanupBatch,
   options?: { teardownRawSids?: boolean },
 ): Promise<void> {
@@ -581,16 +592,49 @@ function resolveRunnerSessionKey(
   return `${runnerPrefix}:default`;
 }
 
+function collectTrackedSessionIds(
+  state: LgsvrSingletonState,
+  ctx?: Partial<ExtensionContext>,
+): string[] {
+  const ids = new Set<string>();
+  for (const runner of state.runners.values()) {
+    for (const sid of runner.ownedRawSessionIds) {
+      ids.add(sid);
+    }
+    for (const sid of runner.subagentNamespacedSessionIds) {
+      ids.add(sid);
+    }
+  }
+  const ctxSid = extractRawSessionId(ctx);
+  if (ctxSid !== undefined) {
+    ids.add(ctxSid);
+  }
+  return Array.from(ids);
+}
+
 function formatRuntimeStatus(status: RuntimeStatus): string {
   const lines = [
     'antigravity-lgsvr status:',
     `- running: ${status.running ? 'yes' : 'no'}${status.disposed ? ' (disposed)' : ''}`,
+  ];
+
+  if (status.daemon !== undefined) {
+    const activeDaemons =
+      status.daemon.activeDaemonCount !== undefined && status.daemon.activeDaemonCount > 1
+        ? `, activeDaemons=${status.daemon.activeDaemonCount}`
+        : '';
+    lines.push(
+      `- daemon: pid=${status.daemon.pid}, port=${status.daemon.port}, toolsetKey=${status.daemon.toolsetKey}, leaseCount=${status.daemon.leaseCount}${activeDaemons}`,
+    );
+  }
+
+  lines.push(
     `- server: ${status.serverBaseUrl ?? 'not started'}`,
     `- mcpBridge: ${status.mcpUrl ?? 'not started'}`,
     `- liveSessions: ${status.liveSessionCount} (parked: ${status.parkedSessionCount})`,
     `- activeTurns: ${status.activeTurnCount}`,
     `- cachedModels: ${status.cachedModelCount}`,
-  ];
+  );
 
   if (status.sessions.length > 0) {
     lines.push('- sessions:');
@@ -700,12 +744,14 @@ export default function agyLgsvrExtension(
     const staleBatch = detachStaleRunnersSync(state);
     void startDetachedRunnerCleanup(state.runtime, staleBatch);
 
+    let effectiveOptions = options;
+
     // When `options.onPayload` is present (Pi AgentSession across both shared ModelRuntime
     // and shared ResourceLoader modes, including virtual models), record payload identity in
     // `state.lgsvrPayloads` and let `before_provider_request` resolve the calling runner.
     if (options?.onPayload !== undefined) {
       const origOnPayload = options.onPayload;
-      return baseStreamSimple(model, context, {
+      effectiveOptions = {
         ...options,
         onPayload: (payload, payloadModel) => {
           if (isPlainRecord(payload)) {
@@ -713,65 +759,76 @@ export default function agyLgsvrExtension(
           }
           return lgsvrOnPayloadAls.run(state, () => origOnPayload(payload, payloadModel));
         },
-      });
-    }
+      };
+    } else {
+      const incomingSid =
+        typeof options?.sessionId === 'string' && options.sessionId.trim().length > 0
+          ? options.sessionId.trim()
+          : undefined;
+      const isEphemeralOption =
+        options?.cacheRetention === 'none' || options?.disableContinuation === true;
 
-    let effectiveOptions = options;
-    const incomingSid =
-      typeof options?.sessionId === 'string' && options.sessionId.trim().length > 0
-        ? options.sessionId.trim()
-        : undefined;
-    const isEphemeralOption =
-      options?.cacheRetention === 'none' || options?.disableContinuation === true;
-
-    if (!mountShutDown) {
-      let mountNonUiRunner: RunnerState | undefined;
-      let mountHasAnyUiRunner = false;
-      const mountRunners: RunnerState[] = [];
-      for (const r of state.runners.values()) {
-        if (r.mountId === mountId) {
-          mountRunners.push(r);
-          if (r.hasUI === false) {
-            mountNonUiRunner ??= r;
-          } else {
-            mountHasAnyUiRunner = true;
+      if (!mountShutDown) {
+        let mountNonUiRunner: RunnerState | undefined;
+        let mountHasAnyUiRunner = false;
+        const mountRunners: RunnerState[] = [];
+        for (const r of state.runners.values()) {
+          if (r.mountId === mountId) {
+            mountRunners.push(r);
+            if (r.hasUI === false) {
+              mountNonUiRunner ??= r;
+            } else {
+              mountHasAnyUiRunner = true;
+            }
           }
         }
-      }
 
-      if (mountRunners.length > 0) {
-        state.mountedInstances.add(mountId);
-      }
+        if (mountRunners.length > 0) {
+          state.mountedInstances.add(mountId);
+        }
 
-      if (incomingSid !== undefined) {
-        if (
-          mountNonUiRunner !== undefined &&
-          !mountHasAnyUiRunner &&
-          state.uiOwnerByRawSessionId.has(incomingSid)
-        ) {
-          const namespacedSid = `${mountNonUiRunner.prefix}:${incomingSid}`;
-          if (!isEphemeralOption) {
-            mountNonUiRunner.subagentNamespacedSessionIds.add(namespacedSid);
-          }
-          effectiveOptions = {
-            ...options,
-            sessionId: namespacedSid,
-          };
-        } else if (!isEphemeralOption && mountRunners.length === 1) {
-          const soleRunner = mountRunners[0]!;
-          const uiOwner = state.uiOwnerByRawSessionId.get(incomingSid);
-          if (uiOwner === undefined || uiOwner === soleRunner.runnerId) {
-            soleRunner.ownedRawSessionIds.add(incomingSid);
-            registerRawSessionOwner(state, incomingSid, soleRunner.runnerId);
-            if (soleRunner.hasUI === true && uiOwner === undefined) {
-              state.uiOwnerByRawSessionId.set(incomingSid, soleRunner.runnerId);
+        if (incomingSid !== undefined) {
+          if (
+            mountNonUiRunner !== undefined &&
+            !mountHasAnyUiRunner &&
+            state.uiOwnerByRawSessionId.has(incomingSid)
+          ) {
+            const namespacedSid = `${mountNonUiRunner.prefix}:${incomingSid}`;
+            if (!isEphemeralOption) {
+              mountNonUiRunner.subagentNamespacedSessionIds.add(namespacedSid);
+            }
+            effectiveOptions = {
+              ...options,
+              sessionId: namespacedSid,
+            };
+          } else if (!isEphemeralOption && mountRunners.length === 1) {
+            const soleRunner = mountRunners[0]!;
+            const uiOwner = state.uiOwnerByRawSessionId.get(incomingSid);
+            if (uiOwner === undefined || uiOwner === soleRunner.runnerId) {
+              soleRunner.ownedRawSessionIds.add(incomingSid);
+              registerRawSessionOwner(state, incomingSid, soleRunner.runnerId);
+              if (soleRunner.hasUI === true && uiOwner === undefined) {
+                state.uiOwnerByRawSessionId.set(incomingSid, soleRunner.runnerId);
+              }
             }
           }
         }
       }
     }
 
-    return baseStreamSimple(model, context, effectiveOptions);
+    state.localActiveTurns += 1;
+    let stream: ReturnType<typeof baseStreamSimple>;
+    try {
+      stream = baseStreamSimple(model, context, effectiveOptions);
+    } catch (err) {
+      state.localActiveTurns = Math.max(0, state.localActiveTurns - 1);
+      throw err;
+    }
+    const releaseLocalTurn = (): void => {
+      state.localActiveTurns = Math.max(0, state.localActiveTurns - 1);
+    };
+    void stream.result().then(releaseLocalTurn, releaseLocalTurn);
+    return stream;
   };
 
   const refreshModels: NonNullable<ProviderConfig['refreshModels']> = (context) =>
@@ -1083,7 +1140,13 @@ export default function agyLgsvrExtension(
         state.runners.size > 0 ||
         state.mountedInstances.size > 0;
       const status = state.runtime.getStatus();
-      if (hasRemainingSiblings || status.activeTurnCount > 0 || status.parkedSessionCount > 0) {
+      // In daemon mode, ignore daemon-wide parkedSessionCount/activeTurnCount so
+      // headless child processes release their lease when local work is done.
+      const hasActiveWork =
+        status.daemon !== undefined
+          ? state.localActiveTurns > 0
+          : status.activeTurnCount > 0 || status.parkedSessionCount > 0;
+      if (hasRemainingSiblings || hasActiveWork) {
         return;
       }
       if (reason === 'quit' || reason === undefined) {
@@ -1135,17 +1198,29 @@ export default function agyLgsvrExtension(
             label: `quota ${mode}`,
           }));
       }
+      if (parts[0]?.toLowerCase() === 'reset' && parts.length === 2) {
+        const argPrefix = (parts[1] ?? '').toLowerCase();
+        if ('--all'.startsWith(argPrefix)) {
+          return [{ value: 'reset --all', label: 'reset --all' }];
+        }
+      }
       return null;
     },
     async handler(args: string, ctx: ExtensionCommandContext): Promise<void> {
-      const runtime = getState().runtime;
+      const state = getState();
+      const runtime = state.runtime;
       const tokens = args.trim().length > 0 ? args.trim().split(/\s+/) : [];
       const subcommand = (tokens[0] ?? 'status').toLowerCase();
 
       try {
         switch (subcommand) {
           case 'status': {
-            notify(ctx, formatRuntimeStatus(runtime.getStatus()), 'info');
+            const cached = runtime.getStatus();
+            const status =
+              cached.daemon !== undefined && typeof runtime.refreshStatus === 'function'
+                ? await runtime.refreshStatus()
+                : cached;
+            notify(ctx, formatRuntimeStatus(status), 'info');
             return;
           }
 
@@ -1207,12 +1282,41 @@ export default function agyLgsvrExtension(
           }
 
           case 'reset': {
-            const targetSessionId = tokens[1];
-            await runtime.resetSession(targetSessionId);
-            const msg = targetSessionId
-              ? `Reset session "${targetSessionId}".`
-              : 'Reset all live antigravity-lgsvr sessions.';
-            notify(ctx, msg, 'info');
+            const targetArg = tokens[1];
+            if (targetArg === '--all') {
+              await runtime.resetSession(undefined);
+              notify(ctx, 'Reset all live antigravity-lgsvr sessions.', 'info');
+              return;
+            }
+            if (targetArg !== undefined) {
+              await runtime.resetSession(targetArg);
+              notify(ctx, `Reset session "${targetArg}".`, 'info');
+              return;
+            }
+            if (runtime.getStatus().daemon !== undefined) {
+              const localSessionIds = collectTrackedSessionIds(state, ctx);
+              if (localSessionIds.length === 0) {
+                notify(
+                  ctx,
+                  'No local sessions tracked in this Pi process. Use "/agy-lgsvr reset --all" to reset all daemon sessions.',
+                  'info',
+                );
+                return;
+              }
+              for (const sid of localSessionIds) {
+                await runtime.resetSession(sid);
+              }
+              notify(
+                ctx,
+                localSessionIds.length === 1
+                  ? `Reset local session "${localSessionIds[0]}".`
+                  : `Reset ${localSessionIds.length} local session(s): ${localSessionIds.join(', ')}.`,
+                'info',
+              );
+              return;
+            }
+            await runtime.resetSession(undefined);
+            notify(ctx, 'Reset all live antigravity-lgsvr sessions.', 'info');
             return;
           }
 

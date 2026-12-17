@@ -419,10 +419,6 @@ test('handles initialize, notifications/initialized, ping, server/discover, and 
         inputSchema: { type: 'object' },
       },
     ]);
-    assert.equal(
-      listedTools.some((t) => t.name === 'call_tool'),
-      false,
-    );
   } finally {
     await bridge.close();
   }

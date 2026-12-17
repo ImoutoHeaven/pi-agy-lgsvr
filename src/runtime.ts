@@ -1,10 +1,9 @@
 /// <reference types="node" />
 
 /**
- * L3 Multi-session Cascade runtime, per-session concurrency locks, dynamic
- * `call_tool` + `<harness_tool_update>` tool routing, Cascade XML
- * framing, durable `sessions.json` persistence, and 6-step pure-RPC recovery
- * (Spec §3.6, §3.7).
+ * L3 Multi-session Cascade runtime, per-session concurrency locks, pure native
+ * MCP tool sync, Cascade XML framing, durable `sessions.json` persistence, and
+ * 6-step pure-RPC recovery (Spec §3.3).
  *
  * Strictly L3: depends only on L0 (`./types.ts`), L1 (`./connect-client.ts`,
  * `./doorstop.ts`, `./mcp-bridge.ts`), L2 (`./server-process.ts`, `./catalog.ts`,
@@ -32,7 +31,6 @@ import {
   parsePersistedModelCatalog,
   serializeModelCatalogForDisk,
 } from './catalog.ts';
-import type { QuotaDisplayMode } from './catalog.ts';
 import {
   ConnectClient,
   fetchAllTrajectorySteps,
@@ -41,13 +39,9 @@ import {
 import { assertNoSymlinkAncestors } from './doorstop.ts';
 import { createMcpBridge } from './mcp-bridge.ts';
 import {
-  enumerateSiblingSlotDirs,
   isSafeCascadeId,
-  removeTrajectoryDb,
   resolveCandidateIsolatedHome,
-  stageAndCommitTrajectoryDb,
   startLanguageServer,
-  withIdleSlotLock,
 } from './server-process.ts';
 import { stableCanonicalJson, TurnCoordinator } from './turn-coordinator.ts';
 import type { TurnCoordinatorClient } from './turn-coordinator.ts';
@@ -79,84 +73,50 @@ import type {
   NormalizedUserMessage,
   PiToolDef,
   QueuedCascadeUserMessage,
+  QuotaDisplayMode,
+  QuotaStatusPill,
+  RuntimeLike,
+  RuntimeQuotaResult,
+  RuntimeSessionStatus,
+  RuntimeStatus,
   RuntimeTurnRequest,
   ServerHandle,
   TestHostOverrides,
   ThinkingLevelName,
   TurnAnchor,
   TurnEvent,
-  TurnToolCall,
   TurnUsage,
 } from './types.ts';
 
-export type { QuotaDisplayMode };
+export type {
+  QuotaDisplayMode,
+  QuotaStatusPill,
+  RuntimeLike,
+  RuntimeQuotaResult,
+  RuntimeSessionStatus,
+  RuntimeStatus,
+};
+
+export interface LgsvrRuntimeInternalOptions {
+  readonly sharedMetaDir?: string;
+  readonly onRunningChanged?: (running: boolean) => void;
+}
 
 const IDLE_SWEEP_MIN_INTERVAL_MS = 10_000;
 const IDLE_SWEEP_MAX_INTERVAL_MS = 60_000;
-const MAX_PERSISTED_SESSIONS = 256;
+const MAX_PERSISTED_SESSIONS = 512;
 const RENAME_MAX_RETRIES = 3;
 
 const MAX_REPLAY_IMAGES = 32;
 const MAX_REPLAY_IMAGE_BYTES = 20 * 1024 * 1024;
 
-const SYNTHETIC_CALL_TOOL_NAME = 'call_tool';
-
-const SYNTHETIC_CALL_TOOL_DEF: PiToolDef = {
-  name: SYNTHETIC_CALL_TOOL_NAME,
-  description:
-    'Invoke a dynamic or schema-updated tool declared in <harness_tool_update> by name and arguments object.',
-  inputSchema: {
-    type: 'object',
-    properties: {
-      name: { type: 'string', description: 'Target tool name.' },
-      arguments: {
-        type: 'object',
-        description: 'JSON object of arguments for the target tool.',
-      },
-    },
-    required: ['name'],
-  },
-};
-
 const CONTINUE_PROMPT =
   'Continue exactly where your previous output stopped. Do not repeat any earlier text.';
 
-const CALL_TOOL_ROUTING_INSTRUCTION = `If a tool listed in <harness_tool_update> is absent from your direct tool declarations or marked stale, invoke it via ${SYNTHETIC_CALL_TOOL_NAME} with {"name": "<tool_name>", "arguments": { ... }}. Entries inside the conversation_history block are past records only; never imitate their bracketed syntax—use ${SYNTHETIC_CALL_TOOL_NAME} for any new tool call.`;
-
-const BOUNDARY_TAG_RE = /<(\/?(?:conversation_history|system_update|harness_tool_update)\b)/gi;
+const BOUNDARY_TAG_RE = /<(\/?(?:conversation_history|system_update)\b)/gi;
 
 const HISTORY_PROSE_MARKER_RE =
   /^(?=\[(?:Prior action |Outcome of prior action |End of outcome |Tool calls:))/gm;
-
-export interface RuntimeSessionStatus {
-  sessionId: string;
-  cascadeId: string;
-  modelId: string;
-  dirty: boolean;
-  lastStepCount: number;
-  anchorCount: number;
-  hasActiveTurn: boolean;
-  parkedCallCount: number;
-  lastUsedAt: number;
-}
-
-export interface RuntimeStatus {
-  running: boolean;
-  disposed: boolean;
-  mcpUrl: string | null;
-  serverBaseUrl: string | null;
-  liveSessionCount: number;
-  parkedSessionCount: number;
-  activeTurnCount: number;
-  cachedModelCount: number;
-  sessions: RuntimeSessionStatus[];
-}
-
-export interface RuntimeQuotaResult {
-  models: CatalogModel[];
-  summary: string;
-  level: 'info' | 'warning' | 'error';
-}
 
 interface MutexWaiter {
   resolve: () => void;
@@ -198,19 +158,11 @@ interface PendingToolRound {
   readonly prefixKeys: readonly string[];
   readonly plannerStepIndex: number;
   readonly metaCount: number;
-  readonly knownTools: Readonly<Record<string, string>>;
-  readonly routedViaCallTool: readonly string[];
 }
 
 interface TurnSubAnchorState {
   readonly rounds: PendingToolRound[];
   readonly taintedPlannerSteps: Set<number>;
-}
-
-interface ToolDeltaResult {
-  deltaText: string;
-  nextKnown: Map<string, string>;
-  nextRouted: Set<string>;
 }
 
 interface PersistedCascadeSession {
@@ -222,10 +174,7 @@ interface PersistedCascadeSession {
   lastStepCount: number;
   lastMetaCount: number;
   turnAnchors: TurnAnchor[];
-  advertisedToolDigests: Record<string, string>;
-  advertisedToolSchemaDigests: Record<string, string>;
-  knownTools: Record<string, string>;
-  routedViaCallTool: string[];
+  toolsetDigest: string;
   lastUsedAt: number;
   ownerSessionId?: string;
 }
@@ -274,7 +223,9 @@ function parsePersistedSessionEntries(rawText: string): PersistedCascadeSession[
       typeof raw['cascadeId'] === 'string' &&
       isSafeCascadeId(raw['cascadeId']) &&
       typeof raw['modelId'] === 'string' &&
-      typeof raw['modelEnum'] === 'string'
+      typeof raw['modelEnum'] === 'string' &&
+      typeof raw['toolsetDigest'] === 'string' &&
+      raw['toolsetDigest'].length > 0
     ) {
       const rawOwner = raw['ownerSessionId'];
       const validOwnerSessionId =
@@ -342,20 +293,6 @@ function resolveModelEnumForRequest(
   return model.modelEnum;
 }
 
-function computeSingleToolDigest(tool: PiToolDef): string {
-  return sha256Hex(
-    stableCanonicalJson({
-      name: tool.name,
-      description: tool.description ?? '',
-      inputSchema: tool.inputSchema,
-    }),
-  );
-}
-
-function computeSingleToolSchemaDigest(tool: PiToolDef): string {
-  return sha256Hex(stableCanonicalJson(tool.inputSchema));
-}
-
 /**
  * Computes a deterministic SHA-256 digest of the active Pi tool schema list.
  */
@@ -369,15 +306,12 @@ export function computeToolsDigest(tools: readonly PiToolDef[]): string {
 }
 
 function composeNativeSystemPrompt(systemPrompt: string): string {
-  const trimmed = systemPrompt.trim();
-  return trimmed.length > 0
-    ? `${trimmed}\n\n${CALL_TOOL_ROUTING_INSTRUCTION}`
-    : CALL_TOOL_ROUTING_INSTRUCTION;
+  return systemPrompt.trim();
 }
 
 /**
- * Escapes L3 Cascade XML boundary tags (`<conversation_history>`, `<system_update>`,
- * `<harness_tool_update>`) case-insensitively (`<` -> `&lt;`).
+ * Escapes L3 Cascade XML boundary tags (`<conversation_history>`, `<system_update>`)
+ * case-insensitively (`<` -> `&lt;`).
  */
 export function escapeHarnessBoundaryTags(text: string): string {
   return text.replace(BOUNDARY_TAG_RE, '&lt;$1');
@@ -394,13 +328,6 @@ function validateAndCloneTools(tools: readonly PiToolDef[]): PiToolDef[] {
       throw new LgsvrError('invalid_argument', 'Tool definition requires a non-empty name', {
         retryable: false,
       });
-    }
-    if (tool.name === SYNTHETIC_CALL_TOOL_NAME) {
-      throw new LgsvrError(
-        'invalid_argument',
-        `Tool name "${SYNTHETIC_CALL_TOOL_NAME}" is reserved by LgsvrRuntime`,
-        { retryable: false },
-      );
     }
     if (!isPlainRecord(tool.inputSchema)) {
       throw new LgsvrError(
@@ -442,155 +369,12 @@ function buildAllowedToolsMap(tools: readonly PiToolDef[]): Map<string, PiToolDe
   return map;
 }
 
-function consumeToolDelta(
-  session: Pick<
-    CascadeSession,
-    'advertisedToolDigests' | 'advertisedToolSchemaDigests' | 'knownTools' | 'routedViaCallTool'
-  >,
-  tools: readonly PiToolDef[],
-): ToolDeltaResult {
-  const nextKnown = new Map(session.knownTools);
-  const nextRouted = new Set(session.routedViaCallTool);
-  const lines: string[] = [];
-  const activeNames = new Set<string>();
-
-  for (const tool of tools) {
-    activeNames.add(tool.name);
-    const fullHash = computeSingleToolDigest(tool);
-    const schemaHash = computeSingleToolSchemaDigest(tool);
-    const needsCallTool = session.advertisedToolSchemaDigests.get(tool.name) !== schemaHash;
-
-    if (nextKnown.get(tool.name) === fullHash && needsCallTool === nextRouted.has(tool.name)) {
-      continue;
-    }
-
-    nextKnown.set(tool.name, fullHash);
-
-    if (session.advertisedToolDigests.get(tool.name) === fullHash) {
-      nextRouted.delete(tool.name);
-      lines.push(`[tool restored — invoke ${tool.name} directly]`);
-    } else if (session.advertisedToolSchemaDigests.get(tool.name) === schemaHash) {
-      nextRouted.delete(tool.name);
-      const payload = JSON.stringify({
-        name: tool.name,
-        description: tool.description ?? '',
-      });
-      lines.push(
-        `[tool description updated — direct ${tool.name} schema is current; invoke ${tool.name} directly]: ${payload}`,
-      );
-    } else {
-      nextRouted.add(tool.name);
-      const payload = JSON.stringify({
-        name: tool.name,
-        description: tool.description ?? '',
-        parameters: tool.inputSchema,
-      });
-      if (!session.advertisedToolDigests.has(tool.name)) {
-        lines.push(
-          `[tool available via ${SYNTHETIC_CALL_TOOL_NAME} — invoke ${SYNTHETIC_CALL_TOOL_NAME} with {"name":"${tool.name}","arguments":{...}}]: ${payload}`,
-        );
-      } else {
-        lines.push(
-          `[tool schema updated — direct ${tool.name} is stale; invoke via ${SYNTHETIC_CALL_TOOL_NAME} with {"name":"${tool.name}","arguments":{...}}]: ${payload}`,
-        );
-      }
-    }
-  }
-
-  const disabledNames = new Set<string>();
-  for (const [name, state] of nextKnown.entries()) {
-    if (state !== 'disabled' && !activeNames.has(name)) {
-      disabledNames.add(name);
-    }
-  }
-  for (const name of session.advertisedToolDigests.keys()) {
-    if (!nextKnown.has(name) && !activeNames.has(name)) {
-      disabledNames.add(name);
-    }
-  }
-
-  for (const name of disabledNames) {
-    nextKnown.set(name, 'disabled');
-    nextRouted.delete(name);
-    lines.push(`[tool disabled: ${name}]`);
-  }
-
-  return {
-    deltaText: lines.join('\n'),
-    nextKnown,
-    nextRouted,
-  };
-}
-
 function createCascadeMcpHandler(
   session: CascadeSession,
   activeTurn: ActiveTurnHandle,
 ): McpToolCallHandler {
   return async (rawName, rawArgs, signal) => {
     const safeRawArgs = isPlainRecord(rawArgs) ? rawArgs : {};
-
-    if (rawName === SYNTHETIC_CALL_TOOL_NAME) {
-      if (!isPlainRecord(rawArgs)) {
-        activeTurn.noteShortCircuitedToolCall(rawName, safeRawArgs);
-        return {
-          content: [
-            {
-              type: 'text',
-              text: `Invalid ${SYNTHETIC_CALL_TOOL_NAME} arguments: expected a JSON object.`,
-            },
-          ],
-          isError: true,
-        };
-      }
-
-      const targetName = rawArgs['name'];
-      const targetArgs = rawArgs['arguments'];
-
-      if (
-        typeof targetName !== 'string' ||
-        targetName.length === 0 ||
-        targetName === SYNTHETIC_CALL_TOOL_NAME
-      ) {
-        activeTurn.noteShortCircuitedToolCall(rawName, safeRawArgs);
-        return {
-          content: [
-            {
-              type: 'text',
-              text: `Invalid ${SYNTHETIC_CALL_TOOL_NAME} invocation: "name" must name a valid target tool.`,
-            },
-          ],
-          isError: true,
-        };
-      }
-
-      if (targetArgs !== undefined && !isPlainRecord(targetArgs)) {
-        activeTurn.noteShortCircuitedToolCall(rawName, safeRawArgs);
-        return {
-          content: [
-            {
-              type: 'text',
-              text: `Invalid ${SYNTHETIC_CALL_TOOL_NAME} "arguments" for tool "${targetName}": expected a JSON object.`,
-            },
-          ],
-          isError: true,
-        };
-      }
-
-      if (!session.allowedTools.has(targetName)) {
-        activeTurn.noteShortCircuitedToolCall(rawName, safeRawArgs);
-        return {
-          content: [
-            {
-              type: 'text',
-              text: `Tool "${targetName}" is disabled or not permitted in this turn.`,
-            },
-          ],
-          isError: true,
-        };
-      }
-
-      return activeTurn.handleToolCall(rawName, rawArgs, signal);
-    }
 
     if (!session.allowedTools.has(rawName)) {
       activeTurn.noteShortCircuitedToolCall(rawName, safeRawArgs);
@@ -607,22 +391,6 @@ function createCascadeMcpHandler(
 
     return activeTurn.handleToolCall(rawName, safeRawArgs, signal);
   };
-}
-
-function unwrapYieldedToolCalls(rawCalls: readonly TurnToolCall[]): TurnToolCall[] {
-  return rawCalls.map((tc) => {
-    if (tc.name !== SYNTHETIC_CALL_TOOL_NAME) {
-      return tc;
-    }
-    const targetName = tc.arguments['name'] as string;
-    const rawInner = tc.arguments['arguments'];
-    const innerArgs = isPlainRecord(rawInner) ? rawInner : {};
-    return {
-      id: tc.id,
-      name: targetName,
-      arguments: innerArgs,
-    };
-  });
 }
 
 function hashNormalizedMessage(message: NormalizedMessage): string {
@@ -900,10 +668,6 @@ function formatSystemUpdateBlock(text: string): string {
   return `<system_update>\n${escapeHarnessBoundaryTags(text)}\n</system_update>`;
 }
 
-function formatHarnessToolUpdateBlock(text: string): string {
-  return `<harness_tool_update>\n${escapeHarnessBoundaryTags(text)}\n</harness_tool_update>`;
-}
-
 function formatTrailingUsers(trailingUsers: readonly NormalizedUserMessage[]): {
   trailingText: string;
   trailingMedia: CascadeMediaItem[];
@@ -931,7 +695,6 @@ function formatTrailingUsers(trailingUsers: readonly NormalizedUserMessage[]): {
 }
 
 function buildOutgoingTurnPayload(params: {
-  toolDeltaText: string;
   deltaMessages: readonly NormalizedMessage[];
   resolvedModel: CatalogModel;
 }): { text: string; media: CascadeMediaItem[] } {
@@ -948,10 +711,6 @@ function buildOutgoingTurnPayload(params: {
   }
 
   const chunks: string[] = [];
-
-  if (params.toolDeltaText.length > 0) {
-    chunks.push(formatHarnessToolUpdateBlock(params.toolDeltaText));
-  }
 
   let historicalMedia: CascadeMediaItem[] = [];
   let hasHistoryXml = false;
@@ -1155,12 +914,8 @@ function embedUpdatesIntoParkedResults(
   parkedIds: readonly string[],
   baseResults: ReadonlyMap<string, McpToolResult>,
   embeddedSystemUpdateBlocks: readonly string[],
-  toolDeltaText: string,
 ): Map<string, McpToolResult> {
   const extraBlocks: string[] = [...embeddedSystemUpdateBlocks];
-  if (toolDeltaText.length > 0) {
-    extraBlocks.push(formatHarnessToolUpdateBlock(toolDeltaText));
-  }
 
   const out = new Map<string, McpToolResult>();
   for (const id of parkedIds) {
@@ -1451,8 +1206,6 @@ function extractCompletedToolRoundAnchors(
       prefixKeys: [...round.prefixKeys],
       stepCount,
       metaCount: Math.min(round.metaCount, finalMetaCount),
-      knownTools: { ...round.knownTools },
-      routedViaCallTool: [...round.routedViaCallTool],
     });
   }
 
@@ -1482,31 +1235,6 @@ function cloneTurnAnchor(anchor: TurnAnchor, maxMetaCount?: number): TurnAnchor 
     stepCount: anchor.stepCount,
     metaCount:
       maxMetaCount !== undefined ? Math.min(anchor.metaCount, maxMetaCount) : anchor.metaCount,
-    ...(anchor.knownTools !== undefined ? { knownTools: { ...anchor.knownTools } } : {}),
-    ...(anchor.routedViaCallTool !== undefined
-      ? { routedViaCallTool: [...anchor.routedViaCallTool] }
-      : {}),
-  };
-}
-
-function buildAnchorToolBaseline(
-  session: Pick<CascadeSession, 'advertisedToolDigests' | 'advertisedToolSchemaDigests'>,
-  anchor: TurnAnchor,
-): Pick<
-  CascadeSession,
-  'advertisedToolDigests' | 'advertisedToolSchemaDigests' | 'knownTools' | 'routedViaCallTool'
-> {
-  return {
-    advertisedToolDigests: session.advertisedToolDigests,
-    advertisedToolSchemaDigests: session.advertisedToolSchemaDigests,
-    knownTools:
-      anchor.knownTools !== undefined
-        ? new Map(Object.entries(anchor.knownTools))
-        : new Map(session.advertisedToolDigests),
-    routedViaCallTool:
-      anchor.routedViaCallTool !== undefined
-        ? new Set(anchor.routedViaCallTool)
-        : new Set<string>(),
   };
 }
 
@@ -1523,10 +1251,7 @@ function serializeSessionForDisk(
     lastStepCount: session.lastStepCount,
     lastMetaCount: session.lastMetaCount,
     turnAnchors: session.turnAnchors.map((a) => cloneTurnAnchor(a)),
-    advertisedToolDigests: Object.fromEntries(session.advertisedToolDigests),
-    advertisedToolSchemaDigests: Object.fromEntries(session.advertisedToolSchemaDigests),
-    knownTools: Object.fromEntries(session.knownTools),
-    routedViaCallTool: Array.from(session.routedViaCallTool),
+    toolsetDigest: session.toolsetDigest,
     lastUsedAt: session.lastUsedAt,
     ...(ownerSessionId !== undefined && ownerSessionId.length > 0 ? { ownerSessionId } : {}),
   };
@@ -1551,64 +1276,93 @@ function hydrateSessionFromDisk(persisted: PersistedCascadeSession): CascadeSess
               typeof a['stepCount'] === 'number' &&
               Number.isInteger(a['stepCount']),
           )
-          .map((a): TurnAnchor => {
-            const rawRecord = a as unknown as Record<string, unknown>;
-            const rawKnown = rawRecord['knownTools'];
-            const knownTools = isPlainRecord(rawKnown)
-              ? Object.fromEntries(
-                  Object.entries(rawKnown).filter(
-                    (e): e is [string, string] => typeof e[1] === 'string',
-                  ),
-                )
-              : undefined;
-            const rawRouted = rawRecord['routedViaCallTool'];
-            const routedViaCallTool = Array.isArray(rawRouted)
-              ? rawRouted.filter((name): name is string => typeof name === 'string')
-              : undefined;
-            return {
-              prefixKeys: (a.prefixKeys as unknown[]).map((k) => String(k)),
-              stepCount: a.stepCount,
-              metaCount:
-                typeof a.metaCount === 'number' &&
-                Number.isInteger(a.metaCount) &&
-                a.metaCount >= 0
-                  ? a.metaCount
-                  : 0,
-              ...(knownTools !== undefined ? { knownTools } : {}),
-              ...(routedViaCallTool !== undefined ? { routedViaCallTool } : {}),
-            };
-          })
+          .map((a): TurnAnchor => ({
+            prefixKeys: (a.prefixKeys as unknown[]).map((k) => String(k)),
+            stepCount: a.stepCount,
+            metaCount:
+              typeof a.metaCount === 'number' &&
+              Number.isInteger(a.metaCount) &&
+              a.metaCount >= 0
+                ? a.metaCount
+                : 0,
+          }))
       : [],
-    advertisedToolDigests: isPlainRecord(persisted.advertisedToolDigests)
-      ? new Map(
-          Object.entries(persisted.advertisedToolDigests).filter(
-            (e): e is [string, string] => typeof e[1] === 'string',
-          ),
-        )
-      : new Map(),
-    advertisedToolSchemaDigests: isPlainRecord(persisted.advertisedToolSchemaDigests)
-      ? new Map(
-          Object.entries(persisted.advertisedToolSchemaDigests).filter(
-            (e): e is [string, string] => typeof e[1] === 'string',
-          ),
-        )
-      : new Map(),
-    knownTools: isPlainRecord(persisted.knownTools)
-      ? new Map(
-          Object.entries(persisted.knownTools).filter(
-            (e): e is [string, string] => typeof e[1] === 'string',
-          ),
-        )
-      : new Map(),
-    routedViaCallTool: Array.isArray(persisted.routedViaCallTool)
-      ? new Set(
-          persisted.routedViaCallTool.filter((name): name is string => typeof name === 'string'),
-        )
-      : new Set(),
+    toolsetDigest: persisted.toolsetDigest,
     allowedTools: new Map(),
     activeTurn: null,
     lastUsedAt: sanitizeLastUsedAt(persisted.lastUsedAt),
   };
+}
+
+/**
+ * Symlink-checked, 2 MiB-capped, Windows-retry reader for `<homeDir>/model-catalog.json`.
+ * Returns an empty array if the file does not exist, fails validation, or cannot be read.
+ */
+export function readPersistedModelCatalogFile(homeDir: string): CatalogModel[] {
+  try {
+    const resolvedHome = resolve(homeDir);
+    assertSafePersistencePath(resolvedHome, 'model catalog home directory');
+    const catalogPath = join(resolvedHome, 'model-catalog.json');
+    assertSafePersistencePath(catalogPath, 'model-catalog.json');
+
+    const st = lstatSync(catalogPath, { throwIfNoEntry: false });
+    if (st === undefined) {
+      return [];
+    }
+    if (st.isSymbolicLink() || !st.isFile()) {
+      reportError(
+        'runtime: read model-catalog.json',
+        new LgsvrError(
+          'failed_precondition',
+          `Refusing to read symlink or non-file model-catalog.json: ${catalogPath}`,
+          { retryable: false },
+        ),
+      );
+      return [];
+    }
+    if (st.size > MAX_MODEL_CATALOG_DISK_BYTES) {
+      reportError(
+        'runtime: read model-catalog.json',
+        new LgsvrError(
+          'failed_precondition',
+          `model-catalog.json exceeds maximum size (${st.size} > ${MAX_MODEL_CATALOG_DISK_BYTES} bytes)`,
+          { retryable: false },
+        ),
+      );
+      return [];
+    }
+
+    let raw: string;
+    for (let retry = 0; ; retry++) {
+      try {
+        raw = readFileSync(catalogPath, 'utf8');
+        break;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | undefined)?.code;
+        if (
+          (code === 'EPERM' || code === 'EACCES' || code === 'EBUSY') &&
+          retry < RENAME_MAX_RETRIES
+        ) {
+          sleepSyncBrief(10 * (retry + 1));
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    const parsed = parsePersistedModelCatalog(raw);
+    if (parsed === null) {
+      reportError(
+        'runtime: read model-catalog.json',
+        new SyntaxError('Invalid model-catalog.json schema'),
+      );
+      return [];
+    }
+    return parsed;
+  } catch (err) {
+    reportError('runtime: read model-catalog.json', err);
+    return [];
+  }
 }
 
 function cloneSessionSnapshot(session: CascadeSession): CascadeSession {
@@ -1652,9 +1406,11 @@ function toLgsvrError(err: unknown): LgsvrError {
   return new LgsvrError('internal', redactSecrets(message), { cause: err });
 }
 
-export class LgsvrRuntime {
+export class LgsvrRuntime implements RuntimeLike {
   readonly #config: LgsvrConfig;
   readonly #testHost: TestHostOverrides | undefined;
+  readonly #sharedMetaDir: string | undefined;
+  readonly #onRunningChanged: ((running: boolean) => void) | undefined;
   readonly #catalogCache: ModelCatalogCache;
 
   // Host lifecycle state (lazy cold start)
@@ -1672,8 +1428,6 @@ export class LgsvrRuntime {
   #serverSyncedOnce = false;
   #serverToolsDigest: string | null = null;
   readonly #serverTools = new Map<string, PiToolDef>();
-  readonly #serverToolDigests = new Map<string, string>();
-  readonly #serverToolSchemaDigests = new Map<string, string>();
   #activeCascadeTurns = 0;
   readonly #parkedSessions = new Set<string>();
   #refreshMutexLocked = false;
@@ -1700,9 +1454,19 @@ export class LgsvrRuntime {
   #quotaDisplayModeDirty = false;
   #loadedQuotaModeHomeDir: string | null = null;
 
-  constructor(configInput?: LgsvrConfigInput, testHost?: TestHostOverrides) {
+  constructor(
+    configInput?: LgsvrConfigInput,
+    testHost?: TestHostOverrides,
+    internalOptions?: LgsvrRuntimeInternalOptions,
+  ) {
     this.#config = resolveConfig(configInput);
     this.#testHost = testHost;
+    const rawSharedMetaDir = internalOptions?.sharedMetaDir?.trim();
+    this.#sharedMetaDir =
+      rawSharedMetaDir !== undefined && rawSharedMetaDir.length > 0
+        ? resolve(rawSharedMetaDir)
+        : undefined;
+    this.#onRunningChanged = internalOptions?.onRunningChanged;
     this.#catalogCache = new ModelCatalogCache({
       ttlMs: this.#config.quotaTtlMs,
     });
@@ -2003,6 +1767,7 @@ export class LgsvrRuntime {
           : undefined;
 
       const nativeSystemPrompt = composeNativeSystemPrompt(request.systemPrompt);
+      const nextDigest = computeToolsDigest(clonedTools);
       let incomingPrefixKeys: string[];
       let step1HandedOff = false;
       try {
@@ -2019,6 +1784,7 @@ export class LgsvrRuntime {
               existingSession,
               request,
               step0PrefixKeys,
+              nextDigest,
               true,
             );
             const allParkedResultsAborted =
@@ -2079,6 +1845,7 @@ export class LgsvrRuntime {
             existingSession,
             request,
             incomingPrefixKeys,
+            nextDigest,
             false,
           );
 
@@ -2115,7 +1882,6 @@ export class LgsvrRuntime {
                 existingSession.allowedTools = buildAllowedToolsMap(clonedTools);
                 existingSession.lastUsedAt = Date.now();
 
-                const toolDelta = consumeToolDelta(existingSession, clonedTools);
                 const { embeddedSystemUpdateBlocks, queuedUserMessages } =
                   partitionStep1TrailingUsers(matched.trailingUsers);
                 step1QueuedUserMessageCount = queuedUserMessages.length;
@@ -2123,7 +1889,6 @@ export class LgsvrRuntime {
                   expectedTurn.parkedCallIds,
                   matched.resultsById,
                   embeddedSystemUpdateBlocks,
-                  toolDelta.deltaText,
                 );
 
                 host.mcpBridge.registerCascadeHandler(
@@ -2131,9 +1896,7 @@ export class LgsvrRuntime {
                   createCascadeMcpHandler(existingSession, expectedTurn),
                 );
 
-                // Commit per-session tool delta & advance multi-round expectedPreToolPrefixKeys
-                existingSession.knownTools = toolDelta.nextKnown;
-                existingSession.routedViaCallTool = toolDelta.nextRouted;
+                // Advance multi-round expectedPreToolPrefixKeys
                 expectedTurn.expectedPreToolPrefixKeys = [...incomingPrefixKeys];
                 saveResidentIfCurrent(existingSession);
 
@@ -2157,8 +1920,6 @@ export class LgsvrRuntime {
                         prefixKeys: [...incomingPrefixKeys],
                         plannerStepIndex: plannerIdx,
                         metaCount: expectedTurn.phaseMetaWatermark,
-                        knownTools: Object.fromEntries(existingSession.knownTools),
-                        routedViaCallTool: Array.from(existingSession.routedViaCallTool),
                       });
                     }
                   }
@@ -2320,27 +2081,9 @@ export class LgsvrRuntime {
           }
         }
 
-        if (
-          isPersistent &&
-          currentSession === undefined &&
-          isEpochCurrent() &&
-          !request.signal?.aborted &&
-          this.#canRunCrossSlotMigration(host.serverHandle) !== null
-        ) {
-          currentSession = await this.#tryMigrateCrossSlotDirectSession(
-            host,
-            sessionKey!,
-            incomingPrefixKeys,
-            turnResetEpoch,
-            runHostGeneration,
-            request.signal,
-          );
-        }
-
         baselineStepCount = 0;
         let baselineMetaCount = 0;
         let payload: { text: string; media: CascadeMediaItem[] } | null = null;
-        let pendingToolDelta: ToolDeltaResult | null = null;
 
         // -------------------------------------------------------------------
         // Step 3a: Owned archived branch zero-copy tip adoption (Pre-Step-3)
@@ -2351,10 +2094,11 @@ export class LgsvrRuntime {
           isEpochCurrent() &&
           !request.signal?.aborted
         ) {
-          const currentMatchLen = currentSession?.verified
-            ? (findLongestMatchingAnchorAnyTail(currentSession.turnAnchors, incomingPrefixKeys)
-                ?.anchor.prefixKeys.length ?? 0)
-            : 0;
+          const currentMatchLen =
+            currentSession?.verified && currentSession.toolsetDigest === nextDigest
+              ? (findLongestMatchingAnchorAnyTail(currentSession.turnAnchors, incomingPrefixKeys)
+                  ?.anchor.prefixKeys.length ?? 0)
+              : 0;
 
           interface OwnedTipCandidate {
             branchKey: string;
@@ -2369,7 +2113,8 @@ export class LgsvrRuntime {
             if (
               persisted.ownerSessionId !== sessionKey ||
               persisted.cascadeId.length === 0 ||
-              persisted.cascadeId === currentSession?.cascadeId
+              persisted.cascadeId === currentSession?.cascadeId ||
+              persisted.toolsetDigest !== nextDigest
             ) {
               continue;
             }
@@ -2548,6 +2293,7 @@ export class LgsvrRuntime {
           currentSession.verified &&
           !currentSession.dirty &&
           currentSession.cascadeId.length > 0 &&
+          currentSession.toolsetDigest === nextDigest &&
           currentSession.turnAnchors.length > 0
         ) {
           const latestAnchor =
@@ -2557,9 +2303,7 @@ export class LgsvrRuntime {
             isUserOnlyTail(request.messages, latestAnchor.prefixKeys.length - 1)
           ) {
             const deltaMessages = request.messages.slice(latestAnchor.prefixKeys.length - 1);
-            const toolDelta = consumeToolDelta(currentSession, clonedTools);
             payload = buildOutgoingTurnPayload({
-              toolDeltaText: toolDelta.deltaText,
               deltaMessages,
               resolvedModel,
             });
@@ -2567,7 +2311,6 @@ export class LgsvrRuntime {
             baselineStepCount = currentSession.lastStepCount;
             baselineMetaCount = currentSession.lastMetaCount;
             sessionForTurn = currentSession;
-            pendingToolDelta = toolDelta;
           }
         }
 
@@ -2579,10 +2322,7 @@ export class LgsvrRuntime {
             return false;
           }
           const deltaMessages = request.messages.slice(match.anchor.prefixKeys.length - 1);
-          const anchorBaseline = buildAnchorToolBaseline(currentSession, match.anchor);
-          const toolDelta = consumeToolDelta(anchorBaseline, clonedTools);
           const candidatePayload = buildOutgoingTurnPayload({
-            toolDeltaText: toolDelta.deltaText,
             deltaMessages,
             resolvedModel,
           });
@@ -2611,8 +2351,6 @@ export class LgsvrRuntime {
             currentSession.lastStepCount = match.anchor.stepCount;
             currentSession.lastMetaCount = match.anchor.metaCount;
             currentSession.turnAnchors = currentSession.turnAnchors.slice(0, match.index + 1);
-            currentSession.knownTools = new Map(anchorBaseline.knownTools);
-            currentSession.routedViaCallTool = new Set(anchorBaseline.routedViaCallTool);
             saveResidentIfCurrent(currentSession);
 
             targetCascadeId = currentSession.cascadeId;
@@ -2620,7 +2358,6 @@ export class LgsvrRuntime {
             baselineMetaCount = currentSession.lastMetaCount;
             payload = candidatePayload;
             sessionForTurn = currentSession;
-            pendingToolDelta = toolDelta;
             return true;
           } catch (err) {
             if (
@@ -2646,6 +2383,7 @@ export class LgsvrRuntime {
           isPersistent &&
           currentSession !== undefined &&
           currentSession.cascadeId.length > 0 &&
+          currentSession.toolsetDigest === nextDigest &&
           currentSession.turnAnchors.length > 0
         ) {
           const match = findLongestMatchingAnchorAnyTail(
@@ -2659,6 +2397,7 @@ export class LgsvrRuntime {
               currentSession.cascadeId,
               incomingPrefixKeys,
               match.anchor.prefixKeys.length,
+              nextDigest,
             );
             if (isTipMatch && !hasStrictlyLongerOwnedBranch) {
               await tryInPlaceRevert(match);
@@ -2685,13 +2424,7 @@ export class LgsvrRuntime {
             const deltaMessages = request.messages.slice(
               candidate.anchor.prefixKeys.length - 1,
             );
-            const anchorBaseline = buildAnchorToolBaseline(
-              candidate.sourceSession,
-              candidate.anchor,
-            );
-            const toolDelta = consumeToolDelta(anchorBaseline, clonedTools);
             const candidatePayload = buildOutgoingTurnPayload({
-              toolDeltaText: toolDelta.deltaText,
               deltaMessages,
               resolvedModel,
             });
@@ -2770,12 +2503,7 @@ export class LgsvrRuntime {
                 lastStepCount: forkedStepCount,
                 lastMetaCount: candidate.anchor.metaCount,
                 turnAnchors: copiedAnchors,
-                advertisedToolDigests: new Map(candidate.sourceSession.advertisedToolDigests),
-                advertisedToolSchemaDigests: new Map(
-                  candidate.sourceSession.advertisedToolSchemaDigests,
-                ),
-                knownTools: new Map(anchorBaseline.knownTools),
-                routedViaCallTool: new Set(anchorBaseline.routedViaCallTool),
+                toolsetDigest: candidate.sourceSession.toolsetDigest,
                 allowedTools: buildAllowedToolsMap(clonedTools),
                 activeTurn: null,
                 lastUsedAt: Date.now(),
@@ -2809,7 +2537,6 @@ export class LgsvrRuntime {
               baselineMetaCount = forkedSession.lastMetaCount;
               payload = candidatePayload;
               sessionForTurn = forkedSession;
-              pendingToolDelta = toolDelta;
               return true;
             } catch (err) {
               if (
@@ -2830,6 +2557,7 @@ export class LgsvrRuntime {
             host,
             sessionKey!,
             incomingPrefixKeys,
+            nextDigest,
             runHostGeneration,
             request.signal,
             turnResetEpoch,
@@ -2849,47 +2577,6 @@ export class LgsvrRuntime {
 
           if (
             targetCascadeId === null &&
-            isEpochCurrent() &&
-            !request.signal?.aborted &&
-            this.#canRunCrossSlotMigration(host.serverHandle) !== null
-          ) {
-            const forkedCrossSlot = await this.#tryForkCrossSlotPeer(
-              host,
-              incomingPrefixKeys,
-              turnResetEpoch,
-              runHostGeneration,
-              request.signal,
-              tryForkFromVerifiedCandidate,
-            );
-            if (
-              !forkedCrossSlot &&
-              targetCascadeId === null &&
-              isEpochCurrent() &&
-              !request.signal?.aborted
-            ) {
-              const postMigrationLocal = await this.#findVerifiedForkCandidates(
-                host,
-                sessionKey!,
-                incomingPrefixKeys,
-                runHostGeneration,
-                request.signal,
-                turnResetEpoch,
-              );
-              for (const candidate of postMigrationLocal) {
-                if (!isEpochCurrent()) {
-                  break;
-                }
-                if (triedCascadeIds.has(candidate.sourceSession.cascadeId)) {
-                  continue;
-                }
-                if (await tryForkFromVerifiedCandidate(candidate)) {
-                  break;
-                }
-              }
-            }
-          }
-          if (
-            targetCascadeId === null &&
             isPersistent &&
             revertFallback !== null &&
             currentSession !== undefined &&
@@ -2903,16 +2590,8 @@ export class LgsvrRuntime {
         // -------------------------------------------------------------------
         // Step 6: Fresh cascade (StartCascade)
         // -------------------------------------------------------------------
-        if (targetCascadeId === null || payload === null || pendingToolDelta === null) {
-          const initialToolState = {
-            advertisedToolDigests: new Map(this.#serverToolDigests),
-            advertisedToolSchemaDigests: new Map(this.#serverToolSchemaDigests),
-            knownTools: new Map(this.#serverToolDigests),
-            routedViaCallTool: new Set<string>(),
-          };
-          const toolDelta = consumeToolDelta(initialToolState, clonedTools);
+        if (targetCascadeId === null || payload === null) {
           const freshPayload = buildOutgoingTurnPayload({
-            toolDeltaText: toolDelta.deltaText,
             deltaMessages: request.messages,
             resolvedModel,
           });
@@ -2933,7 +2612,6 @@ export class LgsvrRuntime {
           baselineStepCount = 0;
           baselineMetaCount = 0;
           payload = freshPayload;
-          pendingToolDelta = toolDelta;
 
           if (isPersistent && sessionKey !== undefined) {
             const freshSession: CascadeSession = {
@@ -2946,10 +2624,7 @@ export class LgsvrRuntime {
               lastStepCount: 0,
               lastMetaCount: 0,
               turnAnchors: [],
-              advertisedToolDigests: initialToolState.advertisedToolDigests,
-              advertisedToolSchemaDigests: initialToolState.advertisedToolSchemaDigests,
-              knownTools: initialToolState.knownTools,
-              routedViaCallTool: initialToolState.routedViaCallTool,
+              toolsetDigest: nextDigest,
               allowedTools: buildAllowedToolsMap(clonedTools),
               activeTurn: null,
               lastUsedAt: Date.now(),
@@ -2990,10 +2665,7 @@ export class LgsvrRuntime {
               lastStepCount: 0,
               lastMetaCount: 0,
               turnAnchors: [],
-              advertisedToolDigests: initialToolState.advertisedToolDigests,
-              advertisedToolSchemaDigests: initialToolState.advertisedToolSchemaDigests,
-              knownTools: initialToolState.knownTools,
-              routedViaCallTool: initialToolState.routedViaCallTool,
+              toolsetDigest: nextDigest,
               allowedTools: buildAllowedToolsMap(clonedTools),
               activeTurn: null,
               lastUsedAt: Date.now(),
@@ -3012,18 +2684,12 @@ export class LgsvrRuntime {
           saveResidentIfCurrent(boundSession);
         }
 
-        const committedDelta = pendingToolDelta;
         committedInitialDelta = false;
         const wrappedClient: TurnCoordinatorClient = {
           sendUserCascadeMessage: async (req, opts) => {
             const res = await host.client.sendUserCascadeMessage(req, opts);
             if (!committedInitialDelta) {
               committedInitialDelta = true;
-              boundSession.knownTools = committedDelta.nextKnown;
-              boundSession.routedViaCallTool = committedDelta.nextRouted;
-              if (isPersistent) {
-                saveResidentIfCurrent(boundSession);
-              }
             }
             return res;
           },
@@ -3291,8 +2957,6 @@ export class LgsvrRuntime {
       this.#serverSyncedOnce = false;
       this.#serverToolsDigest = null;
       this.#serverTools.clear();
-      this.#serverToolDigests.clear();
-      this.#serverToolSchemaDigests.clear();
 
       const nextHomeDir = this.#resolveSessionsHomeDir() ?? null;
       if (
@@ -3334,6 +2998,7 @@ export class LgsvrRuntime {
       });
 
       this.#ensureIdleSweepTimer();
+      this.#notifyRunningChanged(true);
 
       return { serverHandle, client, mcpBridge };
     } catch (err) {
@@ -3370,8 +3035,6 @@ export class LgsvrRuntime {
     this.#serverSyncedOnce = false;
     this.#serverToolsDigest = null;
     this.#serverTools.clear();
-    this.#serverToolDigests.clear();
-    this.#serverToolSchemaDigests.clear();
     this.#verifiedPersistedCascades.clear();
     this.#catalogCache.invalidate();
 
@@ -3406,6 +3069,19 @@ export class LgsvrRuntime {
 
     if (needsSave && exitedHomeDir !== undefined) {
       this.#persistSessionsSync(exitedHomeDir);
+    }
+
+    this.#notifyRunningChanged(false);
+  }
+
+  #notifyRunningChanged(running: boolean): void {
+    if (this.#onRunningChanged === undefined) {
+      return;
+    }
+    try {
+      this.#onRunningChanged(running);
+    } catch (err) {
+      reportError('runtime: onRunningChanged callback', err);
     }
   }
 
@@ -3503,13 +3179,12 @@ export class LgsvrRuntime {
     this.#serverSyncedOnce = false;
     this.#serverToolsDigest = null;
     this.#serverTools.clear();
-    this.#serverToolDigests.clear();
-    this.#serverToolSchemaDigests.clear();
     this.#activeCascadeTurns = 0;
     this.#catalogCache.invalidate();
 
     if (serverHandle !== null) {
       await serverHandle.dispose().catch((err) => reportError('runtime: dispose server', err));
+      this.#notifyRunningChanged(false);
     }
     if (mcpBridge !== null) {
       await mcpBridge.close().catch(reportBridgeCloseFailure);
@@ -3783,60 +3458,85 @@ export class LgsvrRuntime {
           continue;
         }
 
-        // Branch 1 — Mandatory Initial Sync (!#serverSyncedOnce) or Idle Fast-Sync (#activeCascadeTurns === 0 && #parkedSessions.size === 0)
-        if (
-          !this.#serverSyncedOnce ||
-          (this.#activeCascadeTurns === 0 && this.#parkedSessions.size === 0)
-        ) {
+        // Pure native tools/list sync (Spec §3.3)
+        if (!this.#serverSyncedOnce) {
           const genBeforeSync = this.#hostGeneration;
           this.#activeCascadeTurns += 1;
-          const needsSync = !this.#serverSyncedOnce || nextDigest !== this.#serverToolsDigest;
-
-          if (needsSync) {
-            host.mcpBridge.setTools([...clonedTools, SYNTHETIC_CALL_TOOL_DEF]);
-            try {
-              await host.client.refreshMcpServers(
-                { shallow: false, serverName: 'host' },
-                { signal },
-              );
-            } catch (err) {
-              if (this.#hostGeneration === genBeforeSync) {
-                host.mcpBridge.setTools(
-                  this.#serverSyncedOnce
-                    ? [...this.#serverTools.values(), SYNTHETIC_CALL_TOOL_DEF]
-                    : [],
-                );
-                this.#activeCascadeTurns = Math.max(0, this.#activeCascadeTurns - 1);
-              }
-              throw toLgsvrError(err);
+          host.mcpBridge.setTools(clonedTools);
+          try {
+            await host.client.refreshMcpServers(
+              { shallow: false, serverName: 'host' },
+              { signal },
+            );
+          } catch (err) {
+            if (this.#hostGeneration === genBeforeSync) {
+              host.mcpBridge.setTools([]);
+              this.#activeCascadeTurns = Math.max(0, this.#activeCascadeTurns - 1);
             }
-
-            if (
-              this.#hostGeneration !== genBeforeSync ||
-              this.#serverHandle !== host.serverHandle ||
-              this.#client !== host.client
-            ) {
-              continue;
-            }
-
-            this.#serverTools.clear();
-            this.#serverToolDigests.clear();
-            this.#serverToolSchemaDigests.clear();
-            for (const tool of clonedTools) {
-              this.#serverTools.set(tool.name, tool);
-              this.#serverToolDigests.set(tool.name, computeSingleToolDigest(tool));
-              this.#serverToolSchemaDigests.set(tool.name, computeSingleToolSchemaDigest(tool));
-            }
-            this.#serverToolsDigest = nextDigest;
-            this.#serverSyncedOnce = true;
-
-            this.#updateIdleSessionsAdvertisedToolDigests();
+            throw toLgsvrError(err);
           }
+
+          if (
+            this.#hostGeneration !== genBeforeSync ||
+            this.#serverHandle !== host.serverHandle ||
+            this.#client !== host.client
+          ) {
+            continue;
+          }
+
+          this.#serverTools.clear();
+          for (const tool of clonedTools) {
+            this.#serverTools.set(tool.name, tool);
+          }
+          this.#serverToolsDigest = nextDigest;
+          this.#serverSyncedOnce = true;
 
           return { host, lease: this.#createActiveTurnLease() };
         }
 
-        // Branch 2 — Busy / Parked Non-Blocking (0 ms wait)
+        if (nextDigest !== this.#serverToolsDigest) {
+          if (this.#activeCascadeTurns > 0 || this.#parkedSessions.size > 0) {
+            throw new LgsvrError(
+              'failed_precondition',
+              'Concurrent turn with mismatched toolset on single LgsvrRuntime instance',
+              { retryable: false },
+            );
+          }
+
+          const genBeforeSync = this.#hostGeneration;
+          this.#activeCascadeTurns += 1;
+          host.mcpBridge.setTools(clonedTools);
+          try {
+            await host.client.refreshMcpServers(
+              { shallow: false, serverName: 'host' },
+              { signal },
+            );
+          } catch (err) {
+            if (this.#hostGeneration === genBeforeSync) {
+              host.mcpBridge.setTools([...this.#serverTools.values()]);
+              this.#activeCascadeTurns = Math.max(0, this.#activeCascadeTurns - 1);
+            }
+            throw toLgsvrError(err);
+          }
+
+          if (
+            this.#hostGeneration !== genBeforeSync ||
+            this.#serverHandle !== host.serverHandle ||
+            this.#client !== host.client
+          ) {
+            continue;
+          }
+
+          this.#serverTools.clear();
+          for (const tool of clonedTools) {
+            this.#serverTools.set(tool.name, tool);
+          }
+          this.#serverToolsDigest = nextDigest;
+
+          return { host, lease: this.#createActiveTurnLease() };
+        }
+
+        // Same toolset — non-blocking lease (0 ms wait)
         this.#activeCascadeTurns += 1;
         return { host, lease: this.#createActiveTurnLease() };
       } finally {
@@ -3845,49 +3545,20 @@ export class LgsvrRuntime {
     }
   }
 
-  #updateIdleSessionsAdvertisedToolDigests(): void {
-    this.#ensurePersistedLoaded();
-    const nextFullObj = Object.fromEntries(this.#serverToolDigests);
-    const nextSchemaObj = Object.fromEntries(this.#serverToolSchemaDigests);
-    let updatedPersisted = false;
-
-    for (const session of this.#sessions.values()) {
-      if (session.activeTurn !== null || this.#parkedSessions.has(session.sessionId)) {
-        continue;
-      }
-      session.advertisedToolDigests = new Map(this.#serverToolDigests);
-      session.advertisedToolSchemaDigests = new Map(this.#serverToolSchemaDigests);
-      if (session.cascadeId.length > 0) {
-        this.#persistedSessions.set(session.sessionId, serializeSessionForDisk(session));
-        updatedPersisted = true;
-      }
-    }
-
-    for (const [sessionId, persisted] of this.#persistedSessions.entries()) {
-      if (this.#sessions.has(sessionId)) {
-        continue;
-      }
-      persisted.advertisedToolDigests = { ...nextFullObj };
-      persisted.advertisedToolSchemaDigests = { ...nextSchemaObj };
-      updatedPersisted = true;
-    }
-
-    if (updatedPersisted) {
-      this.#persistSessionsSync();
-    }
-  }
-
   // -------------------------------------------------------------------------
   // Internal: Durable sessions.json, Eviction & Lazy Pure-RPC Verification
   // -------------------------------------------------------------------------
 
   #resolveCatalogHomeDir(): string | undefined {
+    if (this.#sharedMetaDir !== undefined) {
+      return this.#sharedMetaDir;
+    }
+    if (this.#serverHandle?.persistentHomeDir !== undefined) {
+      return resolve(this.#serverHandle.persistentHomeDir);
+    }
     if (this.#testHost?.startServer !== undefined) {
       const fromConfig = this.#config.isolatedHome?.trim();
       return fromConfig && fromConfig.length > 0 ? resolve(fromConfig) : undefined;
-    }
-    if (this.#serverHandle?.rootHomeDir !== undefined) {
-      return resolve(this.#serverHandle.rootHomeDir);
     }
     return resolveCandidateIsolatedHome(this.#config, process.env, false).resolvedHome;
   }
@@ -3908,69 +3579,9 @@ export class LgsvrRuntime {
     }
     this.#catalogDiskLoadedHomeDir = homeDir;
 
-    try {
-      assertSafePersistencePath(homeDir, 'model catalog home directory');
-      const catalogPath = join(homeDir, 'model-catalog.json');
-      assertSafePersistencePath(catalogPath, 'model-catalog.json');
-
-      const st = lstatSync(catalogPath, { throwIfNoEntry: false });
-      if (st === undefined) {
-        return;
-      }
-      if (st.isSymbolicLink() || !st.isFile()) {
-        reportError(
-          'runtime: read model-catalog.json',
-          new LgsvrError(
-            'failed_precondition',
-            `Refusing to read symlink or non-file model-catalog.json: ${catalogPath}`,
-            { retryable: false },
-          ),
-        );
-        return;
-      }
-      if (st.size > MAX_MODEL_CATALOG_DISK_BYTES) {
-        reportError(
-          'runtime: read model-catalog.json',
-          new LgsvrError(
-            'failed_precondition',
-            `model-catalog.json exceeds maximum size (${st.size} > ${MAX_MODEL_CATALOG_DISK_BYTES} bytes)`,
-            { retryable: false },
-          ),
-        );
-        return;
-      }
-
-      let raw: string;
-      for (let retry = 0; ; retry++) {
-        try {
-          raw = readFileSync(catalogPath, 'utf8');
-          break;
-        } catch (err) {
-          const code = (err as NodeJS.ErrnoException | undefined)?.code;
-          if (
-            (code === 'EPERM' || code === 'EACCES' || code === 'EBUSY') &&
-            retry < RENAME_MAX_RETRIES
-          ) {
-            sleepSyncBrief(10 * (retry + 1));
-            continue;
-          }
-          throw err;
-        }
-      }
-
-      const parsed = parsePersistedModelCatalog(raw);
-      if (parsed === null) {
-        reportError(
-          'runtime: read model-catalog.json',
-          new SyntaxError('Invalid model-catalog.json schema'),
-        );
-        return;
-      }
-      if (parsed.length > 0) {
-        this.#catalogCache.seedFromDisk(parsed);
-      }
-    } catch (err) {
-      reportError('runtime: read model-catalog.json', err);
+    const parsed = readPersistedModelCatalogFile(homeDir);
+    if (parsed.length > 0) {
+      this.#catalogCache.seedFromDisk(parsed);
     }
   }
 
@@ -4000,8 +3611,8 @@ export class LgsvrRuntime {
     if (this.#serverHandle === null) {
       return undefined;
     }
-    if (this.#serverHandle.rootHomeDir !== undefined) {
-      return resolve(this.#serverHandle.rootHomeDir);
+    if (this.#sharedMetaDir !== undefined) {
+      return this.#sharedMetaDir;
     }
     if (this.#serverHandle.persistentHomeDir !== undefined) {
       return resolve(this.#serverHandle.persistentHomeDir);
@@ -4109,76 +3720,6 @@ export class LgsvrRuntime {
     }
   }
 
-  #canRunCrossSlotMigration(serverHandle: ServerHandle): {
-    persistentHomeDir: string;
-    rootHomeDir: string;
-  } | null {
-    if (
-      serverHandle.persistentHomeDir === undefined ||
-      serverHandle.rootHomeDir === undefined
-    ) {
-      return null;
-    }
-    const persistentHomeDir = resolve(serverHandle.persistentHomeDir);
-    const rootHomeDir = resolve(serverHandle.rootHomeDir);
-    if (
-      this.#sessionsLoadCorruptedHomeDir !== null &&
-      samePath(this.#sessionsLoadCorruptedHomeDir, persistentHomeDir)
-    ) {
-      return null;
-    }
-    return { persistentHomeDir, rootHomeDir };
-  }
-
-  #readSlotSessionsFileSync(slotDir: string): PersistedCascadeSession[] | null {
-    assertSafePersistencePath(slotDir, 'sibling slot directory');
-    const sessionsPath = join(slotDir, 'sessions.json');
-    assertSafePersistencePath(sessionsPath, 'sibling sessions.json');
-    const st = lstatSync(sessionsPath, { throwIfNoEntry: false });
-    if (st === undefined) {
-      return null;
-    }
-    if (st.isSymbolicLink() || !st.isFile()) {
-      throw new LgsvrError(
-        'failed_precondition',
-        `Expected regular non-symlink file for sibling sessions.json: ${sessionsPath}`,
-        { retryable: false },
-      );
-    }
-
-    let rawText: string;
-    try {
-      rawText = readFileSync(sessionsPath, 'utf8');
-    } catch (err) {
-      reportError('runtime: read sibling sessions.json', err);
-      return null;
-    }
-
-    const entries = parsePersistedSessionEntries(rawText);
-    if (entries === null) {
-      reportError('runtime: parse sibling sessions.json', new SyntaxError());
-      return null;
-    }
-    return entries;
-  }
-
-  #pruneSessionFromSlotFileSync(slotDir: string, sessionId: string): void {
-    try {
-      const entries = this.#readSlotSessionsFileSync(slotDir);
-      if (entries === null) {
-        return;
-      }
-      const remaining = entries.filter((entry) => entry.sessionId !== sessionId);
-      const payload: PersistedSessionsFile = {
-        version: 1,
-        sessions: remaining,
-      };
-      this.#writeJsonFileAtomicSync(slotDir, 'sessions.json', payload, 'sibling sessions.json');
-    } catch (err) {
-      reportError('runtime: prune sibling sessions.json', err);
-    }
-  }
-
   #isCascadeTrackedLocally(cascadeId: string): boolean {
     for (const session of this.#sessions.values()) {
       if (session.cascadeId === cascadeId) {
@@ -4190,538 +3731,6 @@ export class LgsvrRuntime {
         return true;
       }
     }
-    return false;
-  }
-
-  #findLocallyTrackedSessionByCascadeId(cascadeId: string): {
-    peerId: string;
-    snapshot: CascadeSession;
-    isResident: boolean;
-    residentRef: CascadeSession | undefined;
-  } | null {
-    for (const resident of this.#sessions.values()) {
-      if (resident.cascadeId === cascadeId) {
-        return {
-          peerId: resident.sessionId,
-          snapshot: cloneSessionSnapshot(resident),
-          isResident: true,
-          residentRef: resident,
-        };
-      }
-    }
-    for (const [peerId, persisted] of this.#persistedSessions.entries()) {
-      if (persisted.cascadeId === cascadeId) {
-        const snapshot = hydrateSessionFromDisk(persisted);
-        if (this.#verifiedPersistedCascades.has(verifiedCascadeKey(peerId, persisted.cascadeId))) {
-          snapshot.verified = true;
-        }
-        return {
-          peerId,
-          snapshot,
-          isResident: false,
-          residentRef: undefined,
-        };
-      }
-    }
-    return null;
-  }
-
-  async #tryMigrateCrossSlotDirectSession(
-    host: StartedHost,
-    sessionKey: string,
-    incomingPrefixKeys: readonly string[],
-    turnResetEpoch: number,
-    expectedHostGeneration: number,
-    signal?: AbortSignal,
-  ): Promise<CascadeSession | undefined> {
-    const slotDirs = this.#canRunCrossSlotMigration(host.serverHandle);
-    if (slotDirs === null) {
-      return undefined;
-    }
-    const { persistentHomeDir, rootHomeDir } = slotDirs;
-    const isEpochCurrent = (): boolean => this.#resetEpoch === turnResetEpoch;
-
-    let siblings: string[];
-    try {
-      siblings = enumerateSiblingSlotDirs(rootHomeDir, persistentHomeDir);
-    } catch (err) {
-      reportError('runtime: cross-slot enumerate siblings', err);
-      return undefined;
-    }
-
-    interface DirectCandidate {
-      siblingDir: string;
-      cascadeId: string;
-      matchLen: number;
-      lastUsedAt: number;
-    }
-
-    const candidates: DirectCandidate[] = [];
-    for (const siblingDir of siblings) {
-      if (!isEpochCurrent() || signal?.aborted) {
-        return undefined;
-      }
-      try {
-        const lockRes = withIdleSlotLock(siblingDir, () => {
-          const entries = this.#readSlotSessionsFileSync(siblingDir);
-          if (entries === null) {
-            return null;
-          }
-          const entry = entries.find(
-            (e) => e.sessionId === sessionKey && e.ownerSessionId === undefined,
-          );
-          if (entry === undefined) {
-            return null;
-          }
-          const snapshot = hydrateSessionFromDisk(entry);
-          if (snapshot.turnAnchors.length === 0) {
-            return null;
-          }
-          const match = findLongestMatchingAnchorAnyTail(snapshot.turnAnchors, incomingPrefixKeys);
-          if (match === null) {
-            return null;
-          }
-          return {
-            siblingDir,
-            cascadeId: entry.cascadeId,
-            matchLen: match.anchor.prefixKeys.length,
-            lastUsedAt: entry.lastUsedAt,
-          };
-        });
-        if (lockRes.acquired && lockRes.value !== null) {
-          candidates.push(lockRes.value);
-        }
-      } catch (err) {
-        reportError('runtime: cross-slot sibling', err);
-        continue;
-      }
-    }
-
-    candidates.sort((a, b) => {
-      if (b.matchLen !== a.matchLen) {
-        return b.matchLen - a.matchLen;
-      }
-      return b.lastUsedAt - a.lastUsedAt;
-    });
-
-    let committedAdopted: PersistedCascadeSession | null = null;
-    for (const candidate of candidates) {
-      if (!isEpochCurrent() || signal?.aborted) {
-        return undefined;
-      }
-      let overflowCascades: string[] = [];
-      try {
-        const lockRes = withIdleSlotLock(candidate.siblingDir, () => {
-          const entries = this.#readSlotSessionsFileSync(candidate.siblingDir);
-          if (entries === null) {
-            return null;
-          }
-          const entry = entries.find(
-            (e) =>
-              e.sessionId === sessionKey &&
-              e.cascadeId === candidate.cascadeId &&
-              e.ownerSessionId === undefined,
-          );
-          if (entry === undefined) {
-            return null;
-          }
-          if (this.#isCascadeTrackedLocally(entry.cascadeId)) {
-            return null;
-          }
-          const stageRes = stageAndCommitTrajectoryDb({
-            sourceSlotDir: candidate.siblingDir,
-            targetHomeDir: persistentHomeDir,
-            cascadeId: entry.cascadeId,
-            overwriteExistingTarget: true,
-          });
-          if (stageRes !== 'migrated') {
-            return null;
-          }
-
-          const adopted: PersistedCascadeSession = {
-            ...entry,
-            lastUsedAt: Date.now(),
-          };
-          this.#persistedSessions.set(sessionKey, adopted);
-          let persistedOverflow: string[];
-          try {
-            persistedOverflow = this.#persistSessionsSync(persistentHomeDir);
-          } catch (persistErr) {
-            this.#persistedSessions.delete(sessionKey);
-            try {
-              removeTrajectoryDb(persistentHomeDir, entry.cascadeId);
-            } catch (rollbackErr) {
-              reportError('runtime: rollback target trajectory', rollbackErr);
-            }
-            throw persistErr;
-          }
-
-          this.#pruneSessionFromSlotFileSync(candidate.siblingDir, sessionKey);
-          removeTrajectoryDb(candidate.siblingDir, entry.cascadeId);
-          return { adopted, overflowCascades: persistedOverflow };
-        });
-
-        if (lockRes.acquired && lockRes.value !== null) {
-          committedAdopted = lockRes.value.adopted;
-          overflowCascades = lockRes.value.overflowCascades;
-          break;
-        }
-      } catch (err) {
-        reportError('runtime: cross-slot sibling', err);
-        continue;
-      } finally {
-        if (overflowCascades.length > 0) {
-          void this.#deleteServerCascadesBestEffort(overflowCascades);
-        }
-      }
-    }
-
-    if (committedAdopted === null) {
-      return undefined;
-    }
-
-    if (signal?.aborted || !isEpochCurrent()) {
-      return undefined;
-    }
-    await this.#ensureSessionCapacity(sessionKey);
-    if (signal?.aborted || !isEpochCurrent()) {
-      return undefined;
-    }
-
-    const migrated = hydrateSessionFromDisk(committedAdopted);
-    this.#sessions.set(sessionKey, migrated);
-
-    const verifiedOk = await this.#verifySessionTrajectory(
-      host,
-      migrated,
-      expectedHostGeneration,
-      signal,
-      turnResetEpoch,
-    );
-    if (!verifiedOk) {
-      if (isEpochCurrent() && this.#sessions.get(sessionKey) === migrated) {
-        this.#sessions.delete(sessionKey);
-      }
-      return undefined;
-    }
-    if (!isEpochCurrent()) {
-      return undefined;
-    }
-    return migrated;
-  }
-
-  async #tryForkCrossSlotPeer(
-    host: StartedHost,
-    incomingPrefixKeys: readonly string[],
-    turnResetEpoch: number,
-    expectedHostGeneration: number,
-    signal: AbortSignal | undefined,
-    tryForkFromVerifiedCandidate: (candidate: {
-      sourceSession: CascadeSession;
-      anchor: TurnAnchor;
-      index: number;
-    }) => Promise<boolean>,
-  ): Promise<boolean> {
-    const slotDirs = this.#canRunCrossSlotMigration(host.serverHandle);
-    if (slotDirs === null) {
-      return false;
-    }
-    const { persistentHomeDir, rootHomeDir } = slotDirs;
-    const isEpochCurrent = (): boolean => this.#resetEpoch === turnResetEpoch;
-
-    let siblings: string[];
-    try {
-      siblings = enumerateSiblingSlotDirs(rootHomeDir, persistentHomeDir);
-    } catch (err) {
-      reportError('runtime: cross-slot enumerate siblings', err);
-      return false;
-    }
-
-    interface PeerCandidate {
-      siblingDir: string;
-      peerId: string;
-      cascadeId: string;
-      matchLen: number;
-      lastUsedAt: number;
-    }
-
-    const candidates: PeerCandidate[] = [];
-    for (const siblingDir of siblings) {
-      if (!isEpochCurrent() || signal?.aborted) {
-        return false;
-      }
-      try {
-        const lockRes = withIdleSlotLock(siblingDir, () => {
-          const entries = this.#readSlotSessionsFileSync(siblingDir);
-          if (entries === null) {
-            return [];
-          }
-          const matched: PeerCandidate[] = [];
-          for (const entry of entries) {
-            if (this.#sessions.has(entry.sessionId) || this.#persistedSessions.has(entry.sessionId)) {
-              continue;
-            }
-            if (this.#isCascadeTrackedLocally(entry.cascadeId)) {
-              continue;
-            }
-            const snapshot = hydrateSessionFromDisk(entry);
-            if (snapshot.turnAnchors.length === 0) {
-              continue;
-            }
-            const match = findLongestMatchingAnchorAnyTail(snapshot.turnAnchors, incomingPrefixKeys);
-            if (match !== null) {
-              matched.push({
-                siblingDir,
-                peerId: entry.sessionId,
-                cascadeId: entry.cascadeId,
-                matchLen: match.anchor.prefixKeys.length,
-                lastUsedAt: entry.lastUsedAt,
-              });
-            }
-          }
-          return matched;
-        });
-        if (lockRes.acquired && lockRes.value.length > 0) {
-          candidates.push(...lockRes.value);
-        }
-      } catch (err) {
-        reportError('runtime: cross-slot sibling', err);
-        continue;
-      }
-    }
-
-    candidates.sort((a, b) => {
-      if (b.matchLen !== a.matchLen) {
-        return b.matchLen - a.matchLen;
-      }
-      return b.lastUsedAt - a.lastUsedAt;
-    });
-
-    for (const candidate of candidates) {
-      if (!isEpochCurrent() || signal?.aborted) {
-        break;
-      }
-
-      let peerId: string;
-      let peerSnapshot: CascadeSession;
-      let isResident: boolean;
-      let residentRef: CascadeSession | undefined;
-
-      const localReuseBeforeLock = this.#findLocallyTrackedSessionByCascadeId(candidate.cascadeId);
-      if (localReuseBeforeLock !== null) {
-        peerId = localReuseBeforeLock.peerId;
-        peerSnapshot = localReuseBeforeLock.snapshot;
-        isResident = localReuseBeforeLock.isResident;
-        residentRef = localReuseBeforeLock.residentRef;
-      } else if (
-        this.#sessions.has(candidate.peerId) ||
-        this.#persistedSessions.has(candidate.peerId)
-      ) {
-        continue;
-      } else {
-        let overflowCascades: string[] = [];
-        let migratedAdopted: PersistedCascadeSession | null = null;
-        let checkLocalReuseAfterMiss = false;
-
-        try {
-          const lockRes = withIdleSlotLock(candidate.siblingDir, () => {
-            const entries = this.#readSlotSessionsFileSync(candidate.siblingDir);
-            if (entries === null) {
-              return { status: 'toctou_miss' as const };
-            }
-            const entry = entries.find(
-              (e) => e.sessionId === candidate.peerId && e.cascadeId === candidate.cascadeId,
-            );
-            if (entry === undefined) {
-              return { status: 'toctou_miss' as const };
-            }
-            if (
-              this.#sessions.has(entry.sessionId) ||
-              this.#persistedSessions.has(entry.sessionId) ||
-              this.#isCascadeTrackedLocally(entry.cascadeId)
-            ) {
-              return { status: 'collision' as const };
-            }
-            const stageRes = stageAndCommitTrajectoryDb({
-              sourceSlotDir: candidate.siblingDir,
-              targetHomeDir: persistentHomeDir,
-              cascadeId: entry.cascadeId,
-              overwriteExistingTarget: true,
-            });
-            if (stageRes !== 'migrated') {
-              return { status: 'skip' as const };
-            }
-
-            const adopted: PersistedCascadeSession = {
-              ...entry,
-              lastUsedAt: Date.now(),
-            };
-            this.#persistedSessions.set(entry.sessionId, adopted);
-            let persistedOverflow: string[];
-            try {
-              persistedOverflow = this.#persistSessionsSync(persistentHomeDir);
-            } catch (persistErr) {
-              this.#persistedSessions.delete(entry.sessionId);
-              try {
-                removeTrajectoryDb(persistentHomeDir, entry.cascadeId);
-              } catch (rollbackErr) {
-                reportError('runtime: rollback target trajectory', rollbackErr);
-              }
-              throw persistErr;
-            }
-
-            this.#pruneSessionFromSlotFileSync(candidate.siblingDir, entry.sessionId);
-            removeTrajectoryDb(candidate.siblingDir, entry.cascadeId);
-            return {
-              status: 'migrated' as const,
-              adopted,
-              overflowCascades: persistedOverflow,
-            };
-          });
-
-          if (!lockRes.acquired) {
-            checkLocalReuseAfterMiss = true;
-          } else if (lockRes.value.status === 'toctou_miss') {
-            checkLocalReuseAfterMiss = true;
-          } else if (lockRes.value.status === 'migrated') {
-            migratedAdopted = lockRes.value.adopted;
-            overflowCascades = lockRes.value.overflowCascades;
-          } else {
-            continue;
-          }
-        } catch (err) {
-          reportError('runtime: cross-slot sibling', err);
-          continue;
-        } finally {
-          if (overflowCascades.length > 0) {
-            void this.#deleteServerCascadesBestEffort(overflowCascades);
-          }
-        }
-
-        if (checkLocalReuseAfterMiss) {
-          const localReuseAfterMiss = this.#findLocallyTrackedSessionByCascadeId(
-            candidate.cascadeId,
-          );
-          if (localReuseAfterMiss === null) {
-            continue;
-          }
-          peerId = localReuseAfterMiss.peerId;
-          peerSnapshot = localReuseAfterMiss.snapshot;
-          isResident = localReuseAfterMiss.isResident;
-          residentRef = localReuseAfterMiss.residentRef;
-        } else {
-          peerId = migratedAdopted!.sessionId;
-          peerSnapshot = hydrateSessionFromDisk(migratedAdopted!);
-          isResident = false;
-          residentRef = undefined;
-        }
-      }
-
-      const initialPersisted = this.#persistedSessions.get(peerId);
-      const wasIdleBefore = this.#isPeerUnlockedAndIdle(
-        peerId,
-        this.#sessions.get(peerId),
-        initialPersisted?.ownerSessionId,
-      );
-      let verifiedSource = peerSnapshot;
-      if (!verifiedSource.verified) {
-        if (this.#disposed || this.#hostGeneration !== expectedHostGeneration) {
-          return false;
-        }
-        const res = await this.#computeTrajectoryVerification(host, verifiedSource, signal);
-        if (
-          this.#disposed ||
-          this.#hostGeneration !== expectedHostGeneration ||
-          !isEpochCurrent() ||
-          signal?.aborted
-        ) {
-          return false;
-        }
-        const currentResident = this.#sessions.get(peerId);
-        const currentPersisted = this.#persistedSessions.get(peerId);
-        const stillIdle = this.#isPeerUnlockedAndIdle(
-          peerId,
-          currentResident,
-          currentPersisted?.ownerSessionId,
-        );
-        const canWriteBack =
-          !this.#disposed &&
-          this.#hostGeneration === expectedHostGeneration &&
-          isEpochCurrent() &&
-          wasIdleBefore &&
-          stillIdle &&
-          (isResident
-            ? currentResident !== undefined &&
-              currentResident === residentRef &&
-              currentResident.cascadeId === candidate.cascadeId
-            : currentResident === undefined &&
-              currentPersisted !== undefined &&
-              currentPersisted.cascadeId === candidate.cascadeId);
-
-        if (!res.ok) {
-          if (canWriteBack) {
-            if (currentResident !== undefined) {
-              this.#sessions.delete(peerId);
-            }
-            this.#persistedSessions.delete(peerId);
-            this.#deleteVerifiedPersistedBySessionId(peerId);
-            this.#persistSessionsSync();
-            if (res.staleCascadeIdToDelete !== null) {
-              void host.client
-                .deleteCascadeTrajectory({ cascadeId: res.staleCascadeIdToDelete })
-                .catch(reportDeleteFailure);
-            }
-          }
-          continue;
-        }
-
-        if (canWriteBack) {
-          this.#verifiedPersistedCascades.add(
-            verifiedCascadeKey(peerId, res.verifiedSnapshot.cascadeId),
-          );
-          if (currentResident !== undefined) {
-            currentResident.turnAnchors = res.verifiedSnapshot.turnAnchors;
-            currentResident.verified = true;
-            currentResident.lastStepCount = res.verifiedSnapshot.lastStepCount;
-            currentResident.lastMetaCount = res.verifiedSnapshot.lastMetaCount;
-            currentResident.dirty = res.verifiedSnapshot.dirty;
-            currentResident.advertisedToolDigests = res.verifiedSnapshot.advertisedToolDigests;
-            currentResident.advertisedToolSchemaDigests =
-              res.verifiedSnapshot.advertisedToolSchemaDigests;
-            this.#syncResidentToPersistedAndSave(currentResident);
-          } else {
-            const nextPersisted = serializeSessionForDisk(
-              res.verifiedSnapshot,
-              currentPersisted?.ownerSessionId,
-            );
-            if (stableCanonicalJson(nextPersisted) !== stableCanonicalJson(currentPersisted)) {
-              this.#persistedSessions.set(peerId, nextPersisted);
-              this.#persistSessionsSync();
-            }
-          }
-        }
-        verifiedSource = res.verifiedSnapshot;
-      }
-
-      const verifiedMatch = findLongestMatchingAnchorAnyTail(
-        verifiedSource.turnAnchors,
-        incomingPrefixKeys,
-      );
-      if (verifiedMatch === null) {
-        continue;
-      }
-
-      if (
-        await tryForkFromVerifiedCandidate({
-          sourceSession: verifiedSource,
-          anchor: verifiedMatch.anchor,
-          index: verifiedMatch.index,
-        })
-      ) {
-        return true;
-      }
-    }
-
     return false;
   }
 
@@ -4816,8 +3825,8 @@ export class LgsvrRuntime {
   }
 
   /**
-   * Atomically writes `<homeDir>/sessions.json` (`256` LRU) when durable storage is active,
-   * returning any overflowed `cascadeId`s evicted beyond `MAX_PERSISTED_SESSIONS = 256`.
+   * Atomically writes `<homeDir>/sessions.json` (`512` LRU) when durable storage is active,
+   * returning any overflowed `cascadeId`s evicted beyond `MAX_PERSISTED_SESSIONS = 512`.
    */
   #persistSessionsSync(overrideHomeDir?: string): string[] {
     const homeDir = this.#resolveSessionsHomeDir(overrideHomeDir);
@@ -5058,8 +4067,6 @@ export class LgsvrRuntime {
     working.lastStepCount = serverSteps.length;
     working.lastMetaCount = metaCount;
     working.dirty = working.dirty || serverSteps.length > latestValidAnchor.stepCount;
-    working.advertisedToolDigests = new Map(this.#serverToolDigests);
-    working.advertisedToolSchemaDigests = new Map(this.#serverToolSchemaDigests);
 
     return {
       ok: true,
@@ -5108,8 +4115,6 @@ export class LgsvrRuntime {
     session.lastStepCount = res.verifiedSnapshot.lastStepCount;
     session.lastMetaCount = res.verifiedSnapshot.lastMetaCount;
     session.dirty = res.verifiedSnapshot.dirty;
-    session.advertisedToolDigests = res.verifiedSnapshot.advertisedToolDigests;
-    session.advertisedToolSchemaDigests = res.verifiedSnapshot.advertisedToolSchemaDigests;
     if (epochCurrent && this.#sessions.get(session.sessionId) === session) {
       this.#syncResidentToPersistedAndSave(session);
     }
@@ -5156,12 +4161,14 @@ export class LgsvrRuntime {
     currentCascadeId: string,
     incomingPrefixKeys: readonly string[],
     currentMatchLen: number,
+    expectedToolsetDigest: string,
   ): boolean {
     for (const persisted of this.#persistedSessions.values()) {
       if (
         persisted.ownerSessionId !== sessionKey ||
         persisted.cascadeId.length === 0 ||
-        persisted.cascadeId === currentCascadeId
+        persisted.cascadeId === currentCascadeId ||
+        persisted.toolsetDigest !== expectedToolsetDigest
       ) {
         continue;
       }
@@ -5193,6 +4200,7 @@ export class LgsvrRuntime {
     host: StartedHost,
     targetSessionKey: string,
     incomingPrefixKeys: readonly string[],
+    expectedToolsetDigest: string,
     expectedHostGeneration: number,
     signal?: AbortSignal,
     expectedEpoch?: number,
@@ -5222,7 +4230,7 @@ export class LgsvrRuntime {
     const candidates: ForkCandidate[] = [];
 
     for (const resident of this.#sessions.values()) {
-      if (resident.cascadeId.length === 0) {
+      if (resident.cascadeId.length === 0 || resident.toolsetDigest !== expectedToolsetDigest) {
         continue;
       }
       const isSelf = resident.sessionId === targetSessionKey;
@@ -5248,7 +4256,11 @@ export class LgsvrRuntime {
     }
 
     for (const [peerId, persisted] of this.#persistedSessions.entries()) {
-      if (this.#sessions.has(peerId) || persisted.cascadeId.length === 0) {
+      if (
+        this.#sessions.has(peerId) ||
+        persisted.cascadeId.length === 0 ||
+        persisted.toolsetDigest !== expectedToolsetDigest
+      ) {
         continue;
       }
       const isSelf = peerId === targetSessionKey;
@@ -5336,10 +4348,6 @@ export class LgsvrRuntime {
               currentResident.lastStepCount = res.verifiedSnapshot.lastStepCount;
               currentResident.lastMetaCount = res.verifiedSnapshot.lastMetaCount;
               currentResident.dirty = res.verifiedSnapshot.dirty;
-              currentResident.advertisedToolDigests =
-                res.verifiedSnapshot.advertisedToolDigests;
-              currentResident.advertisedToolSchemaDigests =
-                res.verifiedSnapshot.advertisedToolSchemaDigests;
               this.#syncResidentToPersistedAndSave(currentResident);
             } else {
               this.#verifiedPersistedCascades.add(
@@ -5530,7 +4538,6 @@ export class LgsvrRuntime {
 
       for await (const rawEvent of currentStream) {
         if (rawEvent.type === 'tool_use') {
-          const unwrappedCalls = unwrapYieldedToolCalls(rawEvent.toolCalls);
           const foldedUsage =
             continuationCount > 0
               ? this.#mergeContinuationUsage(
@@ -5559,7 +4566,7 @@ export class LgsvrRuntime {
             summedOutput = 0;
             summedThinking = 0;
             hasThinkingOutput = false;
-            yield { type: 'tool_use', toolCalls: unwrappedCalls, usage: foldedUsage };
+            yield { type: 'tool_use', toolCalls: rawEvent.toolCalls, usage: foldedUsage };
             continue;
           }
           state.outcome.yieldedToolUse = true;
@@ -5567,7 +4574,7 @@ export class LgsvrRuntime {
           summedOutput = 0;
           summedThinking = 0;
           hasThinkingOutput = false;
-          yield { type: 'tool_use', toolCalls: unwrappedCalls, usage: foldedUsage };
+          yield { type: 'tool_use', toolCalls: rawEvent.toolCalls, usage: foldedUsage };
           continue;
         }
 
@@ -5730,8 +4737,12 @@ export class LgsvrRuntime {
     session: CascadeSession,
     request: Pick<RuntimeTurnRequest, 'modelId' | 'reasoningEffort' | 'messages'>,
     incomingPrefixKeys: readonly string[],
+    expectedToolsetDigest: string,
     swallowErrors: boolean,
   ): { matched: MatchedParkedContinuation; modelEnum: string } | null {
+    if (session.toolsetDigest !== expectedToolsetDigest) {
+      return null;
+    }
     const cachedModel =
       this.#catalogCache.peek() !== null
         ? this.#catalogCache.findModel(request.modelId)
@@ -5781,8 +4792,6 @@ export class LgsvrRuntime {
       prefixKeys: [...anchorPrefixKeys],
       stepCount,
       metaCount,
-      knownTools: Object.fromEntries(session.knownTools),
-      routedViaCallTool: Array.from(session.routedViaCallTool),
     };
 
     const prevAnchor =

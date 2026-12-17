@@ -177,6 +177,7 @@ describe('L4 Pi 1.9.1 Adapter Unit & E2E Suite (100% offline)', () => {
     for (const line of importLines) {
       assert.doesNotMatch(line, /@earendil-works\/pi-coding-agent/);
       assert.doesNotMatch(line, /\.\/catalog\.ts/);
+      assert.doesNotMatch(line, /\.\/runtime\.ts/);
     }
   });
 
@@ -780,7 +781,6 @@ describe('L4 Pi 1.9.1 Adapter Unit & E2E Suite (100% offline)', () => {
         assert.equal(sections?.length, 1);
         assert.equal(sections[0].title, 'acp_system_prompt');
         assert.match(sections[0].content, /^You are a helpful bot\./);
-        assert.match(sections[0].content, /\bcall_tool\b/);
 
         const userIdx = ctx.appendStep({
           type: 'CORTEX_STEP_TYPE_USER_INPUT',

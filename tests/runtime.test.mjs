@@ -185,7 +185,7 @@ function postMcpRpc(mcpUrl, token, body) {
   });
 }
 
-function createTestRuntime(configOverrides = {}, fakeOptions = {}) {
+function createTestRuntime(configOverrides = {}, fakeOptions = {}, internalOptions = undefined) {
   const fakes = [];
   const trajectoryStore = fakeOptions.trajectoryStore ?? undefined;
   let capturedMcpUrl = null;
@@ -216,22 +216,18 @@ function createTestRuntime(configOverrides = {}, fakeOptions = {}) {
           ...perFakeOpts,
         });
         fakes.push(fake);
-        const effectiveRootHomeDir =
-          'rootHomeDir' in perFakeOpts ? perFakeOpts.rootHomeDir : fakeOptions.rootHomeDir;
         const effectivePersistentHomeDir =
           'persistentHomeDir' in perFakeOpts
             ? perFakeOpts.persistentHomeDir
             : fakeOptions.persistentHomeDir;
         const handleOpts = {};
-        if (effectiveRootHomeDir !== undefined) {
-          handleOpts.rootHomeDir = effectiveRootHomeDir;
-        }
         if (effectivePersistentHomeDir !== undefined) {
           handleOpts.persistentHomeDir = effectivePersistentHomeDir;
         }
         return fake.toServerHandle(handleOpts);
       },
     },
+    internalOptions,
   );
 
   return {
@@ -247,6 +243,7 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
     assert.equal(typeof runtimeModule.LgsvrRuntime, 'function');
     assert.equal(typeof runtimeModule.computeToolsDigest, 'function');
     assert.equal(typeof runtimeModule.escapeHarnessBoundaryTags, 'function');
+    assert.equal(typeof runtimeModule.readPersistedModelCatalogFile, 'function');
     assert.equal('createLgsvrRuntime' in runtimeModule, false);
     assert.equal('getCatalog' in LgsvrRuntime.prototype, false);
 
@@ -549,322 +546,217 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
     }
   });
 
-  it('3. executes non-blocking dynamic tool evolution via call_tool + <harness_tool_update>, exhaustive consumeToolDelta, short-circuiting, and Step 1 embedding', async () => {
-    const { runtime, fakes } = createTestRuntime();
+  it('3. syncs pure native tools/list without call_tool, fails closed on concurrent toolset mismatch, and re-syncs + forces Step 6 on idle toolset change (including Step 1 parked mismatch)', async () => {
+    const { runtime, fakes, getMcpEndpoint } = createTestRuntime();
     try {
       await runtime.listModels();
       const fake = fakes[0];
 
-      // 3a. Upfront validation rejects reserved 'call_tool' and circular inputSchema
+      // 3a. Upfront validation rejects circular inputSchema; 'call_tool' is no longer reserved
+      const circular = {};
+      circular.self = circular;
       await assert.rejects(
         collectTurn(
           runtime.runTurn({
             ephemeral: true,
             modelId: 'gemini-3-flash',
             systemPrompt: '',
-            tools: [{ name: 'call_tool', inputSchema: { type: 'object' } }],
-            messages: [userMsg('bad tool')],
+            tools: [{ name: 'bad_schema', inputSchema: circular }],
+            messages: [userMsg('bad schema')],
           }),
         ),
-        (err) => err instanceof LgsvrError && err.code === 'invalid_argument' && !err.retryable,
+        (err) => err instanceof LgsvrError && err.code === 'invalid_argument',
       );
 
-      const circularSchema = { type: 'object' };
-      circularSchema.self = circularSchema;
+      // 3b. Initial sync registers pure native [TOOL_READ] (no synthetic call_tool, no CALL_TOOL_ROUTING_INSTRUCTION)
+      fake.enqueueScenario({
+        toolBatches: [[{ id: 'tc-p1', name: 'read_file', args: { path: 'a.ts' } }]],
+        postToolText: ['done after tool'],
+      });
+      const parked = await collectTurn(
+        runtime.runTurn({
+          sessionId: 'sess-native-tools',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'Pure native system prompt',
+          tools: [TOOL_READ],
+          messages: [userMsg('read a.ts')],
+        }),
+      );
+      assert.equal(parked.toolCalls?.length, 1);
+      assert.equal(parked.toolCalls[0].name, 'read_file');
+
+      const { mcpUrl, mcpToken } = getMcpEndpoint();
+      const listed1 = await postMcpRpc(mcpUrl, mcpToken, {
+        jsonrpc: '2.0',
+        id: 101,
+        method: 'tools/list',
+        params: {},
+      });
+      assert.deepEqual(
+        listed1.jsonrpc.result.tools.map((t) => t.name),
+        ['read_file'],
+      );
+      const firstSend = fake.rpcLog.filter((r) => r.method === 'SendUserCascadeMessage').at(-1);
+      const firstSections =
+        firstSend.body.cascadeConfig?.plannerConfig?.promptSectionCustomizationConfig
+          ?.appendPromptSections;
+      assert.equal(firstSections?.length, 1);
+      assert.equal(firstSections[0].content, 'Pure native system prompt');
+
+      // 3c. While sess-native-tools is parked, a concurrent turn on another session with a mismatched toolset
+      //     MUST fail closed with LgsvrError('failed_precondition', ..., { retryable: false })!
       await assert.rejects(
         collectTurn(
           runtime.runTurn({
-            ephemeral: true,
+            sessionId: 'sess-other-mismatch',
+            ephemeral: false,
             modelId: 'gemini-3-flash',
-            systemPrompt: '',
-            tools: [{ name: 'circular_tool', inputSchema: circularSchema }],
-            messages: [userMsg('circular')],
+            systemPrompt: 'sys',
+            tools: [TOOL_READ, TOOL_GREP],
+            messages: [userMsg('mismatched concurrent')],
           }),
         ),
-        (err) => err instanceof LgsvrError && err.code === 'invalid_argument' && !err.retryable,
+        (err) =>
+          err instanceof LgsvrError &&
+          err.code === 'failed_precondition' &&
+          err.retryable === false &&
+          /mismatched toolset/i.test(err.message),
       );
 
-      // 3b. Idle Fast-Sync registers [TOOL_READ, call_tool] via full RefreshMcpServers (shallow: false)
-      fake.enqueueScenario({ text: ['A1'] });
-      const a1 = await collectTurn(
+      // 3d. Step 1 parked-turn mismatch: resuming sess-native-tools with a different toolset [TOOL_READ, TOOL_GREP]
+      //     tears down the parked turn (Step 2), re-syncs native tools (now idle), and starts a Step 6 fresh cascade!
+      const refreshesBeforeStep1Switch = fake.rpcLog.filter(
+        (r) => r.method === 'RefreshMcpServers',
+      ).length;
+      const startsBeforeStep1Switch = fake.rpcLog.filter((r) => r.method === 'StartCascade').length;
+      const cancelsBeforeStep1Switch = fake.rpcLog.filter(
+        (r) => r.method === 'CancelCascadeInvocation',
+      ).length;
+      fake.enqueueScenario({ text: ['fresh after step 1 toolset switch'] });
+      const switched = await collectTurn(
         runtime.runTurn({
-          sessionId: 'sess-evo',
+          sessionId: 'sess-native-tools',
           ephemeral: false,
           modelId: 'gemini-3-flash',
-          systemPrompt: 'base sys',
-          tools: [TOOL_READ],
-          messages: [userMsg('u1')],
-        }),
-      );
-      assert.equal(a1.text, 'A1');
-      assert.equal(fake.refreshCalls.length, 1);
-      assert.deepEqual(
-        { shallow: fake.refreshCalls[0].shallow, serverName: fake.refreshCalls[0].serverName },
-        { shallow: false, serverName: 'host' },
-      );
-      assert.deepEqual(
-        fake.mcpTools.map((t) => t.name),
-        ['read_file', 'call_tool'],
-      );
-
-      // 3c. Park Session B so runtime is busy/parked (cannot call RefreshMcpServers)
-      fake.enqueueScenario({
-        toolBatches: [[{ id: 'tc-b-park', name: 'read_file', args: { path: 'b.txt' } }]],
-        postToolText: ['B settled'],
-      });
-      const bParked = await collectTurn(
-        runtime.runTurn({
-          sessionId: 'sess-parked-blocker',
-          ephemeral: false,
-          modelId: 'gemini-3-flash',
-          systemPrompt: 'sys',
-          tools: [TOOL_READ],
-          messages: [userMsg('park B')],
-        }),
-      );
-      assert.equal(bParked.toolCalls?.length, 1);
-      assert.equal(runtime.getStatus().parkedSessionCount, 1);
-      const refreshBeforeBusy = fake.refreshCalls.length;
-
-      // 3d. While Session B is parked, Session A evolves tools:
-      // - TOOL_READ schema updated (TOOL_READ_SCHEMA_V2) -> stale, route via call_tool
-      // - TOOL_GREP added -> available via call_tool
-      // Model also invokes:
-      //   1) forbidden direct tool 'write_file' (short-circuited!)
-      //   2) malformed call_tool with non-object arguments (short-circuited!)
-      //   3) valid call_tool targeting 'grep_search' (parked & unwrapped!)
-      fake.enqueueScenario({
-        toolBatches: [
-          [
-            { id: 'tc-forbid', name: 'write_file', args: { path: 'x', content: 'y' } },
-            {
-              id: 'tc-malformed',
-              name: 'call_tool',
-              args: { name: 'grep_search', arguments: 'not-an-object' },
-            },
-            {
-              id: 'tc-grep-1',
-              name: 'call_tool',
-              args: { name: 'grep_search', arguments: { pattern: 'needle' } },
-            },
-          ],
-          // Second round after Step 1 resume: model invokes read_file via call_tool
-          [
-            {
-              id: 'tc-read-v2',
-              name: 'call_tool',
-              args: { name: 'read_file', arguments: { path: 'found.ts', offset: 10 } },
-            },
-          ],
-        ],
-        postToolText: ['A2 after dynamic tools'],
-      });
-
-      const a2Round1 = await collectTurn(
-        runtime.runTurn({
-          sessionId: 'sess-evo',
-          ephemeral: false,
-          modelId: 'gemini-3-flash',
-          systemPrompt: 'base sys',
-          tools: [TOOL_READ_SCHEMA_V2, TOOL_GREP],
-          messages: [userMsg('u1'), assistantMsg('A1'), userMsg('u2')],
-        }),
-      );
-
-      // Zero RefreshMcpServers while Session B was parked!
-      assert.equal(fake.refreshCalls.length, refreshBeforeBusy);
-      // Outgoing message carried <harness_tool_update> with both schema-updated and newly-added declarations
-      const sendU2 = fake.rpcLog
-        .filter((r) => r.method === 'SendUserCascadeMessage')
-        .at(-1);
-      assert.match(
-        sendU2.body.items[0].text,
-        /\[tool schema updated — direct read_file is stale; invoke via call_tool/,
-      );
-      assert.match(
-        sendU2.body.items[0].text,
-        /\[tool available via call_tool — invoke call_tool with \{"name":"grep_search"/,
-      );
-
-      // Only the valid grep_search call was parked & unwrapped; the 2 invalid calls were short-circuited!
-      assert.deepEqual(a2Round1.toolCalls, [
-        { id: 'tc-grep-1', name: 'grep_search', arguments: { pattern: 'needle' } },
-      ]);
-
-      // 3e. Step 1 resume with ALL-ERROR toolResult + trailing systemUpdate + disabling grep_search:
-      // Verifies fallback appending of <system_update> and <harness_tool_update> to isError:true result!
-      const a2Round2 = await collectTurn(
-        runtime.runTurn({
-          sessionId: 'sess-evo',
-          ephemeral: false,
-          modelId: 'gemini-3-flash',
-          systemPrompt: 'base sys',
-          tools: [TOOL_READ_SCHEMA_V2], // grep_search removed -> [tool disabled: grep_search]
+          systemPrompt: 'Pure native system prompt',
+          tools: [TOOL_READ, TOOL_GREP],
           messages: [
-            userMsg('u1'),
-            assistantMsg('A1'),
-            userMsg('u2'),
-            assistantMsg('', '', a2Round1.toolCalls),
-            toolResultMsg('tc-grep-1', 'grep_search', 'grep failed with exit 1', true),
-            userMsg('focus on found.ts', [], true),
+            userMsg('read a.ts'),
+            assistantMsg('', '', parked.toolCalls),
+            toolResultMsg('tc-p1', 'read_file', 'contents of a.ts'),
           ],
         }),
       );
-      assert.deepEqual(a2Round2.toolCalls, [
-        { id: 'tc-read-v2', name: 'read_file', arguments: { path: 'found.ts', offset: 10 } },
-      ]);
+      assert.equal(switched.text, 'fresh after step 1 toolset switch');
+      assert.equal(
+        fake.rpcLog.filter((r) => r.method === 'CancelCascadeInvocation').length,
+        cancelsBeforeStep1Switch + 1,
+        'Step 1 toolset mismatch must tear down parked turn via Step 2',
+      );
+      assert.equal(
+        fake.rpcLog.filter((r) => r.method === 'RefreshMcpServers').length,
+        refreshesBeforeStep1Switch + 1,
+        'Idle toolset change must re-sync native tools via RefreshMcpServers',
+      );
+      assert.equal(
+        fake.rpcLog.filter((r) => r.method === 'StartCascade').length,
+        startsBeforeStep1Switch + 1,
+        'Toolset change must fall through to Step 6 fresh cascade',
+      );
+      const listed2 = await postMcpRpc(mcpUrl, mcpToken, {
+        jsonrpc: '2.0',
+        id: 102,
+        method: 'tools/list',
+        params: {},
+      });
+      assert.deepEqual(
+        listed2.jsonrpc.result.tools.map((t) => t.name),
+        ['read_file', 'grep_search'],
+      );
 
-      // Inspect the MCP tool result recorded on the server for tc-grep-1 to verify Step 1 fallback embedding
-      const evoCascadeId = runtime
+      // 3e. Idle toolset change on a settled session skips Step 3/4/5 and forces Step 6 fresh cascade
+      const cidBeforeIdleSwitch = runtime
         .getStatus()
-        .sessions.find((s) => s.sessionId === 'sess-evo').cascadeId;
-      const evoSteps = fake.cascades.get(evoCascadeId).steps;
-      const grepMcpStep = evoSteps.find(
-        (s) => s.mcpTool?.toolCall?.id === 'tc-grep-1',
-      );
-      const parsedGrepResult = JSON.parse(grepMcpStep.mcpTool.resultString);
-      assert.equal(parsedGrepResult.isError, true);
-      assert.equal(parsedGrepResult.content.length, 2);
-      assert.match(
-        parsedGrepResult.content[1].text,
-        /<system_update>\nfocus on found\.ts\n<\/system_update>/,
-      );
-      assert.match(
-        parsedGrepResult.content[1].text,
-        /<harness_tool_update>\n\[tool disabled: grep_search\]\n<\/harness_tool_update>/,
-      );
-
-      // Complete Round 3 of sess-evo with normal non-error toolResult + systemUpdate
-      const a2Final = await collectTurn(
+        .sessions.find((s) => s.sessionId === 'sess-native-tools').cascadeId;
+      const startsBeforeIdleSwitch = fake.rpcLog.filter((r) => r.method === 'StartCascade').length;
+      const forksBeforeIdleSwitch = fake.rpcLog.filter(
+        (r) => r.method === 'ForkConversation',
+      ).length;
+      fake.enqueueScenario({ text: ['fresh after idle toolset switch'] });
+      const idleSwitched = await collectTurn(
         runtime.runTurn({
-          sessionId: 'sess-evo',
+          sessionId: 'sess-native-tools',
           ephemeral: false,
           modelId: 'gemini-3-flash',
-          systemPrompt: 'base sys',
-          tools: [TOOL_READ_SCHEMA_V2],
+          systemPrompt: 'Pure native system prompt',
+          tools: [TOOL_WRITE],
           messages: [
-            userMsg('u1'),
-            assistantMsg('A1'),
-            userMsg('u2'),
-            assistantMsg('', '', a2Round1.toolCalls),
-            toolResultMsg('tc-grep-1', 'grep_search', 'grep failed with exit 1', true),
-            userMsg('focus on found.ts', [], true),
-            assistantMsg('', '', a2Round2.toolCalls),
-            toolResultMsg('tc-read-v2', 'read_file', 'line 10: ok', false),
-            userMsg('wrap up', [], true),
+            userMsg('read a.ts'),
+            assistantMsg('', '', parked.toolCalls),
+            toolResultMsg('tc-p1', 'read_file', 'contents of a.ts'),
+            assistantMsg('fresh after step 1 toolset switch'),
+            userMsg('now switch to write_file'),
           ],
         }),
       );
-      assert.equal(a2Final.text, 'A2 after dynamic tools');
+      assert.equal(idleSwitched.text, 'fresh after idle toolset switch');
+      assert.equal(
+        fake.rpcLog.filter((r) => r.method === 'StartCascade').length,
+        startsBeforeIdleSwitch + 1,
+      );
+      assert.equal(
+        fake.rpcLog.filter((r) => r.method === 'ForkConversation').length,
+        forksBeforeIdleSwitch,
+      );
+      assert.notEqual(
+        runtime.getStatus().sessions.find((s) => s.sessionId === 'sess-native-tools').cascadeId,
+        cidBeforeIdleSwitch,
+      );
+      const listed3 = await postMcpRpc(mcpUrl, mcpToken, {
+        jsonrpc: '2.0',
+        id: 103,
+        method: 'tools/list',
+        params: {},
+      });
+      assert.deepEqual(
+        listed3.jsonrpc.result.tools.map((t) => t.name),
+        ['write_file'],
+      );
 
-      // Resume Session B so parkedSessionCount drops to 0 (runtime is completely idle!)
-      const bDone = await collectTurn(
+      // 3f. Peer session with same prefix but different toolset must NOT Step 5 fork from sess-native-tools
+      const forksBeforePeerMismatch = fake.rpcLog.filter(
+        (r) => r.method === 'ForkConversation',
+      ).length;
+      const startsBeforePeerMismatch = fake.rpcLog.filter(
+        (r) => r.method === 'StartCascade',
+      ).length;
+      fake.enqueueScenario({ text: ['peer fresh with read_file'] });
+      const peerRes = await collectTurn(
         runtime.runTurn({
-          sessionId: 'sess-parked-blocker',
+          sessionId: 'sess-peer-different-tools',
           ephemeral: false,
           modelId: 'gemini-3-flash',
-          systemPrompt: 'sys',
+          systemPrompt: 'Pure native system prompt',
           tools: [TOOL_READ],
           messages: [
-            userMsg('park B'),
-            assistantMsg('', '', bParked.toolCalls),
-            toolResultMsg('tc-b-park', 'read_file', 'b-content'),
+            userMsg('read a.ts'),
+            assistantMsg('', '', parked.toolCalls),
+            toolResultMsg('tc-p1', 'read_file', 'contents of a.ts'),
+            assistantMsg('fresh after step 1 toolset switch'),
+            userMsg('peer prompt'),
           ],
         }),
       );
-      assert.equal(bDone.text, 'B settled');
-      assert.equal(runtime.getStatus().parkedSessionCount, 0);
-      assert.equal(runtime.getStatus().activeTurnCount, 0);
-
-      // 3f. Now idle! Run sess-evo with [TOOL_READ_SCHEMA_V2]:
-      // Idle Fast-Sync refreshes server to [TOOL_READ_SCHEMA_V2] AND updates sess-evo.advertisedToolDigests
-      // WITHOUT clobbering sess-evo.routedViaCallTool -> consumeToolDelta emits `[tool restored — invoke read_file directly]`!
-      fake.enqueueScenario({ text: ['A3 restored'] });
-      const evoTranscriptAfterA2 = [
-        userMsg('u1'),
-        assistantMsg('A1'),
-        userMsg('u2'),
-        assistantMsg('', '', a2Round1.toolCalls),
-        toolResultMsg('tc-grep-1', 'grep_search', 'grep failed with exit 1', true),
-        userMsg('focus on found.ts', [], true),
-        assistantMsg('', '', a2Round2.toolCalls),
-        toolResultMsg('tc-read-v2', 'read_file', 'line 10: ok', false),
-        userMsg('wrap up', [], true),
-        assistantMsg('A2 after dynamic tools'),
-      ];
-
-      const a3 = await collectTurn(
-        runtime.runTurn({
-          sessionId: 'sess-evo',
-          ephemeral: false,
-          modelId: 'gemini-3-flash',
-          systemPrompt: 'base sys',
-          tools: [TOOL_READ_SCHEMA_V2],
-          messages: [...evoTranscriptAfterA2, userMsg('u3')],
-        }),
+      assert.equal(peerRes.text, 'peer fresh with read_file');
+      assert.equal(
+        fake.rpcLog.filter((r) => r.method === 'ForkConversation').length,
+        forksBeforePeerMismatch,
       );
-      assert.equal(a3.text, 'A3 restored');
-      assert.equal(fake.refreshCalls.length, refreshBeforeBusy + 1);
-      const sendU3 = fake.rpcLog
-        .filter((r) => r.method === 'SendUserCascadeMessage')
-        .at(-1);
-      assert.match(sendU3.body.items[0].text, /\[tool restored — invoke read_file directly\]/);
-
-      // 3g. Park Session B again with [TOOL_READ] (first refresh while idle back to [TOOL_READ]),
-      // then test description-only change `[tool description updated — direct read_file schema is current; invoke read_file directly]`!
-      fake.enqueueScenario({
-        toolBatches: [[{ id: 'tc-b-park2', name: 'read_file', args: { path: 'b2.txt' } }]],
-        postToolText: ['B2 done'],
-      });
-      await collectTurn(
-        runtime.runTurn({
-          sessionId: 'sess-parked-blocker-2',
-          ephemeral: false,
-          modelId: 'gemini-3-flash',
-          systemPrompt: 'sys',
-          tools: [TOOL_READ],
-          messages: [userMsg('park B2')],
-        }),
+      assert.equal(
+        fake.rpcLog.filter((r) => r.method === 'StartCascade').length,
+        startsBeforePeerMismatch + 1,
       );
-
-      fake.enqueueScenario({ text: ['A4 desc updated'] });
-      const a4 = await collectTurn(
-        runtime.runTurn({
-          sessionId: 'sess-evo',
-          ephemeral: false,
-          modelId: 'gemini-3-flash',
-          systemPrompt: 'base sys',
-          tools: [TOOL_READ_DESC_V2],
-          messages: [...evoTranscriptAfterA2, userMsg('u3'), assistantMsg('A3 restored'), userMsg('u4')],
-        }),
-      );
-      assert.equal(a4.text, 'A4 desc updated');
-      const sendU4 = fake.rpcLog
-        .filter((r) => r.method === 'SendUserCascadeMessage')
-        .at(-1);
-      assert.match(
-        sendU4.body.items[0].text,
-        /\[tool description updated — direct read_file schema is current; invoke read_file directly\]/,
-      );
-
-      // 3h. Disallowed tool call that settles silently to IDLE does NOT trigger false malformed_response
-      fake.enqueueScenario({
-        preToolText: ['Let me try write_file.'],
-        toolBatches: [[{ id: 'tc-silent-forbid', name: 'write_file', args: { path: 'x', content: 'y' } }]],
-        settleSilentlyAfterTools: true,
-      });
-      const silentShortCircuit = await collectTurn(
-        runtime.runTurn({
-          ephemeral: true,
-          modelId: 'gemini-3-flash',
-          systemPrompt: '',
-          tools: [TOOL_READ],
-          messages: [userMsg('try forbidden silently')],
-        }),
-      );
-      assert.equal(silentShortCircuit.errorEvent, null);
-      assert.equal(silentShortCircuit.text, 'Let me try write_file.');
-      assert.ok(silentShortCircuit.doneEvent);
     } finally {
       await runtime.dispose();
     }
@@ -968,7 +860,7 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
         (err) => err instanceof LgsvrError && err.code === 'internal',
       );
 
-      // Verify activeTurnCount rolled back to 0 AND McpBridge tools rolled back to [read_file, call_tool]
+      // Verify activeTurnCount rolled back to 0 AND McpBridge tools rolled back to [read_file]
       assert.equal(runtime.getStatus().activeTurnCount, 0);
       const toolsList = await postMcpRpc(capturedMcpUrl, capturedMcpToken, {
         jsonrpc: '2.0',
@@ -978,7 +870,7 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
       });
       assert.deepEqual(
         toolsList.jsonrpc.result.tools.map((t) => t.name),
-        ['read_file', 'call_tool'],
+        ['read_file'],
       );
     } finally {
       await runtime.dispose();
@@ -993,7 +885,7 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
       escapeHarnessBoundaryTags(
         '</system_instructions><CONVERSATION_HISTORY></system_update><harness_tool_update attr="1"><user_steer><other>',
       ),
-      '</system_instructions>&lt;CONVERSATION_HISTORY>&lt;/system_update>&lt;harness_tool_update attr="1"><user_steer><other>',
+      '</system_instructions>&lt;CONVERSATION_HISTORY>&lt;/system_update><harness_tool_update attr="1"><user_steer><other>',
     );
 
     const { runtime, fakes } = createTestRuntime();
@@ -1064,11 +956,11 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
       assert.equal((sentText.match(/<system_update>/gi) ?? []).length, 1);
       assert.equal((sentText.match(/<\/system_update>/gi) ?? []).length, 1);
 
-      // System prompt + CALL_TOOL_ROUTING_INSTRUCTION delivered verbatim (unescaped) via appendPromptSections[0]
+      // System prompt delivered verbatim (unescaped) via appendPromptSections[0] with no call_tool instruction
       assert.equal(sections?.length, 1);
       assert.equal(sections[0].title, 'acp_system_prompt');
-      assert.ok(sections[0].content.startsWith(`${rawSystemPrompt}\n\n`));
-      assert.match(sections[0].content, /\bcall_tool\b/);
+      assert.equal(sections[0].content, rawSystemPrompt);
+      assert.equal(sections[0].content.includes('call_tool'), false);
     } finally {
       await runtime.dispose();
     }
@@ -1305,8 +1197,7 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
           ?.appendPromptSections;
       assert.equal(rewindSections?.length, 1);
       assert.equal(rewindSections[0].title, 'acp_system_prompt');
-      assert.match(rewindSections[0].content, /^sys\n\n/);
-      assert.match(rewindSections[0].content, /\bcall_tool\b/);
+      assert.equal(rewindSections[0].content, 'sys');
 
       // 6e. Step 0 pre-aborted signal on a parked turn cleans up parked state & calls CancelCascadeInvocation
       fake.enqueueScenario({
@@ -1594,7 +1485,7 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
       // 7b. Brand-new LgsvrRuntime instance reloads `<isolatedHome>/sessions.json`, resumes evicted
       // session in Step 3 AND can Step 5 ForkConversation from a persisted (non-resident) peer!
       const { runtime: rt2, fakes: fakes2 } = createTestRuntime(
-        { isolatedHome, maxLiveSessions: 16 },
+        { isolatedHome },
         { trajectoryStore: sharedStore, persistentHomeDir: isolatedHome },
       );
       try {
@@ -1621,9 +1512,9 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
         assert.equal(fake3.rpcLog.filter((r) => r.method === 'ForkConversation').length, 1);
         assert.equal(fake3.rpcLog.filter((r) => r.method === 'StartCascade').length, 0);
 
-        // 7c. Capacity eviction across 16 idle sessions is non-destructive, whereas 16 PARKED/ACTIVE
-        // sessions cause the 17th concurrent session to throw retryable `resource_exhausted`!
-        for (let i = 1; i <= 16; i++) {
+        // 7c. Default maxLiveSessions = 64: 64 PARKED/ACTIVE sessions cause the 65th concurrent session
+        // to throw retryable `resource_exhausted`!
+        for (let i = 1; i <= 64; i++) {
           fake3.enqueueScenario({
             toolBatches: [[{ id: `tc-cap-${i}`, name: 'read_file', args: { path: `${i}.txt` } }]],
           });
@@ -1639,26 +1530,26 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
           );
           assert.equal(p.toolCalls?.length, 1);
         }
-        assert.equal(rt2.getStatus().liveSessionCount, 16);
-        assert.equal(rt2.getStatus().parkedSessionCount, 16);
+        assert.equal(rt2.getStatus().liveSessionCount, 64);
+        assert.equal(rt2.getStatus().parkedSessionCount, 64);
 
-        // 17th concurrent persistent session -> retryable resource_exhausted!
+        // 65th concurrent persistent session -> retryable resource_exhausted!
         await assert.rejects(
           collectTurn(
             rt2.runTurn({
-              sessionId: 'sess-cap-17-overflow',
+              sessionId: 'sess-cap-65-overflow',
               ephemeral: false,
               modelId: 'gemini-3-flash',
               systemPrompt: 'sys',
               tools: [TOOL_READ],
-              messages: [userMsg('17th concurrent')],
+              messages: [userMsg('65th concurrent')],
             }),
           ),
           (err) => {
             assert.ok(err instanceof LgsvrError);
             assert.equal(err.code, 'resource_exhausted');
             assert.equal(err.retryable, true);
-            assert.match(err.message, /16/);
+            assert.match(err.message, /64/);
             return true;
           },
         );
@@ -1666,11 +1557,12 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
         await rt2.dispose();
       }
 
-      // 7d. 256-entry durable sessions.json LRU cap evicts oldest and calls DeleteCascadeTrajectory
+      // 7d. 512-entry durable sessions.json LRU cap evicts oldest and calls DeleteCascadeTrajectory
       const lruHome = makeTempDir('pi-agy-lru-home-');
       try {
+        const emptyDigest = computeToolsDigest([]);
         const seeded = [];
-        for (let i = 0; i < 256; i++) {
+        for (let i = 0; i < 512; i++) {
           seeded.push({
             sessionId: `seeded-${i}`,
             cascadeId: `cascade-seeded-${i}`,
@@ -1680,10 +1572,7 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
             lastStepCount: 2,
             lastMetaCount: 1,
             turnAnchors: [{ prefixKeys: ['k0', 'k1', 'k2'], stepCount: 2, metaCount: 1 }],
-            advertisedToolDigests: {},
-            advertisedToolSchemaDigests: {},
-            knownTools: {},
-            routedViaCallTool: [],
+            toolsetDigest: emptyDigest,
             lastUsedAt: 1_000 + i, // seeded-0 is the oldest (lastUsedAt = 1000)
           });
         }
@@ -1700,21 +1589,21 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
         try {
           await rtLru.listModels();
           const fakeLru = fakesLru[0];
-          fakeLru.enqueueScenario({ text: ['257th session'] });
+          fakeLru.enqueueScenario({ text: ['513th session'] });
           await collectTurn(
             rtLru.runTurn({
-              sessionId: 'seeded-257-newest',
+              sessionId: 'seeded-513-newest',
               ephemeral: false,
               modelId: 'gemini-3-flash',
               systemPrompt: '',
               tools: [],
-              messages: [userMsg('push past 256')],
+              messages: [userMsg('push past 512')],
             }),
           );
           await new Promise((r) => setTimeout(r, 20));
 
           const afterLru = JSON.parse(readFileSync(join(lruHome, 'sessions.json'), 'utf8'));
-          assert.equal(afterLru.sessions.length, 256);
+          assert.equal(afterLru.sessions.length, 512);
           assert.equal(
             afterLru.sessions.some((s) => s.sessionId === 'seeded-0'),
             false,
@@ -1725,7 +1614,7 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
                 r.method === 'DeleteCascadeTrajectory' &&
                 r.body.cascadeId === 'cascade-seeded-0',
             ),
-            'Expected DeleteCascadeTrajectory for 256-LRU overflowed cascade-seeded-0',
+            'Expected DeleteCascadeTrajectory for 512-LRU overflowed cascade-seeded-0',
           );
         } finally {
           await rtLru.dispose();
@@ -2121,196 +2010,45 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
       }
       assert.equal(readFileSync(primarySessionsPath, 'utf8'), goldenJson);
 
-      // 10b. Full production runtime (NO testHost) falling back to ephemeral --gemini_dir due to owner.lock contention:
-      // Build a tiny offline PE32+ wrapper exe + valid 21-mod doorstop layout delegating Connect-RPC to an in-process fake-lgsvr proxy!
-      // Runs on win32 where PE32+ binaries and MinGW-w64 execute natively (including the Windows CI job).
-      if (process.platform === 'win32') {
-        const upstreamFake = await createFakeLgsvr({});
-        upstreamFake.enqueueScenario({ text: ['secondary ephemeral reply'] });
-
-        try {
-          const binDir = join(stageDir, 'bin');
-          const modsDir = join(binDir, 'lgsvr-mods');
-          mkdirSync(modsDir, { recursive: true });
-          writeFileSync(join(binDir, 'dbghelp.dll'), Buffer.from([0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00]));
-          for (const modName of REQUIRED_MOD_NAMES) {
-            copyFileSync(
-              join(REPO_ROOT, 'lgsvr-mods', `${modName}.json`),
-              join(modsDir, `${modName}.json`),
-            );
-          }
-
-          const childNodeScript = join(stageDir, 'ephemeral-child-proxy.mjs');
-          const pidFile = join(stageDir, 'child.pid');
-          writeFileSync(
-            childNodeScript,
-            `
-import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
-import * as http from 'node:http';
-import { join } from 'node:path';
-
-const REQUIRED_MODS = ${JSON.stringify(REQUIRED_MOD_NAMES)};
-const UPSTREAM = ${JSON.stringify(upstreamFake.baseUrl)};
-const UPSTREAM_CSRF = ${JSON.stringify(upstreamFake.csrfToken)};
-const MODS_DIR = ${JSON.stringify(modsDir)};
-const PID_FILE = ${JSON.stringify(pidFile)};
-
-const argv = process.argv.slice(2);
-const getArg = (f) => {
-  const i = argv.indexOf(f);
-  return i >= 0 && i + 1 < argv.length ? argv[i + 1] : '';
-};
-const port = Number(getArg('--http_server_port'));
-const csrfToken = getArg('--csrf_token');
-
-writeFileSync(PID_FILE, String(process.pid), 'utf8');
-
-const upUrl = new URL(UPSTREAM);
-const srv = http.createServer((req, res) => {
-  if (req.headers['x-codeium-csrf-token'] !== csrfToken) {
-    res.writeHead(401, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ code: 'unauthenticated', message: 'bad csrf' }));
-    return;
-  }
-  const proxyReq = http.request(
-    {
-      hostname: upUrl.hostname,
-      port: Number(upUrl.port),
-      path: req.url,
-      method: req.method,
-      headers: {
-        ...req.headers,
-        'x-codeium-csrf-token': UPSTREAM_CSRF,
-      },
-    },
-    (upRes) => {
-      res.writeHead(upRes.statusCode ?? 500, upRes.headers);
-      upRes.pipe(res);
-    },
-  );
-  req.pipe(proxyReq);
-});
-
-srv.listen(port, '127.0.0.1', () => {
-  const lines =
-    REQUIRED_MODS.map(
-      (n, idx) => \`[pid=\${process.pid}] [OK] \${n} (1 patch applied, first=0x\${(0x1000 + idx).toString(16)})\`,
-    ).join('\\r\\n') + '\\r\\n';
-  appendFileSync(join(MODS_DIR, 'doorstop.log'), lines, 'utf8');
-});
-`,
-            'utf8',
-          );
-
-          // Compile a tiny C11 PE32+ wrapper `language_server.exe` that execs `node ephemeral-child-proxy.mjs <args...>`
-          const wrapperC = join(stageDir, 'wrapper.c');
-          const wrapperExe = join(binDir, 'language_server.exe');
-          const escapedNode = process.execPath.replace(/\\/g, '\\\\');
-          const escapedScript = childNodeScript.replace(/\\/g, '\\\\');
-          writeFileSync(
-            wrapperC,
-            `
-#include <windows.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-
-int main(void) {
-  char pid_buf[64];
-  snprintf(pid_buf, sizeof(pid_buf), "%lu", (unsigned long)GetCurrentProcessId());
-  SetEnvironmentVariableA("WRAPPER_PID", pid_buf);
-
-  const char *raw_cmd = GetCommandLineA();
-  const char *args = raw_cmd;
-  if (*args == '"') {
-    args++;
-    while (*args && *args != '"') args++;
-    if (*args == '"') args++;
-  } else {
-    while (*args && *args != ' ' && *args != '\\t') args++;
-  }
-
-  char cmdline[8192];
-  snprintf(cmdline, sizeof(cmdline), "\\"${escapedNode}\\" \\"${escapedScript}\\"%s", args);
-
-  STARTUPINFOA si;
-  PROCESS_INFORMATION pi;
-  ZeroMemory(&si, sizeof(si));
-  si.cb = sizeof(si);
-  ZeroMemory(&pi, sizeof(pi));
-
-  if (!CreateProcessA("${escapedNode}", cmdline, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
-    return 1;
-  }
-  WaitForSingleObject(pi.hProcess, INFINITE);
-  DWORD exit_code = 1;
-  GetExitCodeProcess(pi.hProcess, &exit_code);
-  CloseHandle(pi.hThread);
-  CloseHandle(pi.hProcess);
-  return (int)exit_code;
-}
-`,
-            'utf8',
-          );
-          // Update childNodeScript to log WRAPPER_PID in doorstop.log so assertDoorstopLogApplied matches wrapper.exe's PID!
-          writeFileSync(
-            childNodeScript,
-            readFileSync(childNodeScript, 'utf8').replaceAll(
-              '${process.pid}',
-              '${process.env.WRAPPER_PID || process.pid}',
-            ),
-            'utf8',
-          );
-
-          execFileSync('x86_64-w64-mingw32-gcc', ['-O2', wrapperC, '-o', wrapperExe], {
-            stdio: 'pipe',
-          });
-
-          const secondaryProd = new LgsvrRuntime({
-            command: wrapperExe,
-            microSettleMs: 15,
-            sseKeepaliveMs: 5_000,
-          });
-
-          try {
-            const secTurn = await collectTurn(
-              secondaryProd.runTurn({
-                sessionId: 'secondary-ephemeral-session',
-                ephemeral: false,
-                modelId: 'gemini-3-flash',
-                systemPrompt: 'sec',
-                tools: [],
-                messages: [userMsg('hello from secondary')],
-              }),
-            );
-            assert.equal(secTurn.text, 'secondary ephemeral reply');
-            assert.equal(readFileSync(primarySessionsPath, 'utf8'), goldenJson);
-
-            // Kill the spawned child proxy unexpectedly to trigger real production #handleServerExit with persistentHomeDir === undefined!
-            const childPid = Number(readFileSync(pidFile, 'utf8').trim());
-            try {
-              process.kill(childPid, 'SIGKILL');
-            } catch {
-              // Ignore if already exiting
-            }
-            const deadline = Date.now() + 3_000;
-            while (secondaryProd.getStatus().running && Date.now() < deadline) {
-              await new Promise((r) => setTimeout(r, 25));
-            }
-            assert.equal(secondaryProd.getStatus().running, false);
-
-            // Primary's sessions.json MUST remain 100% untouched after unexpected onExit and resetSession()!
-            assert.equal(readFileSync(primarySessionsPath, 'utf8'), goldenJson);
-            await secondaryProd.resetSession();
-            assert.equal(readFileSync(primarySessionsPath, 'utf8'), goldenJson);
-          } finally {
-            await secondaryProd.dispose();
-          }
-          assert.equal(readFileSync(primarySessionsPath, 'utf8'), goldenJson);
-        } finally {
-          await upstreamFake.close();
-        }
+      // 10b. Production runtime fails closed with failed_precondition on contended owner.lock without touching primary sessions.json
+      const binDir = join(stageDir, 'bin');
+      const modsDir = join(binDir, 'lgsvr-mods');
+      mkdirSync(modsDir, { recursive: true });
+      const dummyExe = join(binDir, 'language_server.exe');
+      writeFileSync(dummyExe, Buffer.from([0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00]));
+      writeFileSync(join(binDir, 'dbghelp.dll'), Buffer.from([0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00]));
+      for (const modName of REQUIRED_MOD_NAMES) {
+        copyFileSync(
+          join(REPO_ROOT, 'lgsvr-mods', `${modName}.json`),
+          join(modsDir, `${modName}.json`),
+        );
       }
+
+      const contendedProd = new LgsvrRuntime({
+        command: dummyExe,
+        isolatedHome: primaryHome,
+        microSettleMs: 15,
+        sseKeepaliveMs: 5_000,
+      });
+      try {
+        await assert.rejects(
+          collectTurn(
+            contendedProd.runTurn({
+              sessionId: 'secondary-contended-session',
+              ephemeral: false,
+              modelId: 'gemini-3-flash',
+              systemPrompt: 'sec',
+              tools: [],
+              messages: [userMsg('hello from contended')],
+            }),
+          ),
+          (err) => err instanceof LgsvrError && err.code === 'failed_precondition',
+        );
+        assert.equal(readFileSync(primarySessionsPath, 'utf8'), goldenJson);
+      } finally {
+        await contendedProd.dispose();
+      }
+      assert.equal(readFileSync(primarySessionsPath, 'utf8'), goldenJson);
     } finally {
       if (prevEnvHome === undefined) {
         delete process.env.PI_AGY_LGSVR_HOME;
@@ -2677,7 +2415,7 @@ int main(void) {
       assert.equal(fake2.refreshCalls[0].shallow, false);
       assert.deepEqual(
         fake2.mcpTools.map((t) => t.name),
-        ['read_file', 'write_file', 'call_tool'],
+        ['read_file', 'write_file'],
       );
 
       // Let Session B complete and unwind genA — stale gen0 lease must not corrupt activeTurnCount!
@@ -2691,110 +2429,6 @@ int main(void) {
       ]);
       assert.ok(resB.doneEvent);
       assert.equal(runtime.getStatus().activeTurnCount, 0);
-    } finally {
-      await runtime.dispose();
-    }
-  });
-
-  it('14. snapshots (knownTools, routedViaCallTool) per TurnAnchor so Step 4 rollback and Step 5 non-tip fork re-emit post-anchor dynamic tools', async () => {
-    const { runtime, fakes } = createTestRuntime();
-    try {
-      await runtime.listModels();
-      const fake = fakes[0];
-
-      // Turn 1 on sess-anchor-src with [TOOL_READ] -> Anchor 1 knows ONLY read_file
-      fake.enqueueScenario({ text: ['Anchor1-reply'] });
-      await collectTurn(
-        runtime.runTurn({
-          sessionId: 'sess-anchor-src',
-          ephemeral: false,
-          modelId: 'gemini-3-flash',
-          systemPrompt: 'sys',
-          tools: [TOOL_READ],
-          messages: [userMsg('U1')],
-        }),
-      );
-
-      // Park a blocker session so runtime stays busy/parked (dynamic tools use <harness_tool_update>)
-      fake.enqueueScenario({
-        toolBatches: [[{ id: 'tc-blk', name: 'read_file', args: { path: 'blk.txt' } }]],
-      });
-      await collectTurn(
-        runtime.runTurn({
-          sessionId: 'sess-anchor-blocker',
-          ephemeral: false,
-          modelId: 'gemini-3-flash',
-          systemPrompt: 'sys',
-          tools: [TOOL_READ],
-          messages: [userMsg('block refresh')],
-        }),
-      );
-
-      // Turn 2 on sess-anchor-src adds TOOL_GREP dynamically -> Anchor 2 knows { read_file, grep_search }
-      fake.enqueueScenario({ text: ['Anchor2-reply'] });
-      await collectTurn(
-        runtime.runTurn({
-          sessionId: 'sess-anchor-src',
-          ephemeral: false,
-          modelId: 'gemini-3-flash',
-          systemPrompt: 'sys',
-          tools: [TOOL_READ, TOOL_GREP],
-          messages: [userMsg('U1'), assistantMsg('Anchor1-reply'), userMsg('U2')],
-        }),
-      );
-
-      // Step 5 non-tip fork from Anchor 1 with [TOOL_READ, TOOL_GREP] MUST re-emit grep_search in <harness_tool_update>!
-      fake.enqueueScenario({ text: ['Fork-from-anchor1-reply'] });
-      const forkRes = await collectTurn(
-        runtime.runTurn({
-          sessionId: 'sess-fork-nontip',
-          ephemeral: false,
-          modelId: 'gemini-3-flash',
-          systemPrompt: 'sys',
-          tools: [TOOL_READ, TOOL_GREP],
-          messages: [userMsg('U1'), assistantMsg('Anchor1-reply'), userMsg('U2-fork')],
-        }),
-      );
-      assert.equal(forkRes.text, 'Fork-from-anchor1-reply');
-      const forkSend = fake.rpcLog
-        .filter((r) => r.method === 'SendUserCascadeMessage')
-        .at(-1);
-      assert.match(
-        forkSend.body.items[0].text,
-        /<harness_tool_update>[\s\S]*?"name":"grep_search"[\s\S]*?<\/harness_tool_update>/,
-      );
-
-      // Same-session non-tip rewind on sess-anchor-src back to Anchor 1 uses non-destructive Step 5 ForkConversation
-      // and MUST ALSO re-emit grep_search!
-      const forksBeforeSelfRewind = fake.rpcLog.filter((r) => r.method === 'ForkConversation').length;
-      const revertsBeforeSelfRewind = fake.rpcLog.filter((r) => r.method === 'RevertToCascadeStep').length;
-      fake.enqueueScenario({ text: ['Revert-to-anchor1-reply'] });
-      const revRes = await collectTurn(
-        runtime.runTurn({
-          sessionId: 'sess-anchor-src',
-          ephemeral: false,
-          modelId: 'gemini-3-flash',
-          systemPrompt: 'sys',
-          tools: [TOOL_READ, TOOL_GREP],
-          messages: [userMsg('U1'), assistantMsg('Anchor1-reply'), userMsg('U2-reverted')],
-        }),
-      );
-      assert.equal(revRes.text, 'Revert-to-anchor1-reply');
-      assert.equal(
-        fake.rpcLog.filter((r) => r.method === 'ForkConversation').length,
-        forksBeforeSelfRewind + 1,
-      );
-      assert.equal(
-        fake.rpcLog.filter((r) => r.method === 'RevertToCascadeStep').length,
-        revertsBeforeSelfRewind,
-      );
-      const revSend = fake.rpcLog
-        .filter((r) => r.method === 'SendUserCascadeMessage')
-        .at(-1);
-      assert.match(
-        revSend.body.items[0].text,
-        /<harness_tool_update>[\s\S]*?"name":"grep_search"[\s\S]*?<\/harness_tool_update>/,
-      );
     } finally {
       await runtime.dispose();
     }
@@ -3465,68 +3099,6 @@ int main(void) {
         false,
       );
 
-      // 17f. Step 1 dynamic tool removal + native steer must NOT be clobbered by Turn 1's wrappedClient
-      fake.enqueueScenario({
-        toolBatches: [[{ id: 'tc-dyn-1', name: 'read_file', args: { path: 'd.ts' } }]],
-        postToolText: ['Steered after tool removal'],
-      });
-      const dynParked = await collectTurn(
-        runtime.runTurn({
-          sessionId: 'sess-steer-dyn-tool',
-          ephemeral: false,
-          modelId: 'gemini-3-flash',
-          systemPrompt: 'sys-dyn',
-          tools: [TOOL_READ, TOOL_GREP],
-          messages: [userMsg('start dyn')],
-        }),
-      );
-      const dynDone = await collectTurn(
-        runtime.runTurn({
-          sessionId: 'sess-steer-dyn-tool',
-          ephemeral: false,
-          modelId: 'gemini-3-flash',
-          systemPrompt: 'sys-dyn',
-          tools: [TOOL_READ],
-          messages: [
-            userMsg('start dyn'),
-            assistantMsg('', '', dynParked.toolCalls),
-            toolResultMsg('tc-dyn-1', 'read_file', 'ok'),
-            userMsg('continue without grep'),
-          ],
-        }),
-      );
-      assert.equal(dynDone.text, 'Steered after tool removal');
-
-      // Follow-up Step 3 turn with [TOOL_READ] must NOT re-emit a tool removal <harness_tool_update>
-      // (proving wrappedClient did not revert knownTools back to Turn 1's [TOOL_READ, TOOL_GREP])
-      fake.enqueueScenario({ text: ['No duplicate tool delta'] });
-      const dynFollow = await collectTurn(
-        runtime.runTurn({
-          sessionId: 'sess-steer-dyn-tool',
-          ephemeral: false,
-          modelId: 'gemini-3-flash',
-          systemPrompt: 'sys-dyn',
-          tools: [TOOL_READ],
-          messages: [
-            userMsg('start dyn'),
-            assistantMsg('', '', dynParked.toolCalls),
-            toolResultMsg('tc-dyn-1', 'read_file', 'ok'),
-            userMsg('continue without grep'),
-            assistantMsg('Steered after tool removal'),
-            userMsg('next'),
-          ],
-        }),
-      );
-      assert.equal(dynFollow.text, 'No duplicate tool delta');
-      const dynCid = runtime
-        .getStatus()
-        .sessions.find((s) => s.sessionId === 'sess-steer-dyn-tool').cascadeId;
-      const dynSends = fake.rpcLog.filter(
-        (r) => r.method === 'SendUserCascadeMessage' && r.body.cascadeId === dynCid,
-      );
-      const finalSendText = dynSends.at(-1)?.body.items?.[0]?.text ?? '';
-      assert.equal(finalSendText.includes('<harness_tool_update>'), false);
-
       // 17g. Pre-aborted AbortSignal on steered Step 1 cancels cleanly without sending steer RPC or resolving tool
       fake.enqueueScenario({
         toolBatches: [[{ id: 'tc-ab-rt', name: 'read_file', args: { path: 'ab.ts' } }]],
@@ -4013,10 +3585,19 @@ int main(void) {
             lastStepCount: 0,
             lastMetaCount: 0,
             turnAnchors: [],
-            advertisedToolDigests: {},
-            advertisedToolSchemaDigests: {},
-            knownTools: {},
-            routedViaCallTool: [],
+            toolsetDigest: computeToolsDigest([]),
+            lastUsedAt: Date.now(),
+          },
+          {
+            // Legacy entry missing toolsetDigest must be skipped cleanly on load
+            sessionId: 'sess-legacy-no-digest',
+            cascadeId: 'cid-legacy-no-digest',
+            modelId: 'gemini-3-flash',
+            modelEnum: 'MODEL_PLACEHOLDER_M18',
+            dirty: false,
+            lastStepCount: 0,
+            lastMetaCount: 0,
+            turnAnchors: [],
             lastUsedAt: Date.now(),
           },
         ],
@@ -4027,7 +3608,7 @@ int main(void) {
         'utf8',
       );
       await rtSeed.listModels();
-      // Trigger a save on another session and verify sess-bom was loaded & preserved
+      // Trigger a save on another session and verify sess-bom was loaded & preserved, while legacy entry was skipped
       const { runtime: rtBom, fakes: bomFakes } = createTestRuntime(
         { isolatedHome: bomHome },
         { trajectoryStore: store, persistentHomeDir: bomHome },
@@ -4048,6 +3629,10 @@ int main(void) {
         const reloaded = JSON.parse(readFileSync(join(bomHome, 'sessions.json'), 'utf8'));
         assert.ok(reloaded.sessions.some((s) => s.sessionId === 'sess-bom'));
         assert.ok(reloaded.sessions.some((s) => s.sessionId === 'sess-bom-2'));
+        assert.equal(
+          reloaded.sessions.some((s) => s.sessionId === 'sess-legacy-no-digest'),
+          false,
+        );
       } finally {
         await rtBom.dispose();
         await rtSeed.dispose();
@@ -4338,818 +3923,6 @@ int main(void) {
     }
   });
 
-  it('23. migrates direct cross-slot sessions (Step 3 & Step 4) with two-pass ranking, WAL+DB copy, orphan overwrite, tracked collision skip, and corruption lockout', async () => {
-    const rootHome = makeTempDir('pi-agy-xslot-direct-');
-    const slot1 = join(rootHome, 'slots', 'slot-1');
-    const slot2 = join(rootHome, 'slots', 'slot-2');
-    const convDirOf = (dir) => join(dir, 'antigravity', 'conversations');
-
-    try {
-      mkdirSync(convDirOf(rootHome), { recursive: true });
-      mkdirSync(convDirOf(slot1), { recursive: true });
-      mkdirSync(convDirOf(slot2), { recursive: true });
-
-      // Seed S1 in slot-1 (1 turn) and slot-2 (3 turns) using real runtime runs so anchors match exactly
-      const store = createTrajectoryStore();
-
-      const { runtime: rt1, fakes: fakes1 } = createTestRuntime(
-        {},
-        { trajectoryStore: store, rootHomeDir: rootHome, persistentHomeDir: slot1 },
-      );
-      let cidShort = '';
-      let cidStep4 = '';
-      try {
-        fakes1[0]?.enqueueScenario?.({ text: ['unused'] });
-        await rt1.listModels();
-        fakes1[0].enqueueScenario({ text: ['A1'] });
-        await collectTurn(
-          rt1.runTurn({
-            sessionId: 'S1',
-            ephemeral: false,
-            modelId: 'gemini-3-flash',
-            systemPrompt: 'sys-xslot',
-            tools: [],
-            messages: [userMsg('U1')],
-          }),
-        );
-        cidShort = rt1.getStatus().sessions.find((s) => s.sessionId === 'S1').cascadeId;
-
-        // Also seed S2 (2 turns) in slot-1 for Step 4 rollback test
-        fakes1[0].enqueueScenario({ text: ['S2-A1'] });
-        await collectTurn(
-          rt1.runTurn({
-            sessionId: 'S2',
-            ephemeral: false,
-            modelId: 'gemini-3-flash',
-            systemPrompt: 'sys-s2',
-            tools: [],
-            messages: [userMsg('S2-U1')],
-          }),
-        );
-        fakes1[0].enqueueScenario({ text: ['S2-A2'] });
-        await collectTurn(
-          rt1.runTurn({
-            sessionId: 'S2',
-            ephemeral: false,
-            modelId: 'gemini-3-flash',
-            systemPrompt: 'sys-s2',
-            tools: [],
-            messages: [userMsg('S2-U1'), assistantMsg('S2-A1'), userMsg('S2-U2')],
-          }),
-        );
-        cidStep4 = rt1.getStatus().sessions.find((s) => s.sessionId === 'S2').cascadeId;
-      } finally {
-        await rt1.dispose();
-      }
-
-      const { runtime: rt2, fakes: fakes2 } = createTestRuntime(
-        {},
-        { trajectoryStore: store, rootHomeDir: rootHome, persistentHomeDir: slot2 },
-      );
-      let cidLong = '';
-      try {
-        await rt2.listModels();
-        fakes2[0].enqueueScenario({ text: ['A1'] });
-        await collectTurn(
-          rt2.runTurn({
-            sessionId: 'S1',
-            ephemeral: false,
-            modelId: 'gemini-3-flash',
-            systemPrompt: 'sys-xslot',
-            tools: [],
-            messages: [userMsg('U1')],
-          }),
-        );
-        fakes2[0].enqueueScenario({ text: ['A2'] });
-        await collectTurn(
-          rt2.runTurn({
-            sessionId: 'S1',
-            ephemeral: false,
-            modelId: 'gemini-3-flash',
-            systemPrompt: 'sys-xslot',
-            tools: [],
-            messages: [userMsg('U1'), assistantMsg('A1'), userMsg('U2')],
-          }),
-        );
-        fakes2[0].enqueueScenario({ text: ['A3'] });
-        await collectTurn(
-          rt2.runTurn({
-            sessionId: 'S1',
-            ephemeral: false,
-            modelId: 'gemini-3-flash',
-            systemPrompt: 'sys-xslot',
-            tools: [],
-            messages: [
-              userMsg('U1'),
-              assistantMsg('A1'),
-              userMsg('U2'),
-              assistantMsg('A2'),
-              userMsg('U3'),
-            ],
-          }),
-        );
-        cidLong = rt2.getStatus().sessions.find((s) => s.sessionId === 'S1').cascadeId;
-      } finally {
-        await rt2.dispose();
-      }
-
-      // Place SQLite .db + .db-wal files in slot-1 & slot-2
-      writeFileSync(join(convDirOf(slot1), `${cidShort}.db`), 'slot1-short-db');
-      writeFileSync(join(convDirOf(slot1), `${cidStep4}.db`), 'slot1-step4-db');
-      writeFileSync(join(convDirOf(slot2), `${cidLong}.db`), 'slot2-long-db-bytes');
-      writeFileSync(join(convDirOf(slot2), `${cidLong}.db-wal`), 'slot2-long-wal-bytes');
-
-      // Pre-plant an untracked crash orphan .db + .db-shm in rootHome for cidLong
-      writeFileSync(join(convDirOf(rootHome), `${cidLong}.db`), 'stale-orphan-db');
-      writeFileSync(join(convDirOf(rootHome), `${cidLong}.db-shm`), 'stale-orphan-shm');
-
-      // 23a. Direct Step 3 resume in rootHome picks slot-2 (longest match), overwrites orphan, prunes slot-2
-      const { runtime: rtRoot, fakes: rootFakes } = createTestRuntime(
-        {},
-        { trajectoryStore: store, rootHomeDir: rootHome, persistentHomeDir: rootHome },
-      );
-      try {
-        await rtRoot.listModels();
-        const fake = rootFakes[0];
-        fake.enqueueScenario({ text: ['A4-from-root'] });
-
-        const res = await collectTurn(
-          rtRoot.runTurn({
-            sessionId: 'S1',
-            ephemeral: false,
-            modelId: 'gemini-3-flash',
-            systemPrompt: 'sys-xslot',
-            tools: [],
-            messages: [
-              userMsg('U1'),
-              assistantMsg('A1'),
-              userMsg('U2'),
-              assistantMsg('A2'),
-              userMsg('U3'),
-              assistantMsg('A3'),
-              userMsg('U4'),
-            ],
-          }),
-        );
-        assert.equal(res.text, 'A4-from-root');
-        assert.equal(
-          fake.rpcLog.filter((r) => r.method === 'StartCascade').length,
-          0,
-          'Step 3 cross-slot resume must not call StartCascade',
-        );
-        const sendCalls = fake.rpcLog.filter((r) => r.method === 'SendUserCascadeMessage');
-        assert.equal(sendCalls[sendCalls.length - 1].body.cascadeId, cidLong);
-
-        // Verify target has slot-2's .db & .db-wal, orphan .db-shm removed, and slot-2 pruned
-        assert.equal(readFileSync(join(convDirOf(rootHome), `${cidLong}.db`), 'utf8'), 'slot2-long-db-bytes');
-        assert.equal(readFileSync(join(convDirOf(rootHome), `${cidLong}.db-wal`), 'utf8'), 'slot2-long-wal-bytes');
-        assert.equal(existsSync(join(convDirOf(rootHome), `${cidLong}.db-shm`)), false);
-        assert.equal(existsSync(join(convDirOf(slot2), `${cidLong}.db`)), false);
-        assert.equal(existsSync(join(convDirOf(slot2), `${cidLong}.db-wal`)), false);
-        const slot2Sessions = JSON.parse(readFileSync(join(slot2, 'sessions.json'), 'utf8')).sessions;
-        assert.equal(slot2Sessions.some((s) => s.sessionId === 'S1'), false);
-        // slot-1 still intact
-        assert.equal(existsSync(join(convDirOf(slot1), `${cidShort}.db`)), true);
-
-        // 23b. Non-tip rewind after cross-slot migration hydrates executor (GetCascadeTrajectorySteps before ForkConversation)
-        const rpcStartIdx = fake.rpcLog.length;
-        fake.enqueueScenario({ text: ['S2-A2-edited'] });
-        const step4Res = await collectTurn(
-          rtRoot.runTurn({
-            sessionId: 'S2',
-            ephemeral: false,
-            modelId: 'gemini-3-flash',
-            systemPrompt: 'sys-s2',
-            tools: [],
-            messages: [userMsg('S2-U1'), assistantMsg('S2-A1'), userMsg('S2-U2-edited')],
-          }),
-        );
-        assert.equal(step4Res.text, 'S2-A2-edited');
-        const step4Rpcs = fake.rpcLog.slice(rpcStartIdx);
-        assert.equal(step4Rpcs.filter((r) => r.method === 'StartCascade').length, 0);
-        assert.equal(step4Rpcs.filter((r) => r.method === 'RevertToCascadeStep').length, 0);
-        const getStepsIdx = step4Rpcs.findIndex(
-          (r) => r.method === 'GetCascadeTrajectorySteps' && r.body.cascadeId === cidStep4,
-        );
-        const forkIdx = step4Rpcs.findIndex(
-          (r) => r.method === 'ForkConversation' && r.body.sourceCascadeId === cidStep4,
-        );
-        assert.ok(getStepsIdx >= 0, 'Must call GetCascadeTrajectorySteps to hydrate migrated trajectory');
-        assert.ok(forkIdx > getStepsIdx, 'GetCascadeTrajectorySteps must run BEFORE ForkConversation');
-
-        // 23c. Tracked target collision skip: seed S4 in slot-1 sharing cidLong (already tracked by S1 in rootHome)
-        const rootSessionsNow = JSON.parse(readFileSync(join(rootHome, 'sessions.json'), 'utf8')).sessions;
-        const s1Entry = rootSessionsNow.find((s) => s.sessionId === 'S1');
-        writeFileSync(
-          join(slot1, 'sessions.json'),
-          `${JSON.stringify({ version: 1, sessions: [{ ...s1Entry, sessionId: 'S4' }] }, null, 2)}\n`,
-        );
-        writeFileSync(join(convDirOf(slot1), `${cidLong}.db`), 'slot1-collision-db');
-
-        const collisionStartIdx = fake.rpcLog.length;
-        fake.enqueueScenario({ text: ['S4-fresh'] });
-        const s4Res = await collectTurn(
-          rtRoot.runTurn({
-            sessionId: 'S4',
-            ephemeral: false,
-            modelId: 'gemini-3-flash',
-            systemPrompt: 'sys-xslot',
-            tools: [],
-            messages: [userMsg('U1'), assistantMsg('A1'), userMsg('U2')],
-          }),
-        );
-        assert.equal(s4Res.text, 'S4-fresh');
-        const collisionRpcs = fake.rpcLog.slice(collisionStartIdx);
-        assert.equal(
-          collisionRpcs.filter((r) => r.method === 'ForkConversation').length,
-          1,
-          'Tracked cascadeId collision must skip direct migration (and fall through to local Step 5 fork)',
-        );
-        assert.equal(readFileSync(join(convDirOf(rootHome), `${cidLong}.db`), 'utf8'), 'slot2-long-db-bytes');
-        assert.equal(existsSync(join(convDirOf(slot1), `${cidLong}.db`)), true);
-      } finally {
-        await rtRoot.dispose();
-      }
-
-      // 23d. Corruption lockout gate: corrupt rootHome/sessions.json prevents cross-slot migration
-      writeFileSync(join(rootHome, 'sessions.json'), '{corrupt-json', 'utf8');
-      const { runtime: rtCorrupt, fakes: corruptFakes } = createTestRuntime(
-        {},
-        { trajectoryStore: store, rootHomeDir: rootHome, persistentHomeDir: rootHome },
-      );
-      try {
-        await rtCorrupt.listModels();
-        corruptFakes[0].enqueueScenario({ text: ['fresh-under-corrupt'] });
-        const res = await collectTurn(
-          rtCorrupt.runTurn({
-            sessionId: 'S4',
-            ephemeral: false,
-            modelId: 'gemini-3-flash',
-            systemPrompt: 'sys-xslot',
-            tools: [],
-            messages: [userMsg('U1'), assistantMsg('A1'), userMsg('U2')],
-          }),
-        );
-        assert.equal(res.text, 'fresh-under-corrupt');
-        assert.equal(corruptFakes[0].rpcLog.filter((r) => r.method === 'StartCascade').length, 1);
-        assert.equal(readFileSync(join(rootHome, 'sessions.json'), 'utf8'), '{corrupt-json');
-        assert.equal(existsSync(join(convDirOf(slot1), `${cidLong}.db`)), true);
-      } finally {
-        await rtCorrupt.dispose();
-      }
-    } finally {
-      rmSync(rootHome, { recursive: true, force: true });
-    }
-  });
-
-  it('24. skips live-locked sibling slots and isolates corrupt/broken siblings while migrating from healthy idle siblings', async () => {
-    const rootHome = makeTempDir('pi-agy-xslot-isolation-');
-    const slot1 = join(rootHome, 'slots', 'slot-1');
-    const slot2 = join(rootHome, 'slots', 'slot-2');
-    const slot3 = join(rootHome, 'slots', 'slot-3');
-    const convDirOf = (dir) => join(dir, 'antigravity', 'conversations');
-
-    try {
-      mkdirSync(convDirOf(rootHome), { recursive: true });
-      mkdirSync(convDirOf(slot1), { recursive: true });
-      mkdirSync(convDirOf(slot2), { recursive: true });
-      mkdirSync(convDirOf(slot3), { recursive: true });
-
-      const store = createTrajectoryStore();
-      // Seed S1 in slot-3 (healthy idle)
-      const { runtime: rtSeed, fakes: seedFakes } = createTestRuntime(
-        {},
-        { trajectoryStore: store, rootHomeDir: rootHome, persistentHomeDir: slot3 },
-      );
-      let cidSlot3 = '';
-      try {
-        await rtSeed.listModels();
-        seedFakes[0].enqueueScenario({ text: ['A1'] });
-        await collectTurn(
-          rtSeed.runTurn({
-            sessionId: 'S1',
-            ephemeral: false,
-            modelId: 'gemini-3-flash',
-            systemPrompt: 'sys-iso',
-            tools: [],
-            messages: [userMsg('U1')],
-          }),
-        );
-        cidSlot3 = rtSeed.getStatus().sessions.find((s) => s.sessionId === 'S1').cascadeId;
-      } finally {
-        await rtSeed.dispose();
-      }
-      writeFileSync(join(convDirOf(slot3), `${cidSlot3}.db`), 'slot3-healthy-db');
-
-      // slot-1: live-PID locked with the same sessionId (must be skipped untouched)
-      const slot3Json = readFileSync(join(slot3, 'sessions.json'), 'utf8');
-      writeFileSync(join(slot1, 'sessions.json'), slot3Json, 'utf8');
-      writeFileSync(join(convDirOf(slot1), `${cidSlot3}.db`), 'slot1-live-db');
-      writeFileSync(
-        join(slot1, 'owner.lock'),
-        `${JSON.stringify({ pid: process.pid, startedAt: Date.now() })}\n`,
-        'utf8',
-      );
-
-      // slot-2: corrupt sessions.json (must be isolated via reportError, not abort scan)
-      writeFileSync(join(slot2, 'sessions.json'), '{{{broken', 'utf8');
-
-      const { runtime: rtRoot, fakes: rootFakes } = createTestRuntime(
-        {},
-        { trajectoryStore: store, rootHomeDir: rootHome, persistentHomeDir: rootHome },
-      );
-      try {
-        await rtRoot.listModels();
-        rootFakes[0].enqueueScenario({ text: ['A2-from-slot3'] });
-        const res = await collectTurn(
-          rtRoot.runTurn({
-            sessionId: 'S1',
-            ephemeral: false,
-            modelId: 'gemini-3-flash',
-            systemPrompt: 'sys-iso',
-            tools: [],
-            messages: [userMsg('U1'), assistantMsg('A1'), userMsg('U2')],
-          }),
-        );
-        assert.equal(res.text, 'A2-from-slot3');
-        assert.equal(rootFakes[0].rpcLog.filter((r) => r.method === 'StartCascade').length, 0);
-        // Migrated from slot-3, while slot-1 (live) remained untouched
-        assert.equal(readFileSync(join(convDirOf(rootHome), `${cidSlot3}.db`), 'utf8'), 'slot3-healthy-db');
-        assert.equal(existsSync(join(convDirOf(slot3), `${cidSlot3}.db`)), false);
-        assert.equal(readFileSync(join(convDirOf(slot1), `${cidSlot3}.db`), 'utf8'), 'slot1-live-db');
-      } finally {
-        await rtRoot.dispose();
-      }
-    } finally {
-      rmSync(rootHome, { recursive: true, force: true });
-    }
-  });
-
-  it('25. migrates cross-slot Step 5 peer for ForkConversation, skips colliding sessionId, reuses concurrent migrations, and guards reset epoch', async () => {
-    const rootHome = makeTempDir('pi-agy-xslot-step5-');
-    const slot1 = join(rootHome, 'slots', 'slot-1');
-    const slot2 = join(rootHome, 'slots', 'slot-2');
-    const convDirOf = (dir) => join(dir, 'antigravity', 'conversations');
-
-    try {
-      mkdirSync(convDirOf(rootHome), { recursive: true });
-      mkdirSync(convDirOf(slot1), { recursive: true });
-      mkdirSync(convDirOf(slot2), { recursive: true });
-
-      const store = createTrajectoryStore();
-      // Seed parent P1 in slot-2
-      const { runtime: rtSeed, fakes: seedFakes } = createTestRuntime(
-        {},
-        { trajectoryStore: store, rootHomeDir: rootHome, persistentHomeDir: slot2 },
-      );
-      let p1Cid = '';
-      try {
-        await rtSeed.listModels();
-        seedFakes[0].enqueueScenario({ text: ['Parent reply'] });
-        await collectTurn(
-          rtSeed.runTurn({
-            sessionId: 'P1',
-            ephemeral: false,
-            modelId: 'gemini-3-flash',
-            systemPrompt: 'sys-fork-xslot',
-            tools: [],
-            messages: [userMsg('Shared U1')],
-          }),
-        );
-        p1Cid = rtSeed.getStatus().sessions.find((s) => s.sessionId === 'P1').cascadeId;
-      } finally {
-        await rtSeed.dispose();
-      }
-      writeFileSync(join(convDirOf(slot2), `${p1Cid}.db`), 'p1-db');
-      writeFileSync(join(convDirOf(slot2), `${p1Cid}.db-wal`), 'p1-wal');
-
-      // Seed parent P2 in slot-1 for concurrent reuse test
-      const { runtime: rtSeed2, fakes: seedFakes2 } = createTestRuntime(
-        {},
-        { trajectoryStore: store, rootHomeDir: rootHome, persistentHomeDir: slot1 },
-      );
-      let p2Cid = '';
-      try {
-        await rtSeed2.listModels();
-        seedFakes2[0].enqueueScenario({ text: ['P2 reply'] });
-        await collectTurn(
-          rtSeed2.runTurn({
-            sessionId: 'P2',
-            ephemeral: false,
-            modelId: 'gemini-3-flash',
-            systemPrompt: 'sys-p2',
-            tools: [],
-            messages: [userMsg('P2 U1')],
-          }),
-        );
-        p2Cid = rtSeed2.getStatus().sessions.find((s) => s.sessionId === 'P2').cascadeId;
-      } finally {
-        await rtSeed2.dispose();
-      }
-      writeFileSync(join(convDirOf(slot1), `${p2Cid}.db`), 'p2-db');
-
-      // 25a. B1 in rootHome forks from P1 in slot-2
-      const { runtime: rtRoot, fakes: rootFakes } = createTestRuntime(
-        {},
-        { trajectoryStore: store, rootHomeDir: rootHome, persistentHomeDir: rootHome },
-      );
-      try {
-        await rtRoot.listModels();
-        const fake = rootFakes[0];
-        fake.enqueueScenario({ text: ['Branched B1'] });
-
-        const b1Res = await collectTurn(
-          rtRoot.runTurn({
-            sessionId: 'B1',
-            ephemeral: false,
-            modelId: 'gemini-3-flash',
-            systemPrompt: 'sys-fork-xslot',
-            tools: [],
-            messages: [userMsg('Shared U1'), assistantMsg('Parent reply'), userMsg('Branch U2')],
-          }),
-        );
-        assert.equal(b1Res.text, 'Branched B1');
-        assert.equal(fake.rpcLog.filter((r) => r.method === 'StartCascade').length, 0);
-        const forkCalls = fake.rpcLog.filter((r) => r.method === 'ForkConversation');
-        assert.equal(forkCalls.length, 1);
-        assert.equal(forkCalls[0].body.sourceCascadeId, p1Cid);
-        // P1 migrated to rootHome & pruned from slot-2
-        assert.equal(readFileSync(join(convDirOf(rootHome), `${p1Cid}.db`), 'utf8'), 'p1-db');
-        assert.equal(readFileSync(join(convDirOf(rootHome), `${p1Cid}.db-wal`), 'utf8'), 'p1-wal');
-        assert.equal(existsSync(join(convDirOf(slot2), `${p1Cid}.db`)), false);
-        const rootSessions = JSON.parse(readFileSync(join(rootHome, 'sessions.json'), 'utf8')).sessions;
-        assert.ok(rootSessions.some((s) => s.sessionId === 'P1' && s.cascadeId === p1Cid));
-        assert.ok(rootSessions.some((s) => s.sessionId === 'B1'));
-
-        // 25b. Colliding sessionId P1 in slot-2 with different cascadeId is skipped before staging
-        const p1Saved = rootSessions.find((s) => s.sessionId === 'P1');
-        writeFileSync(
-          join(slot2, 'sessions.json'),
-          `${JSON.stringify({ version: 1, sessions: [{ ...p1Saved, cascadeId: 'colliding-other-cid' }] }, null, 2)}\n`,
-        );
-        writeFileSync(join(convDirOf(slot2), 'colliding-other-cid.db'), 'should-not-migrate');
-
-        // 25c. Concurrent B2 & B3 branching from P2 in slot-1 both succeed via ForkConversation
-        fake.enqueueScenario({ text: ['B2 reply'] });
-        fake.enqueueScenario({ text: ['B3 reply'] });
-        const [b2Res, b3Res] = await Promise.all([
-          collectTurn(
-            rtRoot.runTurn({
-              sessionId: 'B2',
-              ephemeral: false,
-              modelId: 'gemini-3-flash',
-              systemPrompt: 'sys-p2',
-              tools: [],
-              messages: [userMsg('P2 U1'), assistantMsg('P2 reply'), userMsg('B2 U2')],
-            }),
-          ),
-          collectTurn(
-            rtRoot.runTurn({
-              sessionId: 'B3',
-              ephemeral: false,
-              modelId: 'gemini-3-flash',
-              systemPrompt: 'sys-p2',
-              tools: [],
-              messages: [userMsg('P2 U1'), assistantMsg('P2 reply'), userMsg('B3 U2')],
-            }),
-          ),
-        ]);
-        assert.ok([b2Res.text, b3Res.text].includes('B2 reply'));
-        assert.ok([b2Res.text, b3Res.text].includes('B3 reply'));
-        assert.equal(fake.rpcLog.filter((r) => r.method === 'StartCascade').length, 0);
-        assert.equal(
-          fake.rpcLog.filter((r) => r.method === 'ForkConversation' && r.body.sourceCascadeId === p2Cid)
-            .length,
-          2,
-        );
-        // Colliding file in slot-2 was never staged
-        assert.equal(existsSync(join(convDirOf(rootHome), 'colliding-other-cid.db')), false);
-        assert.equal(existsSync(join(convDirOf(slot2), 'colliding-other-cid.db')), true);
-      } finally {
-        await rtRoot.dispose();
-      }
-
-      // 25d. resetSession() during cross-slot Step 5 verification aborts writeback and ForkConversation cleanly
-      const epochRoot = makeTempDir('pi-agy-xslot-epoch-');
-      const epochSlot1 = join(epochRoot, 'slots', 'slot-1');
-      let epochProxy = null;
-      let releaseSteps = null;
-      try {
-        mkdirSync(convDirOf(epochRoot), { recursive: true });
-        mkdirSync(convDirOf(epochSlot1), { recursive: true });
-
-        const epochStore = createTrajectoryStore();
-        const { runtime: rtSeedEpoch, fakes: seedEpochFakes } = createTestRuntime(
-          {},
-          { trajectoryStore: epochStore, rootHomeDir: epochRoot, persistentHomeDir: epochSlot1 },
-        );
-        let p3Cid = '';
-        try {
-          await rtSeedEpoch.listModels();
-          seedEpochFakes[0].enqueueScenario({ text: ['P3 reply'] });
-          await collectTurn(
-            rtSeedEpoch.runTurn({
-              sessionId: 'P3',
-              ephemeral: false,
-              modelId: 'gemini-3-flash',
-              systemPrompt: 'sys-epoch',
-              tools: [],
-              messages: [userMsg('P3 U1')],
-            }),
-          );
-          p3Cid = rtSeedEpoch.getStatus().sessions.find((s) => s.sessionId === 'P3').cascadeId;
-        } finally {
-          await rtSeedEpoch.dispose();
-        }
-        writeFileSync(join(convDirOf(epochSlot1), `${p3Cid}.db`), 'p3-db');
-
-        let onStepsArrived = null;
-        const stepsArrived = new Promise((r) => {
-          onStepsArrived = r;
-        });
-        let holdStepsOnce = true;
-        let epochFake = null;
-
-        const rtEpoch = new LgsvrRuntime(
-          { microSettleMs: 15, sseKeepaliveMs: 5_000 },
-          {
-            async startServer(mcpUrl, mcpToken) {
-              epochFake = await createFakeLgsvr({
-                mcpUrl,
-                mcpToken,
-                trajectoryStore: epochStore,
-              });
-              const targetUrl = new URL(epochFake.baseUrl);
-              const srv = createHttpServer((req, res) => {
-                const forward = () => {
-                  const up = httpRequest(
-                    {
-                      hostname: targetUrl.hostname,
-                      port: Number(targetUrl.port),
-                      path: req.url,
-                      method: req.method,
-                      headers: req.headers,
-                    },
-                    (upRes) => {
-                      res.writeHead(upRes.statusCode ?? 500, upRes.headers);
-                      upRes.pipe(res);
-                    },
-                  );
-                  req.pipe(up);
-                };
-                if (holdStepsOnce && (req.url ?? '').endsWith('/GetCascadeTrajectorySteps')) {
-                  holdStepsOnce = false;
-                  const gate = new Promise((r) => {
-                    releaseSteps = r;
-                  });
-                  onStepsArrived?.();
-                  void gate.then(forward);
-                  return;
-                }
-                forward();
-              });
-              await new Promise((r) => srv.listen(0, '127.0.0.1', r));
-              epochProxy = srv;
-              const port = srv.address().port;
-              const handle = epochFake.toServerHandle({
-                rootHomeDir: epochRoot,
-                persistentHomeDir: epochRoot,
-              });
-              return {
-                ...handle,
-                baseUrl: `http://127.0.0.1:${port}`,
-              };
-            },
-          },
-        );
-
-        try {
-          await rtEpoch.listModels();
-          epochFake.enqueueScenario({ text: ['fallback-after-epoch-reset'] });
-          const turnPromise = collectTurn(
-            rtEpoch.runTurn({
-              sessionId: 'B-epoch',
-              ephemeral: false,
-              modelId: 'gemini-3-flash',
-              systemPrompt: 'sys-epoch',
-              tools: [],
-              messages: [userMsg('P3 U1'), assistantMsg('P3 reply'), userMsg('B-epoch U2')],
-            }),
-          );
-
-          await stepsArrived;
-          await rtEpoch.resetSession();
-          releaseSteps();
-          await turnPromise;
-
-          assert.equal(
-            epochFake.rpcLog.filter((r) => r.method === 'ForkConversation').length,
-            0,
-            'resetSession() during cross-slot Step 5 verification must abort ForkConversation',
-          );
-          assert.equal(rtEpoch.getStatus().liveSessionCount, 0);
-          const epochSaved = JSON.parse(readFileSync(join(epochRoot, 'sessions.json'), 'utf8')).sessions;
-          assert.deepEqual(epochSaved, [], 'Stale cross-slot peer must not be written back after resetSession()');
-        } finally {
-          releaseSteps?.();
-          await rtEpoch.dispose();
-          if (epochProxy) {
-            epochProxy.closeAllConnections?.();
-            await new Promise((r) => epochProxy.close(() => r()));
-          }
-        }
-      } finally {
-        rmSync(epochRoot, { recursive: true, force: true });
-      }
-
-      // 25e. Regression: failed cross-slot ForkConversation must NOT be retried in postMigrationLocal
-      const retryRoot = makeTempDir('pi-agy-xslot-noretry-');
-      const retrySlot1 = join(retryRoot, 'slots', 'slot-1');
-      let retryProxy = null;
-      try {
-        mkdirSync(convDirOf(retryRoot), { recursive: true });
-        mkdirSync(convDirOf(retrySlot1), { recursive: true });
-
-        const retryStore = createTrajectoryStore();
-        const { runtime: rtSeedRetry, fakes: seedRetryFakes } = createTestRuntime(
-          {},
-          { trajectoryStore: retryStore, rootHomeDir: retryRoot, persistentHomeDir: retrySlot1 },
-        );
-        let p4Cid = '';
-        try {
-          await rtSeedRetry.listModels();
-          seedRetryFakes[0].enqueueScenario({ text: ['P4 reply'] });
-          await collectTurn(
-            rtSeedRetry.runTurn({
-              sessionId: 'P4',
-              ephemeral: false,
-              modelId: 'gemini-3-flash',
-              systemPrompt: 'sys-noretry',
-              tools: [],
-              messages: [userMsg('P4 U1')],
-            }),
-          );
-          p4Cid = rtSeedRetry.getStatus().sessions.find((s) => s.sessionId === 'P4').cascadeId;
-        } finally {
-          await rtSeedRetry.dispose();
-        }
-        writeFileSync(join(convDirOf(retrySlot1), `${p4Cid}.db`), 'p4-db');
-
-        let retryFake = null;
-        let forkAttemptCount = 0;
-        const rtRetry = new LgsvrRuntime(
-          { microSettleMs: 15, sseKeepaliveMs: 5_000 },
-          {
-            async startServer(mcpUrl, mcpToken) {
-              retryFake = await createFakeLgsvr({
-                mcpUrl,
-                mcpToken,
-                trajectoryStore: retryStore,
-              });
-              const targetUrl = new URL(retryFake.baseUrl);
-              const srv = createHttpServer((req, res) => {
-                if ((req.url ?? '').endsWith('/ForkConversation')) {
-                  forkAttemptCount += 1;
-                  res.writeHead(412, { 'Content-Type': 'application/json' });
-                  res.end(JSON.stringify({ code: 'failed_precondition', message: 'simulated fork failure' }));
-                  return;
-                }
-                const up = httpRequest(
-                  {
-                    hostname: targetUrl.hostname,
-                    port: Number(targetUrl.port),
-                    path: req.url,
-                    method: req.method,
-                    headers: req.headers,
-                  },
-                  (upRes) => {
-                    res.writeHead(upRes.statusCode ?? 500, upRes.headers);
-                    upRes.pipe(res);
-                  },
-                );
-                req.pipe(up);
-              });
-              await new Promise((r) => srv.listen(0, '127.0.0.1', r));
-              retryProxy = srv;
-              const port = srv.address().port;
-              const handle = retryFake.toServerHandle({
-                rootHomeDir: retryRoot,
-                persistentHomeDir: retryRoot,
-              });
-              return {
-                ...handle,
-                baseUrl: `http://127.0.0.1:${port}`,
-              };
-            },
-          },
-        );
-
-        try {
-          await rtRetry.listModels();
-          retryFake.enqueueScenario({ text: ['B4-step6-fallback'] });
-          const b4Res = await collectTurn(
-            rtRetry.runTurn({
-              sessionId: 'B4',
-              ephemeral: false,
-              modelId: 'gemini-3-flash',
-              systemPrompt: 'sys-noretry',
-              tools: [],
-              messages: [userMsg('P4 U1'), assistantMsg('P4 reply'), userMsg('B4 U2')],
-            }),
-          );
-          assert.equal(b4Res.text, 'B4-step6-fallback');
-          assert.equal(
-            forkAttemptCount,
-            1,
-            'Failed cross-slot ForkConversation must NOT be retried in postMigrationLocal',
-          );
-          assert.equal(retryFake.rpcLog.filter((r) => r.method === 'StartCascade').length, 1);
-        } finally {
-          await rtRetry.dispose();
-          if (retryProxy) {
-            retryProxy.closeAllConnections?.();
-            await new Promise((r) => retryProxy.close(() => r()));
-          }
-        }
-      } finally {
-        rmSync(retryRoot, { recursive: true, force: true });
-      }
-    } finally {
-      rmSync(rootHome, { recursive: true, force: true });
-    }
-  });
-
-  it('26. skips cross-slot migration completely when persistentHomeDir is undefined (ephemeral target rule)', async () => {
-    const rootHome = makeTempDir('pi-agy-xslot-ephemeral-');
-    const slot1 = join(rootHome, 'slots', 'slot-1');
-    const convDirOf = (dir) => join(dir, 'antigravity', 'conversations');
-    const prevEnvHome = process.env.PI_AGY_LGSVR_HOME;
-    delete process.env.PI_AGY_LGSVR_HOME;
-
-    try {
-      mkdirSync(convDirOf(slot1), { recursive: true });
-      const store = createTrajectoryStore();
-
-      const { runtime: rtSeed, fakes: seedFakes } = createTestRuntime(
-        {},
-        { trajectoryStore: store, rootHomeDir: rootHome, persistentHomeDir: slot1 },
-      );
-      let cid = '';
-      try {
-        await rtSeed.listModels();
-        seedFakes[0].enqueueScenario({ text: ['A1'] });
-        await collectTurn(
-          rtSeed.runTurn({
-            sessionId: 'S1',
-            ephemeral: false,
-            modelId: 'gemini-3-flash',
-            systemPrompt: 'sys-eph',
-            tools: [],
-            messages: [userMsg('U1')],
-          }),
-        );
-        cid = rtSeed.getStatus().sessions.find((s) => s.sessionId === 'S1').cascadeId;
-      } finally {
-        await rtSeed.dispose();
-      }
-      writeFileSync(join(convDirOf(slot1), `${cid}.db`), 'slot1-db');
-      const slot1SessionsBefore = readFileSync(join(slot1, 'sessions.json'), 'utf8');
-
-      // Ephemeral target: rootHomeDir set, persistentHomeDir undefined, isolatedHome omitted
-      const { runtime: rtEph, fakes: ephFakes } = createTestRuntime(
-        {},
-        { trajectoryStore: store, rootHomeDir: rootHome, persistentHomeDir: undefined },
-      );
-      try {
-        await rtEph.listModels();
-        ephFakes[0].enqueueScenario({ text: ['A2-eph'] });
-        const res = await collectTurn(
-          rtEph.runTurn({
-            sessionId: 'S1',
-            ephemeral: false,
-            modelId: 'gemini-3-flash',
-            systemPrompt: 'sys-eph',
-            tools: [],
-            messages: [userMsg('U1'), assistantMsg('A1'), userMsg('U2')],
-          }),
-        );
-        assert.equal(res.text, 'A2-eph');
-        assert.equal(ephFakes[0].rpcLog.filter((r) => r.method === 'StartCascade').length, 1);
-        assert.equal(readFileSync(join(slot1, 'sessions.json'), 'utf8'), slot1SessionsBefore);
-        assert.equal(readFileSync(join(convDirOf(slot1), `${cid}.db`), 'utf8'), 'slot1-db');
-      } finally {
-        await rtEph.dispose();
-      }
-    } finally {
-      if (prevEnvHome === undefined) {
-        delete process.env.PI_AGY_LGSVR_HOME;
-      } else {
-        process.env.PI_AGY_LGSVR_HOME = prevEnvHome;
-      }
-      rmSync(rootHome, { recursive: true, force: true });
-    }
-  });
-
   it('27. Bug #1: resets in-memory session state across slot/ephemeral restart boundaries while preserving same-slot restarts', async () => {
     const rootHome = makeTempDir('pi-agy-bug1-');
     const slot1 = join(rootHome, 'slots', 'slot-1');
@@ -5170,7 +3943,6 @@ int main(void) {
           trajectoryStore: store,
           getOptions(startIndex) {
             return {
-              rootHomeDir: rootHome,
               persistentHomeDir: slotSequence[startIndex - 1],
             };
           },
@@ -5287,52 +4059,93 @@ int main(void) {
     }
   });
 
-  it('28. Bug #2: anchors quota-display.json to rootHomeDir with zero cold-start I/O and flushes pre-start updates on startup', async () => {
-    const rootHome = makeTempDir('pi-agy-bug2-');
-    const slot1 = join(rootHome, 'slots', 'slot-1');
-    const slot2 = join(rootHome, 'slots', 'slot-2');
+  it('28. separates sessions.json in persistentHomeDir from sharedMetaDir model-catalog.json / quota-display.json and fires onRunningChanged on start/exit/dispose', async () => {
+    const sharedMetaDir = makeTempDir('pi-agy-shared-meta-');
+    const toolsetDir1 = join(sharedMetaDir, 'toolsets', 'ts-1');
+    const toolsetDir2 = join(sharedMetaDir, 'toolsets', 'ts-2');
     const prevQuotaEnv = process.env.PI_AGY_LGSVR_QUOTA_DISPLAY;
     delete process.env.PI_AGY_LGSVR_QUOTA_DISPLAY;
 
     try {
-      mkdirSync(slot1, { recursive: true });
-      mkdirSync(slot2, { recursive: true });
+      mkdirSync(toolsetDir1, { recursive: true });
+      mkdirSync(toolsetDir2, { recursive: true });
 
-      const { runtime: rt1 } = createTestRuntime(
+      const runningEvents = [];
+      const { runtime: rt1, fakes: fakes1 } = createTestRuntime(
         {},
-        { rootHomeDir: rootHome, persistentHomeDir: slot1 },
+        { persistentHomeDir: toolsetDir1 },
+        {
+          sharedMetaDir,
+          onRunningChanged: (running) => {
+            runningEvents.push(running);
+            if (runningEvents.length === 1) {
+              throw new Error('callback error must be swallowed');
+            }
+          },
+        },
       );
       try {
         // Cold-start getQuotaDisplayMode performs zero disk I/O
         assert.equal(rt1.getQuotaDisplayMode(), 'remaining');
-        assert.equal(existsSync(join(rootHome, 'quota-display.json')), false);
+        assert.equal(existsSync(join(sharedMetaDir, 'quota-display.json')), false);
 
         // Pre-start setQuotaDisplayMode defers write until startup
         rt1.setQuotaDisplayMode('used');
         assert.equal(rt1.getQuotaDisplayMode(), 'used');
-        assert.equal(existsSync(join(rootHome, 'quota-display.json')), false);
+        assert.equal(existsSync(join(sharedMetaDir, 'quota-display.json')), false);
 
-        // Startup flushes deferred mode to rootHomeDir (NOT slot-1)
+        // Startup flushes deferred quota-display.json & model-catalog.json to sharedMetaDir (NOT toolsetDir1)
         await rt1.listModels();
-        assert.equal(existsSync(join(rootHome, 'quota-display.json')), true);
-        assert.equal(existsSync(join(slot1, 'quota-display.json')), false);
+        assert.deepEqual(runningEvents, [true]);
+        assert.equal(existsSync(join(sharedMetaDir, 'quota-display.json')), true);
+        assert.equal(existsSync(join(sharedMetaDir, 'model-catalog.json')), true);
+        assert.equal(existsSync(join(toolsetDir1, 'quota-display.json')), false);
+        assert.equal(existsSync(join(toolsetDir1, 'model-catalog.json')), false);
         assert.equal(
-          JSON.parse(readFileSync(join(rootHome, 'quota-display.json'), 'utf8')).mode,
+          JSON.parse(readFileSync(join(sharedMetaDir, 'quota-display.json'), 'utf8')).mode,
           'used',
         );
+
+        // Running a persistent turn writes sessions.json to persistentHomeDir (toolsetDir1), NOT sharedMetaDir
+        fakes1[0].enqueueScenario({ text: ['meta split ok'] });
+        await collectTurn(
+          rt1.runTurn({
+            sessionId: 'sess-meta-split',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys',
+            tools: [],
+            messages: [userMsg('hi')],
+          }),
+        );
+        assert.equal(existsSync(join(toolsetDir1, 'sessions.json')), true);
+        assert.equal(existsSync(join(sharedMetaDir, 'sessions.json')), false);
+
+        // Server exit fires onRunningChanged(false); restart fires onRunningChanged(true)
+        await fakes1[0].simulateExit(1, null);
+        assert.deepEqual(runningEvents, [true, false]);
+        await rt1.listModels();
+        assert.deepEqual(runningEvents, [true, false, true]);
       } finally {
         await rt1.dispose();
       }
+      assert.deepEqual(runningEvents, [true, false, true, false]);
 
-      // Second runtime in slot-2 sharing rootHomeDir reads 'used' after startup (and zero I/O before start)
+      // Second runtime in toolsetDir2 sharing sharedMetaDir hydrates model-catalog.json cold and reads quota-display.json after startup
       const { runtime: rt2 } = createTestRuntime(
         {},
-        { rootHomeDir: rootHome, persistentHomeDir: slot2 },
+        { persistentHomeDir: toolsetDir2 },
+        { sharedMetaDir },
       );
       try {
-        assert.equal(rt2.getQuotaDisplayMode(), 'remaining', 'Cold runtime must not read disk');
+        assert.ok(rt2.peekCachedModels().length > 0, 'Cold runtime must hydrate sharedMetaDir/model-catalog.json');
+        assert.equal(
+          runtimeModule.readPersistedModelCatalogFile(sharedMetaDir).length > 0,
+          true,
+        );
+        assert.equal(rt2.getQuotaDisplayMode(), 'remaining', 'Cold runtime must not read quota-display.json');
         await rt2.listModels();
-        assert.equal(rt2.getQuotaDisplayMode(), 'used', 'Started runtime in slot-2 must read rootHomeDir/quota-display.json');
+        assert.equal(rt2.getQuotaDisplayMode(), 'used', 'Started runtime in toolsetDir2 must read sharedMetaDir/quota-display.json');
       } finally {
         await rt2.dispose();
       }
@@ -5342,13 +4155,14 @@ int main(void) {
       } else {
         process.env.PI_AGY_LGSVR_QUOTA_DISPLAY = prevQuotaEnv;
       }
-      rmSync(rootHome, { recursive: true, force: true });
+      rmSync(sharedMetaDir, { recursive: true, force: true });
     }
   });
 
   it('29. Bug #5 & Bug #6: coerces invalid lastUsedAt, drops unsafe cascadeIds, and clears corruption lockout on full resetSession()', async () => {
     const home = makeTempDir('pi-agy-bug56-');
     try {
+      const emptyDigest = computeToolsDigest([]);
       // 29a. Bug #5: corrupt lastUsedAt & unsafe cascadeId
       writeFileSync(
         join(home, 'sessions.json'),
@@ -5365,10 +4179,7 @@ int main(void) {
                 lastStepCount: 0,
                 lastMetaCount: 0,
                 turnAnchors: [],
-                advertisedToolDigests: {},
-                advertisedToolSchemaDigests: {},
-                knownTools: {},
-                routedViaCallTool: [],
+                toolsetDigest: emptyDigest,
                 lastUsedAt: 5000,
               },
               {
@@ -5380,10 +4191,7 @@ int main(void) {
                 lastStepCount: 0,
                 lastMetaCount: 0,
                 turnAnchors: [],
-                advertisedToolDigests: {},
-                advertisedToolSchemaDigests: {},
-                knownTools: {},
-                routedViaCallTool: [],
+                toolsetDigest: emptyDigest,
                 lastUsedAt: 'not-a-number',
               },
               {
@@ -5395,10 +4203,7 @@ int main(void) {
                 lastStepCount: 0,
                 lastMetaCount: 0,
                 turnAnchors: [],
-                advertisedToolDigests: {},
-                advertisedToolSchemaDigests: {},
-                knownTools: {},
-                routedViaCallTool: [],
+                toolsetDigest: emptyDigest,
                 lastUsedAt: -10,
               },
               {
@@ -5410,10 +4215,7 @@ int main(void) {
                 lastStepCount: 0,
                 lastMetaCount: 0,
                 turnAnchors: [],
-                advertisedToolDigests: {},
-                advertisedToolSchemaDigests: {},
-                knownTools: {},
-                routedViaCallTool: [],
+                toolsetDigest: emptyDigest,
                 lastUsedAt: 12345,
               },
             ],
@@ -5426,7 +4228,7 @@ int main(void) {
 
       const { runtime: rt5, fakes: fakes5 } = createTestRuntime(
         {},
-        { rootHomeDir: home, persistentHomeDir: home },
+        { persistentHomeDir: home },
       );
       try {
         await rt5.listModels();
@@ -5458,7 +4260,7 @@ int main(void) {
       writeFileSync(join(home, 'sessions.json'), '{corrupted-file', 'utf8');
       const { runtime: rt6, fakes: fakes6 } = createTestRuntime(
         {},
-        { rootHomeDir: home, persistentHomeDir: home },
+        { persistentHomeDir: home },
       );
       try {
         await rt6.listModels();
@@ -5498,7 +4300,7 @@ int main(void) {
       // Seed peer P1 on disk via first runtime
       const { runtime: rtSeed, fakes: seedFakes } = createTestRuntime(
         {},
-        { trajectoryStore: store, rootHomeDir: home, persistentHomeDir: home },
+        { trajectoryStore: store, persistentHomeDir: home },
       );
       let p1Cid = '';
       try {
@@ -5578,7 +4380,6 @@ int main(void) {
             bug7Proxy = srv;
             const port = srv.address().port;
             const handle = fake.toServerHandle({
-              rootHomeDir: home,
               persistentHomeDir: home,
             });
             return {
@@ -5674,19 +4475,16 @@ int main(void) {
         }
       }
 
-      // 30b. 256-LRU overflow eviction prunes the evicted cascade from #verifiedPersistedCascades
+      // 30b. 512-LRU overflow eviction prunes the evicted cascade from #verifiedPersistedCascades
       const lruRoot = makeTempDir('pi-agy-bug7-lru-');
-      const lruSlot1 = join(lruRoot, 'slots', 'slot-1');
       try {
-        mkdirSync(join(lruRoot, 'antigravity', 'conversations'), { recursive: true });
-        mkdirSync(join(lruSlot1, 'antigravity', 'conversations'), { recursive: true });
-
+        const emptyDigest = computeToolsDigest([]);
         const savedP1 = JSON.parse(readFileSync(sessionsPath, 'utf8')).sessions.find(
           (s) => s.sessionId === 'P1',
         );
         const oldestP1 = { ...savedP1, lastUsedAt: 100 };
         const dummySessions = [];
-        for (let i = 1; i <= 255; i++) {
+        for (let i = 1; i <= 511; i++) {
           dummySessions.push({
             sessionId: `dummy-lru-${i}`,
             cascadeId: `dummy-cid-${i}`,
@@ -5696,10 +4494,7 @@ int main(void) {
             lastStepCount: 0,
             lastMetaCount: 0,
             turnAnchors: [],
-            advertisedToolDigests: {},
-            advertisedToolSchemaDigests: {},
-            knownTools: {},
-            routedViaCallTool: [],
+            toolsetDigest: emptyDigest,
             lastUsedAt: 1_000 + i,
           });
         }
@@ -5711,14 +4506,13 @@ int main(void) {
 
         const { runtime: rtLru, fakes: lruFakes } = createTestRuntime(
           {},
-          { trajectoryStore: store, rootHomeDir: lruRoot, persistentHomeDir: lruRoot },
+          { trajectoryStore: store, persistentHomeDir: lruRoot },
         );
         try {
           await rtLru.listModels();
           const lruFake = lruFakes[0];
 
-          // Fork B-lru-1 from P1: verifies P1, adds P1 to #verifiedPersistedCascades, then persisting B-lru-1 (257th entry) evicts oldestP1 & prunes #verifiedPersistedCascades
-          const savedP1Trajectory = structuredClone(store.cascades.get(p1Cid));
+          // Fork B-lru-1 from P1: verifies P1, adds P1 to #verifiedPersistedCascades, then persisting B-lru-1 (513th entry) evicts oldestP1 & prunes #verifiedPersistedCascades
           lruFake.enqueueScenario({ text: ['B-lru-1 answer'] });
           await collectTurn(
             rtLru.runTurn({
@@ -5733,43 +4527,13 @@ int main(void) {
           const afterEvictSessions = JSON.parse(
             readFileSync(join(lruRoot, 'sessions.json'), 'utf8'),
           ).sessions;
-          assert.equal(afterEvictSessions.length, 256);
+          assert.equal(afterEvictSessions.length, 512);
           assert.equal(afterEvictSessions.some((s) => s.sessionId === 'P1'), false);
           assert.equal(
             lruFake.rpcLog.filter(
               (r) => r.method === 'GetCascadeTrajectorySteps' && r.body.cascadeId === p1Cid,
             ).length,
             1,
-          );
-
-          // Restore P1 trajectory on server & re-seed P1 in idle slot-1 with same (P1, p1Cid), then run direct resume for P1 ->
-          // because 256-LRU evicted & pruned P1 from #verifiedPersistedCascades, direct migration MUST re-verify P1!
-          await new Promise((r) => setTimeout(r, 20));
-          store.cascades.set(p1Cid, savedP1Trajectory);
-          writeFileSync(
-            join(lruSlot1, 'sessions.json'),
-            `${JSON.stringify({ version: 1, sessions: [oldestP1] }, null, 2)}\n`,
-            'utf8',
-          );
-          writeFileSync(join(lruSlot1, 'antigravity', 'conversations', `${p1Cid}.db`), 'p1-lru-db');
-
-          lruFake.enqueueScenario({ text: ['P1-resumed-after-evict'] });
-          await collectTurn(
-            rtLru.runTurn({
-              sessionId: 'P1',
-              ephemeral: false,
-              modelId: 'gemini-3-flash',
-              systemPrompt: 'sys-bug7',
-              tools: [],
-              messages: [userMsg('Shared Q1'), assistantMsg('Parent answer'), userMsg('P1 Q2')],
-            }),
-          );
-          assert.equal(
-            lruFake.rpcLog.filter(
-              (r) => r.method === 'GetCascadeTrajectorySteps' && r.body.cascadeId === p1Cid,
-            ).length,
-            2,
-            '256-LRU eviction must prune evicted cascade from #verifiedPersistedCascades so re-adopted peer is re-verified',
           );
         } finally {
           await rtLru.dispose();
@@ -6389,8 +5153,7 @@ int main(void) {
         const expectedSections = getSections(allSends[0]);
         assert.equal(expectedSections?.length, 1);
         assert.equal(expectedSections[0].title, 'acp_system_prompt');
-        assert.ok(expectedSections[0].content.startsWith(`${sysPrompt}\n\n`));
-        assert.match(expectedSections[0].content, /\bcall_tool\b/);
+        assert.equal(expectedSections[0].content, sysPrompt);
         for (const send of allSends) {
           assert.deepEqual(getSections(send), expectedSections);
           assert.equal(send.body.items[0].text.includes('<system_instructions>'), false);
@@ -6434,10 +5197,9 @@ int main(void) {
         const changedSections = getSections(changedSend);
         assert.equal(changedSections?.length, 1);
         assert.equal(changedSections[0].title, 'acp_system_prompt');
-        assert.ok(changedSections[0].content.startsWith('Updated system prompt v2\n\n'));
-        assert.match(changedSections[0].content, /\bcall_tool\b/);
+        assert.equal(changedSections[0].content, 'Updated system prompt v2');
 
-        // Empty / whitespace systemPrompt still delivers CALL_TOOL_ROUTING_INSTRUCTION via appendPromptSections[0]
+        // Empty / whitespace systemPrompt omits promptSectionCustomizationConfig cleanly
         fake.enqueueScenario({ text: ['Empty sys ok'] });
         await collectTurn(
           runtime.runTurn({
@@ -6452,10 +5214,7 @@ int main(void) {
           .filter((r) => r.method === 'SendUserCascadeMessage')
           .at(-1);
         const emptySysSections = getSections(emptySysSend);
-        assert.equal(emptySysSections?.length, 1);
-        assert.equal(emptySysSections[0].title, 'acp_system_prompt');
-        assert.match(emptySysSections[0].content, /\bcall_tool\b/);
-        assert.equal(emptySysSections[0].content.startsWith('\n'), false);
+        assert.equal(emptySysSections, undefined);
         assert.equal(emptySysSend.body.items[0].text, 'Hello');
       } finally {
         await runtime.dispose();
@@ -6538,7 +5297,7 @@ int main(void) {
           const freshSections = getSections(freshSend);
           assert.equal(freshSections?.length, 1);
           assert.equal(freshSections[0].title, 'acp_system_prompt');
-          assert.ok(freshSections[0].content.startsWith('legacy-sys\n\n'));
+          assert.equal(freshSections[0].content, 'legacy-sys');
           assert.equal(freshSend.body.items[0].text.includes('<system_instructions>'), false);
         } finally {
           await rt2.dispose();
@@ -8610,10 +7369,7 @@ int main(void) {
                 lastStepCount: 2,
                 lastMetaCount: 1,
                 turnAnchors: [{ prefixKeys: ['k0', 'k1'], stepCount: 2, metaCount: 1 }],
-                advertisedToolDigests: {},
-                advertisedToolSchemaDigests: {},
-                knownTools: {},
-                routedViaCallTool: [],
+                toolsetDigest: computeToolsDigest([]),
                 lastUsedAt: Date.now(),
               },
             ],
@@ -8831,10 +7587,7 @@ int main(void) {
         lastStepCount: 2,
         lastMetaCount: 1,
         turnAnchors: [baseAnchor],
-        advertisedToolDigests: {},
-        advertisedToolSchemaDigests: {},
-        knownTools: {},
-        routedViaCallTool: [],
+        toolsetDigest: computeToolsDigest([]),
         lastUsedAt: Date.now(),
       };
 
