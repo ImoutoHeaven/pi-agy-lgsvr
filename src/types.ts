@@ -216,7 +216,7 @@ export const DEFAULT_CONFIG: LgsvrConfig = {
   cancelTimeoutMs: 5_000,
   quotaTtlMs: 120_000,
   idleSessionTtlMs: 1_800_000,
-  maxLiveSessions: 16,
+  maxLiveSessions: 64,
   maxParallelTools: 16,
   microSettleMs: 40,
   sseKeepaliveMs: 15_000,
@@ -239,6 +239,11 @@ export function resolveConfig(input?: LgsvrConfigInput): LgsvrConfig {
   if (!input) {
     return DEFAULT_CONFIG;
   }
+  const rawMaxLiveSessions = input.maxLiveSessions;
+  const maxLiveSessions =
+    typeof rawMaxLiveSessions === 'number' && Number.isFinite(rawMaxLiveSessions)
+      ? Math.min(256, Math.max(1, Math.trunc(rawMaxLiveSessions)))
+      : DEFAULT_CONFIG.maxLiveSessions;
   const maxParallelTools = normalizeMaxParallelTools(input.maxParallelTools);
   const rawContinuations = input.longDecodeContinuations;
   const longDecodeContinuations =
@@ -253,6 +258,7 @@ export function resolveConfig(input?: LgsvrConfigInput): LgsvrConfig {
   return {
     ...DEFAULT_CONFIG,
     ...input,
+    maxLiveSessions,
     maxParallelTools,
     longDecodeContinuations,
     turnInactivityTimeoutMs,
@@ -262,9 +268,7 @@ export function resolveConfig(input?: LgsvrConfigInput): LgsvrConfig {
 export interface ServerHandle {
   baseUrl: string;
   csrfToken: string;
-  /** Resolved base isolated home containing `slots/` and `quota-display.json`. */
-  readonly rootHomeDir?: string;
-  /** Resolved --gemini_dir when backed by a persistent locked isolatedHome or slot; undefined when ephemeral or fake. */
+  /** Resolved --gemini_dir when backed by a persistent locked isolatedHome; undefined for minimal test fakes. */
   readonly persistentHomeDir?: string;
   onExit(cb: (code: number | null, signal: NodeJS.Signals | null) => void): void;
   dispose(): Promise<void>;
@@ -560,6 +564,14 @@ export const THINKING_LEVEL_ORDER: readonly ThinkingLevelName[] = [
   'max',
 ];
 
+export type QuotaDisplayMode = 'remaining' | 'used';
+
+export interface QuotaStatusPill {
+  readonly text: string;
+  readonly level: 'normal' | 'warning' | 'error';
+  readonly remainingPct: number;
+}
+
 export interface ModelQuotaInfo {
   remainingFraction: number;
   resetTime?: string;
@@ -652,8 +664,6 @@ export interface TurnAnchor {
   stepCount: number;
   /** Exclusive generatorMetadata count (`allMeta.length` after IDLE settle). */
   metaCount: number;
-  readonly knownTools?: Readonly<Record<string, string>>;
-  readonly routedViaCallTool?: readonly string[];
 }
 
 export interface QueuedCascadeUserMessage {
@@ -701,10 +711,7 @@ export interface CascadeSession {
   lastStepCount: number;
   lastMetaCount: number;
   turnAnchors: TurnAnchor[];
-  advertisedToolDigests: Map<string, string>;
-  advertisedToolSchemaDigests: Map<string, string>;
-  knownTools: Map<string, string>;
-  routedViaCallTool: Set<string>;
+  toolsetDigest: string;
   allowedTools: Map<string, PiToolDef>;
   activeTurn: ActiveTurnHandle | null;
   lastUsedAt: number;
@@ -746,4 +753,85 @@ export interface RuntimeTurnRequest {
   tools: readonly PiToolDef[];
   messages: readonly NormalizedMessage[];
   signal?: AbortSignal;
+}
+
+// ---------------------------------------------------------------------------
+// Shared Runtime & Daemon Contracts (Spec §3.1)
+// ---------------------------------------------------------------------------
+
+export interface RuntimeQuotaResult {
+  readonly models: CatalogModel[];
+  readonly summary: string;
+  readonly level: 'info' | 'warning' | 'error';
+}
+
+export interface RuntimeSessionStatus {
+  sessionId: string;
+  cascadeId: string;
+  modelId: string;
+  dirty: boolean;
+  lastStepCount: number;
+  anchorCount: number;
+  hasActiveTurn: boolean;
+  parkedCallCount: number;
+  lastUsedAt: number;
+}
+
+export interface RuntimeStatus {
+  running: boolean;
+  disposed: boolean;
+  mcpUrl: string | null;
+  serverBaseUrl: string | null;
+  liveSessionCount: number;
+  parkedSessionCount: number;
+  activeTurnCount: number;
+  cachedModelCount: number;
+  sessions: RuntimeSessionStatus[];
+  readonly daemon?: {
+    readonly pid: number;
+    readonly port: number;
+    readonly buildHash: string;
+    readonly leaseCount: number;
+    readonly toolsetKey: string;
+    readonly activeDaemonCount?: number;
+  };
+}
+
+export interface SerializedLgsvrError {
+  readonly code: LgsvrErrorCode;
+  readonly message: string;
+  readonly httpStatus?: number;
+  readonly retryable: boolean;
+}
+
+export interface DaemonDiscoveryRecord {
+  readonly version: 1;
+  readonly pid: number;
+  readonly port: number;
+  readonly token: string;
+  readonly buildHash: string;
+  readonly commandPath: string;
+  readonly toolsetKey: string;
+  readonly toolsetDigest: string;
+  readonly startedAt: number;
+}
+
+export interface RuntimeLike {
+  getStatus(): RuntimeStatus;
+  refreshStatus?(): Promise<RuntimeStatus>;
+  peekCachedModels(): CatalogModel[];
+  onModelsChanged(listener: (models: readonly CatalogModel[]) => void): () => void;
+  listModels(options?: { force?: boolean; signal?: AbortSignal }): Promise<CatalogModel[]>;
+  getQuota(options?: {
+    force?: boolean;
+    mode?: QuotaDisplayMode;
+    signal?: AbortSignal;
+  }): Promise<RuntimeQuotaResult>;
+  getQuotaStatusPill(modelId: string, mode?: QuotaDisplayMode): QuotaStatusPill | null;
+  getQuotaDisplayMode(): QuotaDisplayMode;
+  setQuotaDisplayMode(mode: QuotaDisplayMode): void;
+  teardownSessionTurn(sessionId: string): Promise<void>;
+  resetSession(sessionId?: string): Promise<void>;
+  runTurn(request: RuntimeTurnRequest): AsyncGenerator<TurnEvent, void, undefined>;
+  dispose(): Promise<void>;
 }

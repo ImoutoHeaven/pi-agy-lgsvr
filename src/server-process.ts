@@ -16,23 +16,18 @@ import {
   chmodSync,
   closeSync,
   constants,
-  fsyncSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
   readdirSync,
   readFileSync,
-  readSync,
-  realpathSync,
-  renameSync,
   rmSync,
   unlinkSync,
   writeFileSync,
-  writeSync,
 } from 'node:fs';
 import * as net from 'node:net';
-import { homedir, tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { ConnectClient } from './connect-client.ts';
 import {
@@ -55,16 +50,13 @@ const DEFAULT_MAX_LAUNCH_ATTEMPTS = 4;
 const DEFAULT_POLL_INTERVAL_MS = 100;
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 2_000;
 const MAX_DIAGNOSTIC_BYTES = 4_096;
-const MAX_PERSISTENT_SLOTS = 8;
 const RECLAIM_STALE_MS = 10_000;
 const RECLAIM_MAX_ATTEMPTS = 3;
 const RECLAIM_RETRY_DELAY_MS = 15;
-const MIGRATE_CHUNK_BYTES = 256 * 1024;
 const SAFE_CASCADE_ID_RE = /^[A-Za-z0-9_-]+$/;
 const ORPHAN_CONFIG_DIR_RE = /^agy-lgsvr-cfg-/;
 const WINDOWS_TRANSIENT_FS_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
 const SLEEP_SYNC_BUFFER = new Int32Array(new SharedArrayBuffer(4));
-let migrateSeq = 0;
 
 const STRIPPED_ENV_KEYS_UPPER = new Set([
   'GEMINI_API_KEY',
@@ -113,11 +105,9 @@ class EarlyChildExitError extends Error {
 }
 
 interface SpawnIsolationSetup {
-  readonly rootHomeDir: string;
   readonly geminiDir: string;
-  readonly ownsGeminiDir: boolean;
-  readonly persistentHomeDir: string | undefined;
-  readonly ownedLockPath: string | undefined;
+  readonly persistentHomeDir: string;
+  readonly ownedLockPath: string;
   readonly perSpawnConfigDir: string;
   readonly mcpConfigPath: string;
 }
@@ -188,7 +178,7 @@ function validateMcpInputs(mcpUrl: string, mcpToken: string): void {
   }
 }
 
-function assertSafePathNoSymlinks(targetPath: string, label: string): void {
+export function assertSafePathNoSymlinks(targetPath: string, label = 'path'): void {
   try {
     assertNoSymlinkAncestors(targetPath, label);
   } catch (err) {
@@ -279,7 +269,7 @@ function sleepSyncMs(delayMs: number): void {
   Atomics.wait(SLEEP_SYNC_BUFFER, 0, 0, delayMs);
 }
 
-function isPidAliveSync(pid: number): boolean {
+export function isPidAliveSync(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) {
     return false;
   }
@@ -423,19 +413,19 @@ function unlinkWithWindowsRetry(
   return 'busy';
 }
 
-function safeUnlinkRegularFile(filePath: string): void {
+function safeUnlinkRegularFile(filePath: string, label: string): void {
   try {
     const st = lstatSync(filePath, { throwIfNoEntry: false });
     if (st !== undefined && !st.isSymbolicLink() && st.isFile()) {
-      unlinkWithWindowsRetry(filePath, 'owner.lock.reclaim');
+      unlinkWithWindowsRetry(filePath, label);
     }
   } catch (err) {
     reportError('server: clean up lock', err);
   }
 }
 
-function isStaleDeadExternalLock(lockPath: string): boolean {
-  const st = assertLockNotSymlinkOrDir(lockPath, 'owner.lock');
+function isStaleDeadExternalLock(lockPath: string, label: string): boolean {
+  const st = assertLockNotSymlinkOrDir(lockPath, label);
   if (st === undefined) {
     return true;
   }
@@ -451,17 +441,18 @@ function isStaleDeadExternalLock(lockPath: string): boolean {
   return !isPidAliveSync(pid);
 }
 
-function acquireReclaimGuard(reclaimPath: string, pid: number): boolean {
-  const firstAttempt = tryCreateExclusiveLockFile(reclaimPath, pid, 'owner.lock.reclaim', true);
+function acquireReclaimGuard(reclaimPath: string, pid: number, reclaimLabel: string): boolean {
+  assertSafePathNoSymlinks(reclaimPath, reclaimLabel);
+  const firstAttempt = tryCreateExclusiveLockFile(reclaimPath, pid, reclaimLabel, true);
   if (firstAttempt === 'acquired') {
     return true;
   }
   if (firstAttempt === 'busy') {
     sleepSyncMs(RECLAIM_RETRY_DELAY_MS);
-    return tryCreateExclusiveLockFile(reclaimPath, pid, 'owner.lock.reclaim', true) === 'acquired';
+    return tryCreateExclusiveLockFile(reclaimPath, pid, reclaimLabel, true) === 'acquired';
   }
 
-  const st = assertLockNotSymlinkOrDir(reclaimPath, 'owner.lock.reclaim');
+  const st = assertLockNotSymlinkOrDir(reclaimPath, reclaimLabel);
   if (st !== undefined) {
     const reclaimPid = readLockFilePid(reclaimPath);
     const isFresh = Date.now() - Number(st.mtimeMs) < RECLAIM_STALE_MS;
@@ -469,42 +460,47 @@ function acquireReclaimGuard(reclaimPath: string, pid: number): boolean {
       return false;
     }
 
-    if (unlinkWithWindowsRetry(reclaimPath, 'owner.lock.reclaim') === 'busy') {
+    if (unlinkWithWindowsRetry(reclaimPath, reclaimLabel) === 'busy') {
       return false;
     }
   }
 
-  return tryCreateExclusiveLockFile(reclaimPath, pid, 'owner.lock.reclaim', true) === 'acquired';
+  return tryCreateExclusiveLockFile(reclaimPath, pid, reclaimLabel, true) === 'acquired';
 }
 
 /**
- * Atomically acquires `<dir>/owner.lock` for `pid`, reclaiming stale dead-PID locks
- * behind an exclusive `<dir>/owner.lock.reclaim` guard with Windows NTFS retry handling.
+ * Atomically acquires `lockPath` for `pid`, reclaiming stale dead-PID locks
+ * behind an exclusive `<lockPath>.reclaim` guard with Windows NTFS retry handling.
  */
-export function acquireExclusiveOwnerLock(dir: string, pid: number = process.pid): boolean {
-  const lockPath = join(dir, 'owner.lock');
-  const firstAttempt = tryCreateExclusiveLockFile(lockPath, pid, 'owner.lock', true);
+export function acquireExclusiveLockFile(
+  lockPath: string,
+  pid: number = process.pid,
+  label: string = basename(lockPath),
+): boolean {
+  assertSafePathNoSymlinks(lockPath, label);
+  const firstAttempt = tryCreateExclusiveLockFile(lockPath, pid, label, true);
   if (firstAttempt === 'acquired') {
     return true;
   }
-  if (firstAttempt === 'busy' || !isStaleDeadExternalLock(lockPath)) {
+  if (firstAttempt === 'busy' || !isStaleDeadExternalLock(lockPath, label)) {
     return false;
   }
 
-  const reclaimPath = join(dir, 'owner.lock.reclaim');
-  if (!acquireReclaimGuard(reclaimPath, pid)) {
+  const reclaimPath = `${lockPath}.reclaim`;
+  const reclaimLabel = `${label}.reclaim`;
+  if (!acquireReclaimGuard(reclaimPath, pid, reclaimLabel)) {
     return false;
   }
 
   try {
     for (let attempt = 1; attempt <= RECLAIM_MAX_ATTEMPTS; attempt++) {
-      if (!isStaleDeadExternalLock(lockPath)) {
+      if (!isStaleDeadExternalLock(lockPath, label)) {
         return false;
       }
 
-      const stBeforeUnlink = assertLockNotSymlinkOrDir(lockPath, 'owner.lock');
+      const stBeforeUnlink = assertLockNotSymlinkOrDir(lockPath, label);
       if (stBeforeUnlink !== undefined) {
-        if (unlinkWithWindowsRetry(lockPath, 'owner.lock') === 'busy') {
+        if (unlinkWithWindowsRetry(lockPath, label) === 'busy') {
           if (attempt < RECLAIM_MAX_ATTEMPTS) {
             sleepSyncMs(RECLAIM_RETRY_DELAY_MS);
             continue;
@@ -513,11 +509,11 @@ export function acquireExclusiveOwnerLock(dir: string, pid: number = process.pid
         }
       }
 
-      const createResult = tryCreateExclusiveLockFile(lockPath, pid, 'owner.lock', true);
+      const createResult = tryCreateExclusiveLockFile(lockPath, pid, label, true);
       if (createResult === 'acquired') {
         return true;
       }
-      if (createResult === 'exists' && !isStaleDeadExternalLock(lockPath)) {
+      if (createResult === 'exists' && !isStaleDeadExternalLock(lockPath, label)) {
         return false;
       }
       if (attempt < RECLAIM_MAX_ATTEMPTS) {
@@ -526,8 +522,16 @@ export function acquireExclusiveOwnerLock(dir: string, pid: number = process.pid
     }
     return false;
   } finally {
-    safeUnlinkRegularFile(reclaimPath);
+    safeUnlinkRegularFile(reclaimPath, reclaimLabel);
   }
+}
+
+/**
+ * Atomically acquires `<dir>/owner.lock` for `pid`, reclaiming stale dead-PID locks
+ * behind an exclusive `<dir>/owner.lock.reclaim` guard with Windows NTFS retry handling.
+ */
+export function acquireExclusiveOwnerLock(dir: string, pid: number = process.pid): boolean {
+  return acquireExclusiveLockFile(join(dir, 'owner.lock'), pid, 'owner.lock');
 }
 
 function ensureHomeWithAntigravity(dirPath: string, label: string): void {
@@ -539,73 +543,6 @@ function ensureHomeWithAntigravity(dirPath: string, label: string): void {
   assertSafeExistingOrMissingDir(antigravityDir, `${label} antigravity directory`);
   mkdirSync(antigravityDir, { recursive: true, mode: 0o700 });
   assertSafeExistingDir(antigravityDir, `${label} antigravity directory`);
-}
-
-function acquireOwnerLockOrFallback(params: {
-  resolvedHome: string;
-  explicitIsolatedHome: boolean;
-  realTmpRoot: string;
-}): {
-  geminiDir: string;
-  ownsGeminiDir: boolean;
-  persistentHomeDir: string | undefined;
-  ownedLockPath: string | undefined;
-} {
-  const { resolvedHome, explicitIsolatedHome, realTmpRoot } = params;
-
-  ensureHomeWithAntigravity(resolvedHome, 'isolatedHome');
-
-  if (acquireExclusiveOwnerLock(resolvedHome, process.pid)) {
-    return {
-      geminiDir: resolvedHome,
-      ownsGeminiDir: false,
-      persistentHomeDir: resolvedHome,
-      ownedLockPath: join(resolvedHome, 'owner.lock'),
-    };
-  }
-
-  if (explicitIsolatedHome) {
-    throw new LgsvrError(
-      'failed_precondition',
-      `Explicit isolatedHome is already locked by another active runtime: ${resolvedHome}`,
-      { retryable: false },
-    );
-  }
-
-  const slotsDir = join(resolvedHome, 'slots');
-  assertSafeExistingOrMissingDir(slotsDir, 'slots directory');
-  mkdirSync(slotsDir, { recursive: true, mode: 0o700 });
-  assertSafeExistingDir(slotsDir, 'slots directory');
-
-  for (let slotIndex = 1; slotIndex <= MAX_PERSISTENT_SLOTS; slotIndex++) {
-    const slotDir = join(slotsDir, `slot-${slotIndex}`);
-    ensureHomeWithAntigravity(slotDir, `slot-${slotIndex}`);
-    if (acquireExclusiveOwnerLock(slotDir, process.pid)) {
-      return {
-        geminiDir: slotDir,
-        ownsGeminiDir: false,
-        persistentHomeDir: slotDir,
-        ownedLockPath: join(slotDir, 'owner.lock'),
-      };
-    }
-  }
-
-  const ephemeralHome = mkdtempSync(join(realTmpRoot, 'agy-lgsvr-home-'));
-  if (process.platform !== 'win32') {
-    try {
-      chmodSync(ephemeralHome, 0o700);
-    } catch (err) {
-      reportError('server: set ephemeral home permissions', err);
-    }
-  }
-  mkdirSync(join(ephemeralHome, 'antigravity'), { recursive: true, mode: 0o700 });
-
-  return {
-    geminiDir: ephemeralHome,
-    ownsGeminiDir: true,
-    persistentHomeDir: undefined,
-    ownedLockPath: undefined,
-  };
 }
 
 function writePrivateJsonFileSync(filePath: string, label: string, value: unknown): void {
@@ -632,36 +569,27 @@ function prepareSpawnIsolation(params: {
   mcpUrl: string;
   mcpToken: string;
 }): SpawnIsolationSetup {
-  let realTmpRoot: string;
-  try {
-    realTmpRoot = realpathSync(tmpdir());
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    throw new LgsvrError('failed_precondition', `Failed to resolve os.tmpdir(): ${message}`, {
-      retryable: false,
-      cause: err,
-    });
-  }
-  assertSafeExistingDir(realTmpRoot, 'os.tmpdir()');
-
-  const { resolvedHome, explicitIsolatedHome } = resolveCandidateIsolatedHome(
+  const { resolvedHome } = resolveCandidateIsolatedHome(
     params.config,
     params.baseEnv,
     params.hasCustomEnv,
   );
 
-  const homeLock = acquireOwnerLockOrFallback({
-    resolvedHome,
-    explicitIsolatedHome,
-    realTmpRoot,
-  });
+  ensureHomeWithAntigravity(resolvedHome, 'isolatedHome');
 
+  if (!acquireExclusiveOwnerLock(resolvedHome, process.pid)) {
+    throw new LgsvrError(
+      'failed_precondition',
+      `isolatedHome is already locked by another active runtime: ${resolvedHome}`,
+      { retryable: false },
+    );
+  }
+
+  const ownedLockPath = join(resolvedHome, 'owner.lock');
   let perSpawnConfigDir: string | undefined;
   try {
-    if (homeLock.persistentHomeDir !== undefined) {
-      sweepOrphanedConfigDirsSync(homeLock.geminiDir);
-    }
-    perSpawnConfigDir = mkdtempSync(join(homeLock.geminiDir, 'agy-lgsvr-cfg-'));
+    sweepOrphanedConfigDirsSync(resolvedHome);
+    perSpawnConfigDir = mkdtempSync(join(resolvedHome, 'agy-lgsvr-cfg-'));
     assertSafeExistingDir(perSpawnConfigDir, 'per-spawn config directory');
     if (process.platform !== 'win32') {
       try {
@@ -691,8 +619,9 @@ function prepareSpawnIsolation(params: {
     });
 
     return {
-      rootHomeDir: resolvedHome,
-      ...homeLock,
+      geminiDir: resolvedHome,
+      persistentHomeDir: resolvedHome,
+      ownedLockPath,
       perSpawnConfigDir,
       mcpConfigPath,
     };
@@ -705,7 +634,7 @@ function prepareSpawnIsolation(params: {
         reportError('server: remove failed config directory', err);
       }
     }
-    releaseHomeSync(homeLock);
+    releaseOwnedLockSync(ownedLockPath, 'owner.lock');
     throw err;
   }
 }
@@ -732,23 +661,23 @@ function cleanupSpawnIsolationSync(setup: SpawnIsolationSetup): void {
     reportError('server: remove config directory', err);
   }
 
-  releaseHomeSync(setup);
+  releaseOwnedLockSync(setup.ownedLockPath, 'owner.lock');
 }
 
-function releaseOwnedLockSync(lockPath: string): void {
+export function releaseOwnedLockSync(lockPath: string, label: string = basename(lockPath)): void {
   try {
-    assertSafePathNoSymlinks(lockPath, 'owner lock');
+    assertSafePathNoSymlinks(lockPath, label);
     const lockSt = lstatSync(lockPath, { throwIfNoEntry: false });
     if (lockSt !== undefined && !lockSt.isSymbolicLink() && lockSt.isFile()) {
-      if (unlinkWithWindowsRetry(lockPath, 'owner.lock') === 'busy') {
+      if (unlinkWithWindowsRetry(lockPath, label) === 'busy') {
         reportError(
-          'server: release owner lock',
-          new Error(`owner.lock remained busy after retries at ${lockPath}`),
+          `server: release ${label}`,
+          new Error(`${label} remained busy after retries at ${lockPath}`),
         );
       }
     }
   } catch (err) {
-    reportError('server: release owner lock', err);
+    reportError(`server: release ${label}`, err);
   }
 }
 
@@ -787,398 +716,8 @@ function sweepOrphanedConfigDirsSync(dir: string): void {
   }
 }
 
-function releaseHomeSync(setup: ReturnType<typeof acquireOwnerLockOrFallback>): void {
-  if (setup.ownedLockPath !== undefined) {
-    releaseOwnedLockSync(setup.ownedLockPath);
-  }
-
-  if (setup.ownsGeminiDir) {
-    try {
-      assertSafePathNoSymlinks(setup.geminiDir, 'ephemeral home');
-      const homeSt = lstatSync(setup.geminiDir, { throwIfNoEntry: false });
-      if (homeSt !== undefined && !homeSt.isSymbolicLink()) {
-        rmSync(setup.geminiDir, { recursive: true, force: true });
-      }
-    } catch (err) {
-      reportError('server: remove ephemeral home', err);
-    }
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Cross-Slot Discovery, Transient Locking & Two-Phase Trajectory Commit (§3.2)
-// ---------------------------------------------------------------------------
-
-function samePath(a: string, b: string): boolean {
-  const resolvedA = resolve(a);
-  const resolvedB = resolve(b);
-  return process.platform === 'win32'
-    ? resolvedA.toLowerCase() === resolvedB.toLowerCase()
-    : resolvedA === resolvedB;
-}
-
-function assertOptionalRegularFile(
-  filePath: string,
-  label: string,
-): ReturnType<typeof lstatSync> {
-  const st = lstatSync(filePath, { throwIfNoEntry: false });
-  if (st === undefined) {
-    return undefined;
-  }
-  if (st.isSymbolicLink()) {
-    throw new LgsvrError('failed_precondition', `Refusing symlink for ${label}: ${filePath}`, {
-      retryable: false,
-    });
-  }
-  if (!st.isFile()) {
-    throw new LgsvrError(
-      'failed_precondition',
-      `Expected regular file for ${label}: ${filePath}`,
-      { retryable: false },
-    );
-  }
-  return st;
-}
-
-function copyFileExclusiveAndFsyncSync(srcPath: string, dstTmpPath: string, label: string): void {
-  let srcFd: number | undefined;
-  let dstFd: number | undefined;
-  try {
-    srcFd = openSync(srcPath, constants.O_RDONLY);
-    dstFd = openSync(dstTmpPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
-    const buf = Buffer.allocUnsafe(MIGRATE_CHUNK_BYTES);
-    while (true) {
-      const bytesRead = readSync(srcFd, buf, 0, buf.length, null);
-      if (bytesRead === 0) {
-        break;
-      }
-      let offset = 0;
-      while (offset < bytesRead) {
-        const written = writeSync(dstFd, buf, offset, bytesRead - offset);
-        if (written <= 0) {
-          throw new LgsvrError(
-            'failed_precondition',
-            `Short write while staging ${label}: ${dstTmpPath}`,
-            { retryable: false },
-          );
-        }
-        offset += written;
-      }
-    }
-    fsyncSync(dstFd);
-  } catch (err) {
-    if (err instanceof LgsvrError) {
-      throw err;
-    }
-    const message = err instanceof Error ? err.message : String(err);
-    throw new LgsvrError(
-      'failed_precondition',
-      `Failed to stage ${label} at ${dstTmpPath}: ${message}`,
-      { retryable: false, cause: err },
-    );
-  } finally {
-    if (dstFd !== undefined) {
-      try {
-        closeSync(dstFd);
-      } catch (err) {
-        reportError('server: close staged file', err);
-      }
-    }
-    if (srcFd !== undefined) {
-      try {
-        closeSync(srcFd);
-      } catch (err) {
-        reportError('server: close source file', err);
-      }
-    }
-  }
-
-  if (process.platform !== 'win32') {
-    try {
-      chmodSync(dstTmpPath, 0o600);
-    } catch (err) {
-      reportError('server: set staged file permissions', err);
-    }
-  }
-}
-
-function renameWithWindowsRetry(
-  srcPath: string,
-  dstPath: string,
-  label: string,
-  renameFn: typeof renameSync = renameSync,
-): void {
-  for (let attempt = 0; attempt <= RECLAIM_MAX_ATTEMPTS; attempt++) {
-    try {
-      assertSafePathNoSymlinks(dstPath, label);
-      renameFn(srcPath, dstPath);
-      return;
-    } catch (err) {
-      if (isWindowsTransientFsError(err) && attempt < RECLAIM_MAX_ATTEMPTS) {
-        sleepSyncMs(RECLAIM_RETRY_DELAY_MS);
-        continue;
-      }
-      const message = err instanceof Error ? err.message : String(err);
-      throw new LgsvrError(
-        'failed_precondition',
-        `Failed to rename ${label} to ${dstPath}: ${message}`,
-        { retryable: false, cause: err },
-      );
-    }
-  }
-}
-
 export function isSafeCascadeId(cascadeId: string): boolean {
   return typeof cascadeId === 'string' && SAFE_CASCADE_ID_RE.test(cascadeId);
-}
-
-export function enumerateSiblingSlotDirs(rootHomeDir: string, currentSlotDir: string): string[] {
-  const root = resolve(rootHomeDir);
-  const current = resolve(currentSlotDir);
-  assertSafeExistingOrMissingDir(root, 'root isolatedHome');
-  const rootSt = lstatSync(root, { throwIfNoEntry: false });
-  if (rootSt === undefined) {
-    return [];
-  }
-
-  const candidates: string[] = [root];
-  const slotsDir = join(root, 'slots');
-  const slotsSt = lstatSync(slotsDir, { throwIfNoEntry: false });
-  if (slotsSt !== undefined) {
-    if (slotsSt.isSymbolicLink() || !slotsSt.isDirectory()) {
-      reportError(
-        'server: enumerate sibling slots',
-        new LgsvrError(
-          'failed_precondition',
-          `Skipping unsafe slots directory: ${slotsDir}`,
-          { retryable: false },
-        ),
-      );
-    } else {
-      for (let slotIndex = 1; slotIndex <= MAX_PERSISTENT_SLOTS; slotIndex++) {
-        candidates.push(join(slotsDir, `slot-${slotIndex}`));
-      }
-    }
-  }
-
-  const result: string[] = [];
-  for (const candidate of candidates) {
-    if (samePath(candidate, current)) {
-      continue;
-    }
-    const st = lstatSync(candidate, { throwIfNoEntry: false });
-    if (st !== undefined && !st.isSymbolicLink() && st.isDirectory()) {
-      result.push(candidate);
-    }
-  }
-  return result;
-}
-
-export function withIdleSlotLock<T>(
-  slotDir: string,
-  fn: () => T,
-): { acquired: true; value: T } | { acquired: false } {
-  const resolvedSlotDir = resolve(slotDir);
-  assertSafeExistingDir(resolvedSlotDir, 'sibling slot');
-  if (!acquireExclusiveOwnerLock(resolvedSlotDir, process.pid)) {
-    return { acquired: false };
-  }
-  const lockPath = join(resolvedSlotDir, 'owner.lock');
-  try {
-    return { acquired: true, value: fn() };
-  } finally {
-    releaseOwnedLockSync(lockPath);
-  }
-}
-
-export type MigrateTrajectoryResult = 'migrated' | 'not_found' | 'target_exists';
-
-export function stageAndCommitTrajectoryDb(params: {
-  sourceSlotDir: string;
-  targetHomeDir: string;
-  cascadeId: string;
-  overwriteExistingTarget?: boolean;
-  /** @internal Optional rename override for offline unit testing. */
-  renameImpl?: typeof renameSync;
-  /** @internal Optional unlink override for offline unit testing. */
-  unlinkImpl?: typeof unlinkSync;
-}): MigrateTrajectoryResult {
-  if (!isSafeCascadeId(params.cascadeId)) {
-    throw new LgsvrError('invalid_argument', 'Invalid cascadeId for trajectory migration', {
-      retryable: false,
-    });
-  }
-
-  const sourceSlotDir = resolve(params.sourceSlotDir);
-  const targetHomeDir = resolve(params.targetHomeDir);
-  if (samePath(sourceSlotDir, targetHomeDir)) {
-    return 'target_exists';
-  }
-
-  assertSafeExistingOrMissingDir(sourceSlotDir, 'source slot directory');
-  const sourceAgyDir = join(sourceSlotDir, 'antigravity');
-  assertSafeExistingOrMissingDir(sourceAgyDir, 'source antigravity directory');
-  const sourceConvDir = join(sourceAgyDir, 'conversations');
-  assertSafeExistingOrMissingDir(sourceConvDir, 'source conversations directory');
-
-  assertSafeExistingOrMissingDir(targetHomeDir, 'target home directory');
-  const targetAgyDir = join(targetHomeDir, 'antigravity');
-  assertSafeExistingOrMissingDir(targetAgyDir, 'target antigravity directory');
-  const targetConvDir = join(targetAgyDir, 'conversations');
-  assertSafeExistingOrMissingDir(targetConvDir, 'target conversations directory');
-
-  if (lstatSync(sourceConvDir, { throwIfNoEntry: false }) === undefined) {
-    return 'not_found';
-  }
-
-  const srcDb = join(sourceConvDir, `${params.cascadeId}.db`);
-  const srcWal = join(sourceConvDir, `${params.cascadeId}.db-wal`);
-  const dstDb = join(targetConvDir, `${params.cascadeId}.db`);
-  const dstWal = join(targetConvDir, `${params.cascadeId}.db-wal`);
-  const dstShm = join(targetConvDir, `${params.cascadeId}.db-shm`);
-
-  const srcDbSt = assertOptionalRegularFile(srcDb, 'source trajectory .db');
-  if (srcDbSt === undefined) {
-    return 'not_found';
-  }
-  const srcWalSt = assertOptionalRegularFile(srcWal, 'source trajectory .db-wal');
-
-  const dstDbSt = assertOptionalRegularFile(dstDb, 'target trajectory .db');
-  if (dstDbSt !== undefined && params.overwriteExistingTarget !== true) {
-    return 'target_exists';
-  }
-  assertOptionalRegularFile(dstWal, 'target trajectory .db-wal');
-  assertOptionalRegularFile(dstShm, 'target trajectory .db-shm');
-
-  mkdirSync(targetConvDir, { recursive: true, mode: 0o700 });
-  assertSafeExistingDir(targetConvDir, 'target conversations directory');
-
-  const renameFn = params.renameImpl ?? renameSync;
-  const unlinkFn = params.unlinkImpl ?? unlinkSync;
-
-  let tmpWal: string | undefined;
-  let tmpDb: string | undefined;
-  let walCommitted = false;
-
-  try {
-    if (srcWalSt !== undefined) {
-      tmpWal = join(targetConvDir, `${params.cascadeId}.db-wal.${process.pid}.${++migrateSeq}.tmp`);
-      copyFileExclusiveAndFsyncSync(srcWal, tmpWal, 'staged trajectory .db-wal');
-    }
-    tmpDb = join(targetConvDir, `${params.cascadeId}.db.${process.pid}.${++migrateSeq}.tmp`);
-    copyFileExclusiveAndFsyncSync(srcDb, tmpDb, 'staged trajectory .db');
-
-    const dstDbRecheck = assertOptionalRegularFile(dstDb, 'target trajectory .db');
-    if (dstDbRecheck !== undefined && params.overwriteExistingTarget !== true) {
-      return 'target_exists';
-    }
-
-    if (tmpWal === undefined) {
-      const orphanWalSt = assertOptionalRegularFile(dstWal, 'target orphan .db-wal');
-      if (orphanWalSt !== undefined) {
-        if (unlinkWithWindowsRetry(dstWal, 'target orphan .db-wal', unlinkFn) === 'busy') {
-          throw new LgsvrError(
-            'failed_precondition',
-            `Target orphan .db-wal remained busy: ${dstWal}`,
-            { retryable: false },
-          );
-        }
-      }
-    }
-
-    const dstShmSt = assertOptionalRegularFile(dstShm, 'target .db-shm');
-    if (dstShmSt !== undefined) {
-      if (unlinkWithWindowsRetry(dstShm, 'target .db-shm', unlinkFn) === 'busy') {
-        throw new LgsvrError(
-          'failed_precondition',
-          `Target .db-shm remained busy: ${dstShm}`,
-          { retryable: false },
-        );
-      }
-    }
-
-    if (tmpWal !== undefined) {
-      renameWithWindowsRetry(tmpWal, dstWal, 'target trajectory .db-wal', renameFn);
-      tmpWal = undefined;
-      walCommitted = true;
-    }
-
-    try {
-      renameWithWindowsRetry(tmpDb, dstDb, 'target trajectory .db', renameFn);
-      tmpDb = undefined;
-    } catch (err) {
-      if (walCommitted) {
-        try {
-          const st = lstatSync(dstWal, { throwIfNoEntry: false });
-          if (st !== undefined && !st.isSymbolicLink() && st.isFile()) {
-            unlinkWithWindowsRetry(dstWal, 'rollback target .db-wal', unlinkFn);
-          }
-        } catch (rollbackErr) {
-          reportError('server: rollback target .db-wal', rollbackErr);
-        }
-      }
-      throw err;
-    }
-
-    return 'migrated';
-  } finally {
-    if (tmpWal !== undefined) {
-      try {
-        const st = lstatSync(tmpWal, { throwIfNoEntry: false });
-        if (st !== undefined && !st.isSymbolicLink() && st.isFile()) {
-          unlinkWithWindowsRetry(tmpWal, 'staged trajectory .db-wal', unlinkFn);
-        }
-      } catch (cleanupErr) {
-        reportError('server: clean up staged .db-wal', cleanupErr);
-      }
-    }
-    if (tmpDb !== undefined) {
-      try {
-        const st = lstatSync(tmpDb, { throwIfNoEntry: false });
-        if (st !== undefined && !st.isSymbolicLink() && st.isFile()) {
-          unlinkWithWindowsRetry(tmpDb, 'staged trajectory .db', unlinkFn);
-        }
-      } catch (cleanupErr) {
-        reportError('server: clean up staged .db', cleanupErr);
-      }
-    }
-  }
-}
-
-export function removeTrajectoryDb(sourceSlotDir: string, cascadeId: string): void {
-  if (!isSafeCascadeId(cascadeId)) {
-    throw new LgsvrError('invalid_argument', 'Invalid cascadeId for trajectory removal', {
-      retryable: false,
-    });
-  }
-
-  const resolvedSlotDir = resolve(sourceSlotDir);
-  assertSafeExistingOrMissingDir(resolvedSlotDir, 'source slot directory');
-  const agyDir = join(resolvedSlotDir, 'antigravity');
-  assertSafeExistingOrMissingDir(agyDir, 'source antigravity directory');
-  const convDir = join(agyDir, 'conversations');
-  assertSafeExistingOrMissingDir(convDir, 'source conversations directory');
-
-  if (lstatSync(convDir, { throwIfNoEntry: false }) === undefined) {
-    return;
-  }
-
-  for (const suffix of ['.db', '.db-wal', '.db-shm'] as const) {
-    const filePath = join(convDir, `${cascadeId}${suffix}`);
-    try {
-      const st = lstatSync(filePath, { throwIfNoEntry: false });
-      if (st !== undefined && !st.isSymbolicLink() && st.isFile()) {
-        if (unlinkWithWindowsRetry(filePath, `source trajectory ${suffix}`) === 'busy') {
-          reportError(
-            'server: remove trajectory file',
-            new Error(`Trajectory file remained busy at ${filePath}`),
-          );
-        }
-      }
-    } catch (err) {
-      reportError('server: remove trajectory file', err);
-    }
-  }
 }
 
 /**
@@ -1461,6 +1000,74 @@ async function terminateProcessTree(child: ChildProcess, shutdownTimeoutMs: numb
     }
   }
   await waitForChildExit(child, 500);
+}
+
+async function waitForPidExit(pid: number, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  while (isPidAliveSync(pid)) {
+    if (Date.now() >= deadline) {
+      return !isPidAliveSync(pid);
+    }
+    await new Promise<void>((resolveDelay) => {
+      const timer = setTimeout(resolveDelay, 25);
+      timer.unref();
+    });
+  }
+  return true;
+}
+
+/**
+ * Terminates an external process tree by PID (`taskkill /T /F /PID` on Windows,
+ * process-group `SIGTERM` -> `SIGKILL` on POSIX).
+ */
+export async function terminatePidTree(
+  pid: number,
+  timeoutMs: number = DEFAULT_SHUTDOWN_TIMEOUT_MS,
+): Promise<void> {
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid || !isPidAliveSync(pid)) {
+    return;
+  }
+
+  if (process.platform === 'win32') {
+    await runForceTaskkill(pid, timeoutMs);
+    if (await waitForPidExit(pid, timeoutMs)) {
+      return;
+    }
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch (err) {
+      reportKillError('server: force stop pid', err);
+    }
+    await waitForPidExit(pid, 500);
+    return;
+  }
+
+  try {
+    process.kill(-pid, 'SIGTERM');
+  } catch (err) {
+    reportKillError('server: terminate pid group', err);
+    try {
+      process.kill(pid, 'SIGTERM');
+    } catch (err) {
+      reportKillError('server: terminate pid', err);
+    }
+  }
+
+  if (await waitForPidExit(pid, timeoutMs)) {
+    return;
+  }
+
+  try {
+    process.kill(-pid, 'SIGKILL');
+  } catch (err) {
+    reportKillError('server: kill pid group', err);
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch (err) {
+      reportKillError('server: kill pid', err);
+    }
+  }
+  await waitForPidExit(pid, 500);
 }
 
 function sleepInterruptible(ms: number, signal: AbortSignal): Promise<void> {
@@ -1759,7 +1366,7 @@ async function launchSingleAttempt(params: {
 /**
  * Starts an isolated `language_server.exe` process with fail-closed 21-mod doorstop
  * verification, private per-spawn `--config_dir` (`mcp_config.json`, `config.json`), `<isolatedHome>/owner.lock`
- * durable home locking (with stale dead-PID reclamation and ephemeral contention fallback),
+ * single-home locking (reclaiming dead PIDs and failing closed on live contention),
  * up to 4 launch attempts (`1 + 3` retries), `GetAuthStatus` readiness polling, post-launch
  * `doorstop.log` verification, and a synchronous `process.once('exit')` cleanup safety net.
  */
@@ -1947,10 +1554,7 @@ export async function startLanguageServer(
   return {
     baseUrl,
     csrfToken,
-    rootHomeDir: isolation.rootHomeDir,
-    ...(isolation.persistentHomeDir !== undefined
-      ? { persistentHomeDir: isolation.persistentHomeDir }
-      : {}),
+    persistentHomeDir: isolation.persistentHomeDir,
     onExit(cb: ServerExitCallback): void {
       if (disposing) {
         return;

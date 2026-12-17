@@ -13,6 +13,7 @@ import {
   MODEL_CATALOG_DISK_VERSION,
   ModelCatalogCache,
   fetchModelCatalog,
+  findCatalogModel,
   formatQuotaReport,
   formatQuotaStatusPill,
   formatQuotaSummary,
@@ -531,13 +532,19 @@ describe('Effort family grouping & ModelCatalogCache.findModel', () => {
     assert.equal(models[3]?.id, 'fast-lite-high');
     assert.equal(models[3]?.supportsThinking, false);
 
-    // 4. findModel resolves logical ID, raw suffixed ID, default modelEnum, and non-default effort enum
-    assert.equal(cache.findModel('claude-opus-5-5'), opus);
-    assert.equal(cache.findModel('claude-opus-5-5-low'), opus);
-    assert.equal(cache.findModel('claude-opus-5-5-medium'), opus);
-    assert.equal(cache.findModel('MODEL_OPUS_HIGH'), opus);
-    assert.equal(cache.findModel('MODEL_OPUS_LOW'), opus);
-    assert.equal(cache.findModel('MODEL_OPUS_MED'), opus);
+    // 4. findCatalogModel and cache.findModel resolve logical ID, raw suffixed ID, default modelEnum, and non-default effort enum
+    for (const key of [
+      'claude-opus-5-5',
+      'claude-opus-5-5-low',
+      'claude-opus-5-5-medium',
+      'MODEL_OPUS_HIGH',
+      'MODEL_OPUS_LOW',
+      'MODEL_OPUS_MED',
+    ]) {
+      assert.equal(findCatalogModel(models, key), opus);
+      assert.equal(cache.findModel(key), opus);
+    }
+    assert.equal(findCatalogModel(models, 'nonexistent-model'), undefined);
   });
 
   it('applies thinkingLevel > ID suffix precedence, keeps first-seen on duplicate tier collision, and selects defaultEffort fallback', async () => {
@@ -964,7 +971,7 @@ describe('fake-lgsvr binary wire contract alignment (pagination, revert, fork, s
       });
       fake1.enqueueScenarioForCascade(cB, {
         delayMs: 5,
-        toolBatches: [[{ id: 'call-b', name: 'call_tool', args: { name: 'tool_v2', arguments: { who: 'B' } } }]],
+        toolBatches: [[{ id: 'call-b', name: 'tool_v2', args: { who: 'B' } }]],
         postToolText: ['done-B'],
       });
 

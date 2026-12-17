@@ -1536,9 +1536,6 @@ export async function createFakeLgsvr(options = {}) {
     return {
       baseUrl,
       csrfToken,
-      ...(handleOptions.rootHomeDir !== undefined
-        ? { rootHomeDir: handleOptions.rootHomeDir }
-        : {}),
       ...(handleOptions.persistentHomeDir !== undefined
         ? { persistentHomeDir: handleOptions.persistentHomeDir }
         : {}),

@@ -41,6 +41,7 @@ describe('L0 types & shared helpers', () => {
     assert.ok(REQUIRED_MOD_NAMES.includes('no-sonar-monitoring'));
     assert.ok(REQUIRED_MOD_NAMES.includes('parallel-mcp-tools'));
     assert.deepEqual([...REQUIRED_MOD_NAMES], [...REQUIRED_MOD_NAMES].sort());
+    assert.equal(DEFAULT_CONFIG.maxLiveSessions, 64);
     assert.equal(DEFAULT_CONFIG.maxParallelTools, 16);
     assert.equal(DEFAULT_CONFIG.longDecodeContinuations, 3);
     assert.equal(DEFAULT_CONFIG.turnInactivityTimeoutMs, 300_000);
@@ -108,19 +109,35 @@ describe('L0 types & shared helpers', () => {
     assert.equal(getEnvCaseInsensitive(env, 'MISSING_KEY'), undefined);
   });
 
-  it('resolves config and clamps maxParallelTools, longDecodeContinuations, and turnInactivityTimeoutMs', () => {
+  it('resolves config and clamps maxLiveSessions, maxParallelTools, longDecodeContinuations, and turnInactivityTimeoutMs', () => {
     assert.equal(resolveConfig(), DEFAULT_CONFIG);
 
     const custom = resolveConfig({
       startupTimeoutMs: 25_000,
+      maxLiveSessions: 128,
       maxParallelTools: 32,
       longDecodeContinuations: 5,
       turnInactivityTimeoutMs: 60_000,
     });
     assert.equal(custom.startupTimeoutMs, 25_000);
+    assert.equal(custom.maxLiveSessions, 128);
     assert.equal(custom.maxParallelTools, 32);
     assert.equal(custom.longDecodeContinuations, 5);
     assert.equal(custom.turnInactivityTimeoutMs, 60_000);
+
+    // maxLiveSessions clamping bounds (1..256) and integer truncation
+    assert.equal(resolveConfig({ maxLiveSessions: undefined }).maxLiveSessions, 64);
+    assert.equal(resolveConfig({ maxLiveSessions: -5 }).maxLiveSessions, 1);
+    assert.equal(resolveConfig({ maxLiveSessions: 0 }).maxLiveSessions, 1);
+    assert.equal(resolveConfig({ maxLiveSessions: 1 }).maxLiveSessions, 1);
+    assert.equal(resolveConfig({ maxLiveSessions: 32.9 }).maxLiveSessions, 32);
+    assert.equal(resolveConfig({ maxLiveSessions: 256 }).maxLiveSessions, 256);
+    assert.equal(resolveConfig({ maxLiveSessions: 999 }).maxLiveSessions, 256);
+    assert.equal(resolveConfig({ maxLiveSessions: Number.NaN }).maxLiveSessions, 64);
+    assert.equal(
+      resolveConfig({ maxLiveSessions: Number.POSITIVE_INFINITY }).maxLiveSessions,
+      64,
+    );
 
     // maxParallelTools clamping bounds (1..64) and integer truncation
     assert.equal(normalizeMaxParallelTools(undefined), 16);
@@ -159,13 +176,40 @@ describe('L0 types & shared helpers', () => {
     );
   });
 
-  it('exposes optional readonly rootHomeDir on ServerHandle without adding geminiDir', () => {
+  it('retains persistentHomeDir on ServerHandle and omits rootHomeDir and geminiDir', () => {
     const source = readFileSync(new URL('../src/types.ts', import.meta.url), 'utf8');
-    const match = source.match(/export interface ServerHandle \{[\s\S]*?\n\}/);
+    const match = source.match(/export interface ServerHandle \{[\s\S]*?\r?\n\}/);
     assert.ok(match, 'ServerHandle interface must exist in src/types.ts');
-    assert.match(match[0], /\breadonly rootHomeDir\?:\s*string;/);
     assert.match(match[0], /\breadonly persistentHomeDir\?:\s*string;/);
+    assert.doesNotMatch(match[0], /\brootHomeDir\b/);
     assert.doesNotMatch(match[0], /\bgeminiDir\b/);
+  });
+
+  it('replaces dynamic-tool fields with toolsetDigest and defines shared L0 runtime/daemon contracts with zero imports', () => {
+    const source = readFileSync(new URL('../src/types.ts', import.meta.url), 'utf8');
+    assert.doesNotMatch(source, /^\s*import\b/m);
+
+    const anchorMatch = source.match(/export interface TurnAnchor \{[\s\S]*?\r?\n\}/);
+    assert.ok(anchorMatch, 'TurnAnchor interface must exist in src/types.ts');
+    assert.doesNotMatch(anchorMatch[0], /\bknownTools\b/);
+    assert.doesNotMatch(anchorMatch[0], /\broutedViaCallTool\b/);
+
+    const sessionMatch = source.match(/export interface CascadeSession \{[\s\S]*?\r?\n\}/);
+    assert.ok(sessionMatch, 'CascadeSession interface must exist in src/types.ts');
+    assert.match(sessionMatch[0], /\btoolsetDigest:\s*string;/);
+    assert.doesNotMatch(sessionMatch[0], /\badvertisedToolDigests\b/);
+    assert.doesNotMatch(sessionMatch[0], /\badvertisedToolSchemaDigests\b/);
+    assert.doesNotMatch(sessionMatch[0], /\bknownTools\b/);
+    assert.doesNotMatch(sessionMatch[0], /\broutedViaCallTool\b/);
+
+    assert.match(source, /export type QuotaDisplayMode = 'remaining' \| 'used';/);
+    assert.match(source, /export interface QuotaStatusPill \{/);
+    assert.match(source, /export interface RuntimeQuotaResult \{/);
+    assert.match(source, /export interface RuntimeSessionStatus \{/);
+    assert.match(source, /export interface RuntimeStatus \{[\s\S]*?\breadonly daemon\?:\s*\{/);
+    assert.match(source, /export interface SerializedLgsvrError \{/);
+    assert.match(source, /export interface DaemonDiscoveryRecord \{/);
+    assert.match(source, /export interface RuntimeLike \{[\s\S]*?\brefreshStatus\?\(\):\s*Promise<RuntimeStatus>;/);
   });
 
   it('requires usage: TurnUsage on TurnEvent tool_use variant', () => {

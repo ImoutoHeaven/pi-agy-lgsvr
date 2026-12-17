@@ -25,11 +25,14 @@ import {
 import type {
   CatalogModel,
   ModelQuotaInfo,
+  QuotaDisplayMode,
+  QuotaStatusPill,
   ThinkingLevelName,
   WireAvailableModel,
 } from './types.ts';
 
 export { DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS };
+export type { QuotaDisplayMode, QuotaStatusPill };
 
 export const MODEL_CATALOG_DISK_VERSION = 1;
 export const MAX_MODEL_CATALOG_DISK_BYTES = 2 * 1024 * 1024; // 2 MiB
@@ -42,8 +45,6 @@ export interface PersistedModelCatalog {
 }
 
 const MIN_VALID_CONTEXT_WINDOW = 1_024;
-
-export type QuotaDisplayMode = 'remaining' | 'used';
 
 export type CatalogClient = Pick<ConnectClient, 'getAvailableModels'>;
 
@@ -437,7 +438,7 @@ export function formatRelativeReset(resetTimeIso: string, nowMs = Date.now()): s
 export function formatQuotaStatusPill(
   model: CatalogModel | undefined,
   mode: QuotaDisplayMode = 'remaining',
-): { text: string; level: 'normal' | 'warning' | 'error'; remainingPct: number } | null {
+): QuotaStatusPill | null {
   if (!model?.quota || !Number.isFinite(model.quota.remainingFraction)) {
     return null;
   }
@@ -717,6 +718,22 @@ export function parsePersistedModelCatalog(rawText: string): CatalogModel[] | nu
   return models;
 }
 
+/**
+ * Pure 4-way catalog lookup matching logical `id`, `rawVariantsById`, `modelEnum`,
+ * and `effortVariants` values.
+ */
+export function findCatalogModel(
+  models: readonly CatalogModel[],
+  modelId: string,
+): CatalogModel | undefined {
+  return (
+    models.find((m) => m.id === modelId) ??
+    models.find((m) => m.rawVariantsById?.[modelId] !== undefined) ??
+    models.find((m) => m.modelEnum === modelId) ??
+    models.find((m) => Object.values(m.effortVariants ?? {}).includes(modelId))
+  );
+}
+
 export interface ModelCatalogCacheOptions {
   ttlMs?: number;
   now?: () => number;
@@ -783,11 +800,6 @@ export class ModelCatalogCache {
     if (this.#models === null) {
       return undefined;
     }
-    return (
-      this.#models.find((m) => m.id === idOrEnum) ??
-      this.#models.find((m) => m.rawVariantsById?.[idOrEnum] !== undefined) ??
-      this.#models.find((m) => m.modelEnum === idOrEnum) ??
-      this.#models.find((m) => Object.values(m.effortVariants ?? {}).includes(idOrEnum))
-    );
+    return findCatalogModel(this.#models, idOrEnum);
   }
 }
