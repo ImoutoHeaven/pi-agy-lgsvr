@@ -129,7 +129,6 @@ function sleepAsync(ms: number, signal?: AbortSignal): Promise<void> {
       signal?.removeEventListener('abort', onAbort);
       resolveSleep();
     }, ms);
-    timer.unref();
     signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
@@ -1003,13 +1002,11 @@ export async function startDaemonServer(
         resolveWait();
       };
       const timer = setTimeout(done, graceMs);
-      timer.unref();
       const poller = setInterval(() => {
         if (isQuiescent()) {
           done();
         }
       }, 50);
-      poller.unref();
       drainWaiters.add(done);
       if (isQuiescent()) {
         done();

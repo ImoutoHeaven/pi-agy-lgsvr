@@ -1009,8 +1009,7 @@ async function waitForPidExit(pid: number, timeoutMs: number): Promise<boolean> 
       return !isPidAliveSync(pid);
     }
     await new Promise<void>((resolveDelay) => {
-      const timer = setTimeout(resolveDelay, 25);
-      timer.unref();
+      setTimeout(resolveDelay, 25);
     });
   }
   return true;

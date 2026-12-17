@@ -162,8 +162,7 @@ function rawHttpRequest({ port, token, method, path, body, headers = {} }) {
 
 function sleep(ms) {
   return new Promise((r) => {
-    const t = setTimeout(r, ms);
-    t.unref();
+    setTimeout(r, ms);
   });
 }
 
