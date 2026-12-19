@@ -5,9 +5,9 @@
     {
       "symbol": "google3/third_party/oneharness/internal/core/core.(*Machine).completeModelError",
       "match_mode": "pattern",
-      "pattern": "4c 8b 2f 0f 1f 44 00 00 49 81 fd ff ff ff 7f 73 20 4d 8b 7c 24 20 49 83 ff 01 7e 15",
+      "pattern": "4c 8b 2f 0f 1f 80 00 00 00 00 49 81 fd ff ff ff 7f 73 20 4d 8b 7c 24 20 49 83 ff 01 7e 15",
       "patch_offset": 3,
-      "patch": "49 83 39 00 75 28 48 83 7c 24 70 00 7f 20"
+      "patch": "49 83 39 00 75 2a 90 90 90 90 90 90 90 90 90 90"
     },
     {
       "symbol": "google3/third_party/oneharness/internal/core/core.(*Machine).completeModelError",

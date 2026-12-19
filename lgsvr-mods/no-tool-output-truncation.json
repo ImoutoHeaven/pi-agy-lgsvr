@@ -3,14 +3,14 @@
   "enabled": true,
   "patches": [
     {
-      "symbol": "google3/third_party/jetski/cortex/core/tooldecorators/tooldecorators.newOutputTruncationDecorator",
+      "symbol": "google3/third_party/oneharness/internal/tooldecorators/tooldecorators.NewOutputTruncationDecorator",
       "match_mode": "pattern",
-      "pattern": "48 85 d2 74 09 48 8b 92 ?? ?? 00 00 eb 02 31 d2 48 89 54 24 ??",
+      "pattern": "48 85 d2 74 09 48 8b 92 b8 00 00 00 eb 02 31 d2",
       "patch_offset": 3,
       "patch": "eb"
     },
     {
-      "symbol": "google3/third_party/jetski/cortex/core/contrib/variants/knowledge_work/knowledgework.NewOutputTruncationDecorator",
+      "symbol": "google3/third_party/oneharness/internal/tooldecorators/tooldecorators.NewOutputTruncationDecoratorV202610",
       "match_mode": "pattern",
       "pattern": "48 85 d2 74 0b 48 8b 92 ?? ?? 00 00 66 90 eb 02",
       "patch_offset": 3,
@@ -26,14 +26,14 @@
     {
       "symbol": "google3/third_party/jetski/cortex/handlers/handlers.(*McpHandler).Handle",
       "match_mode": "pattern",
-      "pattern": "4d 85 c0 74 06 45 8b 40 ?? eb 03 45 31 c0 44 89 44 24 ??",
+      "pattern": "4d 85 c0 74 06 45 8b 40 10 eb 03 45 31 c0 4c 89 84 24 ?? ?? ?? ??",
       "patch_offset": 3,
       "patch": "eb"
     },
     {
       "symbol": "google3/third_party/oneharness/internal/tools/tools.NewProviderTool",
       "match_mode": "pattern",
-      "pattern": "74 14 8b 52 10 4c 8b a4 24 ?? ?? 00 00 4d 85 e4 89 54 24 ?? eb 14",
+      "pattern": "74 17 8b 52 10 4c 8b a4 24 ?? ?? 00 00 4d 85 e4 48 89 54 24 ?? 66 90 eb 15",
       "patch_offset": 0,
       "patch": "eb"
     }

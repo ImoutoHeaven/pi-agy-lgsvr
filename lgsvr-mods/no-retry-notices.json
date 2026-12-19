@@ -5,14 +5,14 @@
     {
       "symbol": "google3/third_party/oneharness/internal/core/core.(*Machine).completeModelError",
       "match_mode": "pattern",
-      "pattern": "45 31 c9 41 ba 04 00 00 00 48 8b 84 24 ?? ?? ?? ?? 48 8b 9c 24 ?? ?? ?? ?? e8 ?? ?? ?? ??",
-      "patch_offset": 25,
+      "pattern": "45 31 c9 41 ba 04 00 00 00 48 8b 84 24 ?? ?? ?? ?? 48 8b 9c 24 ?? ?? ?? ?? 0f 1f 44 00 00 e8 ?? ?? ?? ??",
+      "patch_offset": 30,
       "patch": "90 90 90 90 90"
     },
     {
       "symbol": "google3/third_party/oneharness/internal/core/core.(*Machine).finishModelOutput",
       "match_mode": "pattern",
-      "pattern": "48 8b 50 08 48 8b 4a 48 0f b6 7a 50 8b 72 54 48 8d 44 24 48 e8 ?? ?? ?? ??",
+      "pattern": "48 8b 50 08 48 8b 4a 48 0f b6 7a 50 8b 72 54 48 8d 44 24 78 66 90 e8 ?? ?? ?? ??",
       "patch_offset": 4,
       "patch": "31 c9 90 90"
     }

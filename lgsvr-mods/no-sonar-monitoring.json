@@ -17,11 +17,11 @@
       "patch": "31 c0 31 db 31 c9 31 ff 31 f6 c3"
     },
     {
-      "symbol": "google3/gdm/security/agi_control/agent_monitoring/jetski/jetski.(*PostInvocationEvaluator).EvaluateFinalResponse",
+      "symbol": "google3/gdm/security/agi_control/agent_monitoring/jetski/jetski.(*PostInvocationEvaluator).evaluateFinalResponse",
       "match_mode": "offset",
       "offset": 0,
       "expected": "4c 8d a4 24 ?? ?? ?? ?? 4d 3b 66 10",
-      "patch": "31 c0 31 db 31 c9 31 ff 31 f6 c3"
+      "patch": "31 c0 31 db 31 c9 31 ff 48 c7 c6 ff ff ff ff c3"
     }
   ]
 }

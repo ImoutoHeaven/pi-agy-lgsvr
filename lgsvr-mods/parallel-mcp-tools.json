@@ -10,11 +10,11 @@
       "patch": "b8 01 00 00 00 c3"
     },
     {
-      "symbol": "google3/third_party/oneharness/internal/agentexecutor/agentexecutor.(*coreExecution).run",
+      "symbol": "google3/third_party/oneharness/internal/agentexecutor/agentexecutor.(*PreparedTurn).BuildRunInput",
       "match_mode": "pattern",
-      "pattern": "48 85 ff 74 10 48 8b bf f0 00 00 00 48 85 ff 74 04 8b 3f eb 02 31 ff 89 7c 24 ??",
+      "pattern": "4d 85 c0 74 11 4d 8b 80 f0 00 00 00 4d 85 c0 74 05 45 8b 00 eb 03 45 31 c0 44 89 44 24 30",
       "patch_offset": 0,
-      "patch": "31 c0 b0 10 48 85 ff 74 0e 48 8b bf f0 00 00 00 48 85 ff 74 02 8b 07 89 44 24"
+      "patch": "4d 85 c0 74 11 4d 8b 80 f0 00 00 00 4d 85 c0 74 05 45 8b 00 eb 03 41 b0 10"
     }
   ]
 }

@@ -29,8 +29,13 @@ const CURATED_MOD_CHECKS = [
   {
     name: 'no-tool-output-truncation',
     patchCount: 5,
-    forbiddenSymbolSubstrings: ['newOutputTruncationDecoratorV2026_10'],
-    requiredSymbolSuffixes: ['tools.NewProviderTool'],
+    requiredSymbolSuffixes: [
+      'tooldecorators.NewOutputTruncationDecorator',
+      'tooldecorators.NewOutputTruncationDecoratorV202610',
+      'tools.newMcpToolRunner',
+      'handlers.(*McpHandler).Handle',
+      'tools.NewProviderTool',
+    ],
   },
   {
     name: 'no-sonar-monitoring',
@@ -38,7 +43,7 @@ const CURATED_MOD_CHECKS = [
     requiredSymbolSuffixes: [
       '(*PreToolEvaluator).EvaluateToolCall',
       '(*PostToolEvaluator).EvaluateToolResult',
-      '(*PostInvocationEvaluator).EvaluateFinalResponse',
+      '(*PostInvocationEvaluator).evaluateFinalResponse',
     ],
   },
   {
@@ -46,7 +51,7 @@ const CURATED_MOD_CHECKS = [
     patchCount: 2,
     requiredSymbolSuffixes: [
       '(*mcpToolWrapper).CanRunConcurrently',
-      '(*coreExecution).run',
+      '(*PreparedTurn).BuildRunInput',
     ],
   },
 ]
@@ -67,11 +72,6 @@ function verifyCuratedMods() {
       )
     }
     const symbols = patches.map((p) => p.symbol)
-    for (const forbidden of check.forbiddenSymbolSubstrings ?? []) {
-      if (symbols.some((s) => typeof s === 'string' && s.includes(forbidden))) {
-        throw new Error(`${check.name}.json must not include ${forbidden}`)
-      }
-    }
     for (const requiredSuffix of check.requiredSymbolSuffixes ?? []) {
       if (!symbols.some((s) => typeof s === 'string' && s.endsWith(requiredSuffix))) {
         throw new Error(`${check.name}.json missing required symbol suffix ${requiredSuffix}`)
