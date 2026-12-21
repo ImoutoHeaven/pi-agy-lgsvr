@@ -6,9 +6,19 @@ import { after, before, beforeEach, describe, it } from 'node:test';
 import { normalizeContext } from '@earendil-works/pi-ai';
 import { initTheme } from '@earendil-works/pi-coding-agent';
 import agyLgsvrExtension, { PROVIDER_API, PROVIDER_ID } from '../index.ts';
-import { createFakeLgsvr } from './fake-lgsvr.mjs';
+import { createFakeLgsvr, DEFAULT_FAKE_MODELS } from './fake-lgsvr.mjs';
 
 const SINGLETON_KEY = Symbol.for('pi-agy-lgsvr.singleton');
+
+function withFlashOverrides(overrides) {
+  return {
+    ...DEFAULT_FAKE_MODELS,
+    'gemini-3-flash': {
+      ...DEFAULT_FAKE_MODELS['gemini-3-flash'],
+      ...overrides,
+    },
+  };
+}
 
 function createMockPi() {
   const providers = new Map();
@@ -934,8 +944,16 @@ describe('L5 Pi Coding Agent Extension Lifecycle & /agy-lgsvr Suite (100% offlin
       );
 
       // /agy-lgsvr refresh on piUi overwrites sharedModelRuntime back to piUi's streamSimple closure
+      // even when the catalog changes and piSubShared's onModelsChanged listener runs after piUi's.
+      fake.setModels(withFlashOverrides({ maxOutputTokens: 32_768 }));
       const refreshCmdCtx = createMockCommandContext();
       await piUi.commands.get('agy-lgsvr').handler('refresh', refreshCmdCtx.ctx);
+      assert.equal(
+        sharedModelRuntime.get(PROVIDER_ID).streamSimple,
+        piUi.providers.get(PROVIDER_ID).streamSimple,
+        'explicit /agy-lgsvr refresh on UI mount must reclaim sharedModelRuntime after changed-catalog fan-out',
+      );
+      fake.setModels(DEFAULT_FAKE_MODELS);
 
       // Pre-aborted subagent turn borrowing 'ui-sid' must run onPayload first and NOT tear down UI's parked turn!
       const preAborted = new AbortController();
@@ -2219,10 +2237,15 @@ describe('L5 Pi Coding Agent Extension Lifecycle & /agy-lgsvr Suite (100% offlin
       assert.equal(uiPi.providerHistory.length, historyBefore + 1);
       assert.equal(uiPi.providers.get(PROVIDER_ID).models.length, 3);
 
+      // Quota-only or identical catalog updates must not re-register the provider
+      await sharedState.runtime.listModels({ force: true });
+      assert.equal(uiPi.providerHistory.length, historyBefore + 1);
+
       // Session replacement ('new') unsubscribes the outgoing ExtensionRunner mount cleanly
       // (Pi 1.9.1 disposes & invalidates the outgoing runner immediately after session_shutdown).
       await uiPi.emit('session_shutdown', { type: 'session_shutdown', reason: 'new' }, uiCtx);
       const historyAfterNew = uiPi.providerHistory.length;
+      fake.setModels(withFlashOverrides({ maxOutputTokens: 32_768 }));
       await sharedState.runtime.listModels({ force: true });
       assert.equal(uiPi.providerHistory.length, historyAfterNew);
 
@@ -2234,6 +2257,7 @@ describe('L5 Pi Coding Agent Extension Lifecycle & /agy-lgsvr Suite (100% offlin
       // Mount teardown ('reload') must unsubscribe cleanly
       await uiPi.emit('session_shutdown', { type: 'session_shutdown', reason: 'reload' }, uiCtx);
       const historyAfterReload = uiPi.providerHistory.length;
+      fake.setModels(DEFAULT_FAKE_MODELS);
       await sharedState.runtime.listModels({ force: true });
       assert.equal(uiPi.providerHistory.length, historyAfterReload);
     } finally {
@@ -2597,7 +2621,87 @@ describe('L5 Pi Coding Agent Extension Lifecycle & /agy-lgsvr Suite (100% offlin
       }
 
       // 2. Direct SDK AgentSession.dispose() WITHOUT session_shutdown:
-      //    (a) onModelsChanged fires before any other mount prunes stale runners -> self-unsubscribes cleanly
+      //    (a) Mount with an invalidated runner probe self-unsubscribes even on unchanged/quota-only updates
+      const sdkProbePi = createMockPi();
+      let sdkProbeInvalidated = false;
+      let sdkProbeRegisterCallsAfterInvalidation = 0;
+      const origSdkProbeRegister = sdkProbePi.api.registerProvider;
+      sdkProbePi.api.registerProvider = (name, config) => {
+        if (sdkProbeInvalidated) {
+          sdkProbeRegisterCallsAfterInvalidation += 1;
+          throw new Error(
+            'This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx.',
+          );
+        }
+        return origSdkProbeRegister(name, config);
+      };
+      agyLgsvrExtension(sdkProbePi.api);
+      const sdkProbeCtx = {
+        get hasUI() {
+          if (sdkProbeInvalidated) throw new Error('This extension ctx is stale after session replacement or reload.');
+          return false;
+        },
+        sessionManager: { getSessionId: () => 'sdk-direct-dispose-sid' },
+      };
+      await sdkProbePi.emit('session_start', { type: 'session_start', reason: 'startup' }, sdkProbeCtx);
+      sdkProbeInvalidated = true;
+
+      // Unchanged/quota-only refresh still detects the invalidated runner probe and tears down the subscription immediately
+      await sharedState.runtime.listModels({ force: true });
+      assert.equal(sdkProbeRegisterCallsAfterInvalidation, 0);
+      assert.equal(sharedState.activeSessions.size, 0);
+      assert.equal(sharedState.runners.size, 0);
+      assert.deepEqual(consoleErrors, []);
+
+      // Subsequent changed refresh never invokes the torn-down stale listener
+      fake.setModels(withFlashOverrides({ maxOutputTokens: 32_768 }));
+      await sharedState.runtime.listModels({ force: true });
+      assert.equal(sdkProbeRegisterCallsAfterInvalidation, 0);
+      assert.deepEqual(consoleErrors, []);
+
+      //    (b) Cold mount without session_start whose getFlag throws stale API error self-unsubscribes on unchanged refresh
+      fake.setModels(DEFAULT_FAKE_MODELS);
+      await sharedState.runtime.listModels({ force: true });
+      const sdkColdFlagPi = createMockPi();
+      let sdkColdFlagInvalidated = false;
+      let sdkColdFlagCalls = 0;
+      let sdkColdFlagRegisterCalls = 0;
+      const origColdFlagRegister = sdkColdFlagPi.api.registerProvider;
+      sdkColdFlagPi.api.registerProvider = (name, config) => {
+        if (sdkColdFlagInvalidated) {
+          sdkColdFlagRegisterCalls += 1;
+          throw new Error(
+            'This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx.',
+          );
+        }
+        return origColdFlagRegister(name, config);
+      };
+      sdkColdFlagPi.api.getFlag = () => {
+        if (sdkColdFlagInvalidated) {
+          sdkColdFlagCalls += 1;
+          throw new Error(
+            'This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx.',
+          );
+        }
+        return undefined;
+      };
+      agyLgsvrExtension(sdkColdFlagPi.api);
+      sdkColdFlagInvalidated = true;
+
+      await sharedState.runtime.listModels({ force: true });
+      assert.equal(sdkColdFlagCalls, 1);
+      assert.equal(sdkColdFlagRegisterCalls, 0);
+      assert.deepEqual(consoleErrors, []);
+
+      fake.setModels(withFlashOverrides({ maxOutputTokens: 32_768 }));
+      await sharedState.runtime.listModels({ force: true });
+      assert.equal(sdkColdFlagCalls, 1);
+      assert.equal(sdkColdFlagRegisterCalls, 0);
+      assert.deepEqual(consoleErrors, []);
+
+      //    (c) Cold mount without session_start or getFlag catches stale registerProvider error on changed refresh and self-unsubscribes
+      fake.setModels(DEFAULT_FAKE_MODELS);
+      await sharedState.runtime.listModels({ force: true });
       const sdkPi = createMockPi();
       let sdkInvalidated = false;
       let sdkRegisterCallsAfterInvalidation = 0;
@@ -2612,22 +2716,16 @@ describe('L5 Pi Coding Agent Extension Lifecycle & /agy-lgsvr Suite (100% offlin
         return origSdkRegister(name, config);
       };
       agyLgsvrExtension(sdkPi.api);
-      const sdkCtx = {
-        get hasUI() {
-          if (sdkInvalidated) throw new Error('This extension ctx is stale after session replacement or reload.');
-          return false;
-        },
-        sessionManager: { getSessionId: () => 'sdk-direct-dispose-sid' },
-      };
-      await sdkPi.emit('session_start', { type: 'session_start', reason: 'startup' }, sdkCtx);
       sdkInvalidated = true;
 
-      // First refresh catches the stale API error, self-unsubscribes, and logs nothing
+      // First changed refresh catches the stale API error, self-unsubscribes, and logs nothing
+      fake.setModels(withFlashOverrides({ maxOutputTokens: 32_768 }));
       await sharedState.runtime.listModels({ force: true });
       assert.equal(sdkRegisterCallsAfterInvalidation, 1);
       assert.deepEqual(consoleErrors, []);
 
-      // Second refresh never invokes the unsubscribed stale listener again
+      // Second distinct non-default refresh proves the stale listener was unsubscribed (not merely deduped)
+      fake.setModels(withFlashOverrides({ maxOutputTokens: 16_384 }));
       await sharedState.runtime.listModels({ force: true });
       assert.equal(sdkRegisterCallsAfterInvalidation, 1);
       assert.deepEqual(consoleErrors, []);
@@ -2870,6 +2968,90 @@ describe('L5 Pi Coding Agent Extension Lifecycle & /agy-lgsvr Suite (100% offlin
       assert.match(resetAll.notifications[0].message, /Reset all live antigravity-lgsvr sessions/);
     } finally {
       await cleanupGlobalSingleton();
+    }
+  });
+
+  it('skips redundant pi.registerProvider on quota-only onModelsChanged while updating UI quota pill and re-registers on real model changes', async () => {
+    await cleanupGlobalSingleton();
+    const prevEnv = process.env.PI_AGY_LGSVR_QUOTA_DISPLAY;
+    delete process.env.PI_AGY_LGSVR_QUOTA_DISPLAY;
+    let fake = null;
+
+    try {
+      const seedPi = createMockPi();
+      agyLgsvrExtension(seedPi.api);
+      const sharedState = globalThis[SINGLETON_KEY];
+      await sharedState.runtime.dispose();
+
+      const { LgsvrRuntime } = await import('../src/runtime.ts');
+      sharedState.runtime = new LgsvrRuntime({ quotaTtlMs: 0 }, {
+        async startServer(mcpUrl, mcpToken) {
+          fake = await createFakeLgsvr({ mcpUrl, mcpToken });
+          return fake.toServerHandle();
+        },
+      });
+
+      // Populate live catalog first so the warm mount starts with identical cached models
+      await sharedState.runtime.listModels({ force: true });
+
+      const statusCalls = [];
+      const warmPi = createMockPi();
+      agyLgsvrExtension(warmPi.api);
+      const warmCtx = {
+        ...createSessionCtx('warm-dedup-sid', true, PROVIDER_ID),
+        ui: {
+          notify() {},
+          setStatus(key, text) {
+            statusCalls.push({ key, text });
+          },
+        },
+      };
+      await warmPi.emit('session_start', { type: 'session_start', reason: 'startup' }, warmCtx);
+      assert.equal(warmPi.providerHistory.length, 1);
+      assert.equal(sharedState.runtime.getQuotaStatusPill('gemini-3-flash', 'remaining')?.text, 'AGY 85%');
+
+      const quota42 = {
+        remainingFraction: 0.42,
+        resetTime: '2026-12-15T01:00:00Z',
+      };
+
+      // Quota-only update must refresh the UI pill via /agy-lgsvr quota remaining without calling pi.registerProvider again
+      fake.setModels(withFlashOverrides({ quotaInfo: quota42 }));
+      await warmPi.commands.get('agy-lgsvr').handler('quota remaining', warmCtx);
+      assert.equal(warmPi.providerHistory.length, 1);
+      assert.equal(sharedState.runtime.getQuotaStatusPill('gemini-3-flash', 'remaining')?.remainingPct, 42);
+      assert.deepEqual(statusCalls.at(-1), { key: 'agy-lgsvr-quota', text: 'AGY 42%' });
+
+      // Real model config change (e.g. contextWindow) must re-register once, then dedupe repeats
+      fake.setModels(withFlashOverrides({ maxTokens: 524_288, quotaInfo: quota42 }));
+      await sharedState.runtime.listModels({ force: true });
+      assert.equal(warmPi.providerHistory.length, 2);
+      assert.equal(
+        warmPi.providers.get(PROVIDER_ID).models.find((m) => m.id === 'gemini-3-flash')?.contextWindow,
+        524_288,
+      );
+
+      await sharedState.runtime.listModels({ force: true });
+      assert.equal(warmPi.providerHistory.length, 2);
+
+      // Explicit /agy-lgsvr refresh registers once on changed models (no double registration via listener + command)
+      fake.setModels(withFlashOverrides({ maxTokens: 262_144, quotaInfo: quota42 }));
+      await warmPi.commands.get('agy-lgsvr').handler('refresh', warmCtx);
+      assert.equal(warmPi.providerHistory.length, 3);
+      assert.equal(
+        warmPi.providers.get(PROVIDER_ID).models.find((m) => m.id === 'gemini-3-flash')?.contextWindow,
+        262_144,
+      );
+    } finally {
+      if (prevEnv === undefined) {
+        delete process.env.PI_AGY_LGSVR_QUOTA_DISPLAY;
+      } else {
+        process.env.PI_AGY_LGSVR_QUOTA_DISPLAY = prevEnv;
+      }
+      await cleanupGlobalSingleton();
+      if (fake) {
+        await fake.close();
+      }
     }
   });
 });

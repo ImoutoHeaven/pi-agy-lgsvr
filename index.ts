@@ -94,6 +94,7 @@ interface LgsvrSingletonState {
   contextTokens: WeakMap<object, string>;
   lgsvrPayloads: WeakSet<object>;
   warnedQuotaKeys: Set<string>;
+  lastRegisteredMountId: symbol | undefined;
   nextSeq: number;
 }
 
@@ -117,6 +118,7 @@ function createSingletonState(testHost?: TestHostOverrides): LgsvrSingletonState
     contextTokens: new WeakMap<object, string>(),
     lgsvrPayloads: new WeakSet<object>(),
     warnedQuotaKeys: new Set<string>(),
+    lastRegisteredMountId: undefined,
     nextSeq: 1,
   };
 }
@@ -515,6 +517,7 @@ function clearAllSingletonTracking(state: LgsvrSingletonState): void {
   state.uiOwnerByRawSessionId.clear();
   state.rawSessionOwners.clear();
   state.warnedQuotaKeys.clear();
+  state.lastRegisteredMountId = undefined;
 }
 
 function resolveRunnerOwnedSessionIdForTeardown(
@@ -834,17 +837,36 @@ export default function agyLgsvrExtension(
   const refreshModels: NonNullable<ProviderConfig['refreshModels']> = (context) =>
     createRefreshModels(getState().runtime)(context);
 
+  const initialProviderModels = toProviderModelConfigs(initialState.runtime.peekCachedModels());
+
   const baseProviderConfig: ProviderConfig = {
     name: 'Antigravity Language Server',
     api: PROVIDER_API,
     baseUrl: PROVIDER_BASE_URL,
     apiKey: PROVIDER_API_KEY,
-    models: toProviderModelConfigs(initialState.runtime.peekCachedModels()),
+    models: initialProviderModels,
     streamSimple,
     refreshModels,
   };
 
+  let lastRegisteredModelsKey = JSON.stringify(initialProviderModels);
+  let registerCount = 0;
+  const registerProviderModels = (models: readonly CatalogModel[], force = false): void => {
+    const providerModels = toProviderModelConfigs(models);
+    const nextKey = JSON.stringify(providerModels);
+    if (!force && nextKey === lastRegisteredModelsKey) {
+      return;
+    }
+    pi.registerProvider(PROVIDER_ID, {
+      ...baseProviderConfig,
+      models: providerModels,
+    });
+    lastRegisteredModelsKey = nextKey;
+    registerCount += 1;
+    getState().lastRegisteredMountId = mountId;
+  };
   pi.registerProvider(PROVIDER_ID, baseProviderConfig);
+  initialState.lastRegisteredMountId = mountId;
 
   let unsubscribeModels: (() => void) | undefined;
   let subscribedState: LgsvrSingletonState | undefined;
@@ -878,11 +900,17 @@ export default function agyLgsvrExtension(
         teardownModelSubscription();
         return;
       }
+      const staleBatch = detachStaleRunnersSync(targetState);
+      void startDetachedRunnerCleanup(targetState.runtime, staleBatch);
+      if (mountShutDown || unsubscribeModels === undefined) {
+        return;
+      }
       try {
-        pi.registerProvider(PROVIDER_ID, {
-          ...baseProviderConfig,
-          models: toProviderModelConfigs(models),
-        });
+        // Side-effect-free liveness probe so disposed cold mounts unsubscribe even on unchanged catalogs.
+        if (typeof pi.getFlag === 'function') {
+          pi.getFlag('__pi_agy_lgsvr_liveness_probe__');
+        }
+        registerProviderModels(models);
       } catch (err) {
         if (isInvalidatedExtensionApiError(err)) {
           teardownModelSubscription();
@@ -1249,6 +1277,7 @@ export default function agyLgsvrExtension(
           }
 
           case 'refresh': {
+            const beforeRefreshCount = registerCount;
             const outcome = await runWithLoader(ctx, 'Refreshing models…', (signal) =>
               runtime.listModels({ force: true, signal }),
             );
@@ -1256,11 +1285,9 @@ export default function agyLgsvrExtension(
               return;
             }
             const models = outcome.value;
-            const providerModels = toProviderModelConfigs(models);
-            pi.registerProvider(PROVIDER_ID, {
-              ...baseProviderConfig,
-              models: providerModels,
-            });
+            if (registerCount === beforeRefreshCount || state.lastRegisteredMountId !== mountId) {
+              registerProviderModels(models, true);
+            }
             updateQuotaStatus(ctx);
             notify(
               ctx,
