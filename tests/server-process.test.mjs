@@ -160,6 +160,17 @@ const server = http.createServer((req, res) => {
       res.end(JSON.stringify({ code: 'unauthenticated', message: 'invalid csrf token' }));
       return;
     }
+    globalThis.__fakeAuthCalls = (globalThis.__fakeAuthCalls ?? 0) + 1;
+    if (process.env.FAKE_AUTH_CALLS_PATH) {
+      writeFileSync(process.env.FAKE_AUTH_CALLS_PATH, String(globalThis.__fakeAuthCalls), 'utf8');
+    }
+    if (process.env.FAKE_AUTH_SEQUENCE) {
+      const seq = JSON.parse(process.env.FAKE_AUTH_SEQUENCE);
+      const entry = seq[Math.min(globalThis.__fakeAuthCalls - 1, seq.length - 1)];
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(entry));
+      return;
+    }
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ authResult: { hasValidAuth: authValid } }));
     return;
@@ -902,6 +913,7 @@ test('readiness timeout preserves the probe error and redacted fatal line despit
 
 test('fails with unauthenticated when GetAuthStatus reports hasValidAuth=false', async () => {
   const stage = createValidStage();
+  const callsPath = join(stage.root, 'auth-calls-bare-unauth.txt');
   const spawnedChildren = [];
   try {
     await assert.rejects(
@@ -918,6 +930,7 @@ test('fails with unauthenticated when GetAuthStatus reports hasValidAuth=false',
               FAKE_MODS_DIR: stage.modsDir,
               FAKE_LOG_MODE: 'ok',
               FAKE_AUTH_VALID: '0',
+              FAKE_AUTH_CALLS_PATH: callsPath,
             },
             spawnedChildren,
           ),
@@ -925,10 +938,465 @@ test('fails with unauthenticated when GetAuthStatus reports hasValidAuth=false',
       (err) => err instanceof LgsvrError && err.code === 'unauthenticated',
     );
 
+    assert.equal(Number(readFileSync(callsPath, 'utf8')), 3);
     assert.equal(spawnedChildren.length, 1);
     assert.equal(await waitUntilPidDead(spawnedChildren[0].pid), true);
   } finally {
     stage.cleanup();
+  }
+});
+
+test('retries transient GetAuthStatus generalError + uiMessage probes and succeeds once hasValidAuth=true arrives', async () => {
+  const stage = createValidStage();
+  const callsPath = join(stage.root, 'auth-calls-transient-recover.txt');
+  let handle;
+  try {
+    handle = await startLanguageServer({
+      config: { command: stage.commandPath, startupTimeoutMs: 5_000 },
+      mcpUrl: 'http://127.0.0.1:45678/mcp',
+      mcpToken: 'mcp-token-transient-recover',
+      env: createIsolatedEnv(stage),
+      pollIntervalMs: 25,
+      spawnImpl: createFakeSpawn(stage.fakeScriptPath, {
+        FAKE_MODS_DIR: stage.modsDir,
+        FAKE_LOG_MODE: 'ok',
+        FAKE_AUTH_CALLS_PATH: callsPath,
+        FAKE_AUTH_SEQUENCE: JSON.stringify([
+          {
+            authResult: {
+              hasValidAuth: false,
+              generalError: { code: 'TRANSIENT' },
+              uiMessage: 'Waiting for OAuth refresh over proxy',
+            },
+          },
+          {
+            authResult: {
+              hasValidAuth: false,
+              generalError: {},
+              uiMessage: 'Still syncing keyring',
+            },
+          },
+          { authResult: { hasValidAuth: true } },
+        ]),
+      }),
+    });
+    assert.equal(Number(readFileSync(callsPath, 'utf8')), 3);
+  } finally {
+    await handle?.dispose();
+    stage.cleanup();
+  }
+});
+
+test('times out persistent transient GetAuthStatus generalError as retryable unavailable with redacted uiMessage', async () => {
+  const stage = createValidStage();
+  try {
+    await assert.rejects(
+      () =>
+        startLanguageServer({
+          config: { command: stage.commandPath, startupTimeoutMs: 1_200 },
+          mcpUrl: 'http://127.0.0.1:45678/mcp',
+          mcpToken: 'mcp-token-secret-xyz',
+          env: createIsolatedEnv(stage),
+          pollIntervalMs: 25,
+          spawnImpl: createFakeSpawn(stage.fakeScriptPath, {
+            FAKE_MODS_DIR: stage.modsDir,
+            FAKE_LOG_MODE: 'ok',
+            FAKE_AUTH_SEQUENCE: JSON.stringify([
+              {
+                authResult: {
+                  hasValidAuth: false,
+                  generalError: { reason: 'network_boot' },
+                  uiMessage:
+                    'Keyring refresh failed Bearer ya29.secret_tok_999 token mcp-token-secret-xyz',
+                },
+              },
+            ]),
+          }),
+        }),
+      (err) => {
+        assert.ok(err instanceof LgsvrError);
+        assert.equal(err.code, 'unavailable');
+        assert.equal(err.retryable, true);
+        assert.match(err.message, /GetAuthStatus transient failure:/);
+        assert.match(err.message, /Keyring refresh failed/);
+        assert.doesNotMatch(err.message, /ya29\.secret_tok_999/);
+        assert.doesNotMatch(err.message, /mcp-token-secret-xyz/);
+        return true;
+      },
+    );
+  } finally {
+    stage.cleanup();
+  }
+});
+
+test('times out generalError.reason without uiMessage preserving reason, and empty generalError preserving fallback', async () => {
+  const cases = [
+    {
+      name: 'generalError reason without uiMessage',
+      payload: {
+        authResult: {
+          hasValidAuth: false,
+          generalError: { reason: 'network_boot' },
+        },
+      },
+      expectedMatch: /GetAuthStatus transient failure: network_boot/,
+    },
+    {
+      name: 'empty generalError without uiMessage',
+      payload: {
+        authResult: {
+          hasValidAuth: false,
+          generalError: {},
+        },
+      },
+      expectedMatch: /GetAuthStatus returned generalError/,
+    },
+  ];
+
+  for (const tc of cases) {
+    const stage = createValidStage();
+    try {
+      await assert.rejects(
+        () =>
+          startLanguageServer({
+            config: { command: stage.commandPath, startupTimeoutMs: 1_200 },
+            mcpUrl: 'http://127.0.0.1:45678/mcp',
+            mcpToken: 'mcp-token-general-err',
+            env: createIsolatedEnv(stage),
+            pollIntervalMs: 25,
+            spawnImpl: createFakeSpawn(stage.fakeScriptPath, {
+              FAKE_MODS_DIR: stage.modsDir,
+              FAKE_LOG_MODE: 'ok',
+              FAKE_AUTH_SEQUENCE: JSON.stringify([tc.payload]),
+            }),
+          }),
+        (err) => {
+          assert.ok(err instanceof LgsvrError, tc.name);
+          assert.equal(err.code, 'unavailable', tc.name);
+          assert.equal(err.retryable, true, tc.name);
+          assert.match(err.message, tc.expectedMatch, tc.name);
+          return true;
+        },
+      );
+    } finally {
+      stage.cleanup();
+    }
+  }
+});
+
+test('resets consecutiveBareUnauth counter on transient generalError in interleaved probe sequence', async () => {
+  const stage = createValidStage();
+  const callsPath = join(stage.root, 'auth-calls-interleaved.txt');
+  let handle;
+  try {
+    handle = await startLanguageServer({
+      config: { command: stage.commandPath, startupTimeoutMs: 5_000 },
+      mcpUrl: 'http://127.0.0.1:45678/mcp',
+      mcpToken: 'mcp-token-interleaved',
+      env: createIsolatedEnv(stage),
+      pollIntervalMs: 25,
+      spawnImpl: createFakeSpawn(stage.fakeScriptPath, {
+        FAKE_MODS_DIR: stage.modsDir,
+        FAKE_LOG_MODE: 'ok',
+        FAKE_AUTH_CALLS_PATH: callsPath,
+        FAKE_AUTH_SEQUENCE: JSON.stringify([
+          { authResult: { hasValidAuth: false } },
+          { authResult: { hasValidAuth: false } },
+          { authResult: { hasValidAuth: false, generalError: { reason: 'network_boot' } } },
+          { authResult: { hasValidAuth: false } },
+          { authResult: { hasValidAuth: false } },
+          { authResult: { hasValidAuth: true } },
+        ]),
+      }),
+    });
+    assert.equal(Number(readFileSync(callsPath, 'utf8')), 6);
+  } finally {
+    await handle?.dispose();
+    stage.cleanup();
+  }
+});
+
+test('treats transient transport/proxy uiMessages containing auth-like words as transient and recovers', async () => {
+  const stage = createValidStage();
+  const callsPath = join(stage.root, 'auth-calls-transient-transport.txt');
+  let handle;
+  try {
+    handle = await startLanguageServer({
+      config: { command: stage.commandPath, startupTimeoutMs: 5_000 },
+      mcpUrl: 'http://127.0.0.1:45678/mcp',
+      mcpToken: 'mcp-token-transient-transport',
+      env: createIsolatedEnv(stage),
+      pollIntervalMs: 25,
+      spawnImpl: createFakeSpawn(stage.fakeScriptPath, {
+        FAKE_MODS_DIR: stage.modsDir,
+        FAKE_LOG_MODE: 'ok',
+        FAKE_AUTH_CALLS_PATH: callsPath,
+        FAKE_AUTH_SEQUENCE: JSON.stringify([
+          {
+            authResult: {
+              hasValidAuth: false,
+              uiMessage: 'Please sign in: dial tcp 142.250.72.10:443: i/o timeout',
+            },
+          },
+          {
+            authResult: {
+              hasValidAuth: false,
+              uiMessage:
+                'Failed to refresh expired token: dial tcp 142.250.72.10:443: connection reset by peer',
+            },
+          },
+          {
+            authResult: {
+              hasValidAuth: false,
+              uiMessage: 'Proxy returned 407 Unauthorized while connecting to oauth2.googleapis.com',
+            },
+          },
+          {
+            authResult: {
+              hasValidAuth: false,
+              uiMessage: 'Please sign in to continue',
+              generalError: {
+                message: 'Post https://oauth2.googleapis.com/token: dial tcp 142.250.72.10:443: i/o timeout',
+              },
+            },
+          },
+          {
+            authResult: {
+              hasValidAuth: false,
+              uiMessage: 'Please sign in: wsarecv: An existing connection was forcibly closed',
+            },
+          },
+          {
+            authResult: {
+              hasValidAuth: false,
+              uiMessage: 'Not logged in: lookup oauth2.googleapis.com: no such host',
+            },
+          },
+          {
+            authResult: {
+              hasValidAuth: false,
+              uiMessage: 'Login required: write tcp 127.0.0.1:50000->142.250.72.10:443: broken pipe',
+            },
+          },
+          {
+            authResult: {
+              hasValidAuth: false,
+              uiMessage: 'Refreshing expired token in background...',
+            },
+          },
+          { authResult: { hasValidAuth: true } },
+        ]),
+      }),
+    });
+    assert.equal(Number(readFileSync(callsPath, 'utf8')), 9);
+  } finally {
+    await handle?.dispose();
+    stage.cleanup();
+  }
+});
+
+test('treats generalError with generic message and transient transport reason as recoverable until hasValidAuth=true', async () => {
+  const stage = createValidStage();
+  const callsPath = join(stage.root, 'auth-calls-general-both-transient.txt');
+  let handle;
+  try {
+    handle = await startLanguageServer({
+      config: { command: stage.commandPath, startupTimeoutMs: 5_000 },
+      mcpUrl: 'http://127.0.0.1:45678/mcp',
+      mcpToken: 'mcp-token-general-both-transient',
+      env: createIsolatedEnv(stage),
+      pollIntervalMs: 25,
+      spawnImpl: createFakeSpawn(stage.fakeScriptPath, {
+        FAKE_MODS_DIR: stage.modsDir,
+        FAKE_LOG_MODE: 'ok',
+        FAKE_AUTH_CALLS_PATH: callsPath,
+        FAKE_AUTH_SEQUENCE: JSON.stringify([
+          {
+            authResult: {
+              hasValidAuth: false,
+              generalError: {
+                message: 'Please sign in to continue',
+                reason: 'dial tcp 142.250.72.10:443: i/o timeout',
+              },
+            },
+          },
+          { authResult: { hasValidAuth: true } },
+        ]),
+      }),
+    });
+    assert.equal(Number(readFileSync(callsPath, 'utf8')), 2);
+  } finally {
+    await handle?.dispose();
+    stage.cleanup();
+  }
+});
+
+test('allows up to 2 bare hasValidAuth=false boot-race probes and succeeds when probe #3 returns hasValidAuth=true', async () => {
+  const stage = createValidStage();
+  const callsPath = join(stage.root, 'auth-calls-bare-recover.txt');
+  let handle;
+  try {
+    handle = await startLanguageServer({
+      config: { command: stage.commandPath, startupTimeoutMs: 5_000 },
+      mcpUrl: 'http://127.0.0.1:45678/mcp',
+      mcpToken: 'mcp-token-bare-recover',
+      env: createIsolatedEnv(stage),
+      pollIntervalMs: 25,
+      spawnImpl: createFakeSpawn(stage.fakeScriptPath, {
+        FAKE_MODS_DIR: stage.modsDir,
+        FAKE_LOG_MODE: 'ok',
+        FAKE_AUTH_CALLS_PATH: callsPath,
+        FAKE_AUTH_SEQUENCE: JSON.stringify([
+          { authResult: { hasValidAuth: false } },
+          { authResult: { hasValidAuth: false } },
+          { authResult: { hasValidAuth: true } },
+        ]),
+      }),
+    });
+    assert.equal(Number(readFileSync(callsPath, 'utf8')), 3);
+  } finally {
+    await handle?.dispose();
+    stage.cleanup();
+  }
+});
+
+test('fails fast on probe #1 with non-retryable unauthenticated for permanent account blocks and terminal uiMessage', async () => {
+  const cases = [
+    {
+      name: 'tosViolation oneof',
+      payload: {
+        authResult: {
+          hasValidAuth: false,
+          tosViolation: { reason: 'TOS violation Bearer secret_bearer_tos' },
+        },
+      },
+      expectedMatch: /tosViolation.*TOS violation Bearer \[REDACTED\]/,
+      forbidden: 'secret_bearer_tos',
+    },
+    {
+      name: 'ineligible oneof',
+      payload: {
+        authResult: {
+          hasValidAuth: false,
+          ineligible: { message: 'Account ineligible for access mcp-token-perm-check' },
+        },
+      },
+      expectedMatch: /ineligible.*Account ineligible for access \[REDACTED\]/,
+      forbidden: 'mcp-token-perm-check',
+    },
+    {
+      name: 'terminal uiMessage personal plans',
+      payload: {
+        authResult: {
+          hasValidAuth: false,
+          uiMessage: 'Personal plans are not allowed in this workspace (ya29.secret_oauth_1)',
+        },
+      },
+      expectedMatch: /Personal plans are not allowed in this workspace/,
+      forbidden: 'ya29.secret_oauth_1',
+    },
+    {
+      name: 'terminal uiMessage invalid_grant',
+      payload: {
+        authResult: {
+          hasValidAuth: false,
+          generalError: { code: 'AUTH' },
+          uiMessage: 'OAuth error: invalid_grant for Bearer secret_oauth_2',
+        },
+      },
+      expectedMatch: /invalid_grant/,
+      forbidden: 'secret_oauth_2',
+    },
+    {
+      name: 'generic uiMessage with terminal generalError.reason invalid_grant',
+      payload: {
+        authResult: {
+          hasValidAuth: false,
+          generalError: { reason: 'invalid_grant' },
+          uiMessage: 'Authentication check failed for Bearer secret_oauth_gen',
+        },
+      },
+      expectedMatch: /Authentication check failed for Bearer \[REDACTED\] \(invalid_grant\)/,
+      forbidden: 'secret_oauth_gen',
+    },
+    {
+      name: 'generalError with both message and terminal reason invalid_grant',
+      payload: {
+        authResult: {
+          hasValidAuth: false,
+          generalError: {
+            message: 'Authentication check failed',
+            reason: 'invalid_grant',
+          },
+        },
+      },
+      expectedMatch: /Authentication check failed \(invalid_grant\)/,
+    },
+    {
+      name: 'standalone generalError.message invalid_grant without uiMessage',
+      payload: {
+        authResult: {
+          hasValidAuth: false,
+          generalError: { message: 'invalid_grant Bearer secret_oauth_gen' },
+        },
+      },
+      expectedMatch: /invalid_grant/,
+      forbidden: 'secret_oauth_gen',
+    },
+    {
+      name: 'long >512-byte uiMessage with pre-512 secret and invalid_grant past byte 512',
+      payload: {
+        authResult: {
+          hasValidAuth: false,
+          uiMessage: `OAuth failure Bearer secret_oauth_pre512 ${'detail padding '.repeat(35)}invalid_grant`,
+        },
+      },
+      expectedMatch: /OAuth failure Bearer \[REDACTED\]/,
+      forbidden: 'secret_oauth_pre512',
+    },
+  ];
+
+  for (const tc of cases) {
+    const stage = createValidStage();
+    const callsPath = join(stage.root, 'auth-calls-perm.txt');
+    const spawnedChildren = [];
+    try {
+      await assert.rejects(
+        () =>
+          startLanguageServer({
+            config: { command: stage.commandPath, startupTimeoutMs: 5_000 },
+            mcpUrl: 'http://127.0.0.1:45678/mcp',
+            mcpToken: 'mcp-token-perm-check',
+            env: createIsolatedEnv(stage),
+            pollIntervalMs: 25,
+            spawnImpl: createFakeSpawn(
+              stage.fakeScriptPath,
+              {
+                FAKE_MODS_DIR: stage.modsDir,
+                FAKE_LOG_MODE: 'ok',
+                FAKE_AUTH_CALLS_PATH: callsPath,
+                FAKE_AUTH_SEQUENCE: JSON.stringify([tc.payload]),
+              },
+              spawnedChildren,
+            ),
+          }),
+        (err) => {
+          assert.ok(err instanceof LgsvrError, tc.name);
+          assert.equal(err.code, 'unauthenticated', tc.name);
+          assert.equal(err.retryable, false, tc.name);
+          assert.match(err.message, tc.expectedMatch, tc.name);
+          if (tc.forbidden !== undefined) {
+            assert.equal(err.message.includes(tc.forbidden), false, tc.name);
+          }
+          return true;
+        },
+      );
+      assert.equal(Number(readFileSync(callsPath, 'utf8')), 1, `${tc.name}: expected fail-fast on probe #1`);
+      assert.equal(spawnedChildren.length, 1, tc.name);
+      assert.equal(await waitUntilPidDead(spawnedChildren[0].pid), true, tc.name);
+    } finally {
+      stage.cleanup();
+    }
   }
 });
 

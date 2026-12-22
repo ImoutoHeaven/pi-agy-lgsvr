@@ -19,6 +19,7 @@ import {
   toProviderModelConfigs,
 } from '../src/pi-adapter.ts';
 import { LgsvrRuntime } from '../src/runtime.ts';
+import { classifyCascadeError } from '../src/turn-coordinator.ts';
 import { LgsvrError } from '../src/types.ts';
 import { createFakeLgsvr } from './fake-lgsvr.mjs';
 
@@ -790,6 +791,31 @@ describe('L4 Pi 1.9.1 Adapter Unit & E2E Suite (100% offline)', () => {
     const hostileTruncProbe = makeErrorAssistantMessage(hostileTruncMsg);
     assert.equal(isContextOverflow(hostileTruncProbe), false);
     assert.equal(isRetryableAssistantError(hostileTruncProbe), false);
+
+    // 5. OneHarness malformed function call error unmasks generic placeholder and is retryable
+    const malformedCallClassified = classifyCascadeError({
+      errorCode: 'UNKNOWN',
+      userErrorMessage: 'Agent execution terminated due to error.',
+      shortError:
+        'agent executor error: generating and executing: A response attempt was discarded because it contained an improperly formatted function call: Malformed function call: call:default_api:team{action: wait ,ms=240000}\nOutput retries exhausted after 0 attempts',
+    });
+    const malformedCallMsg = formatPiErrorMessage(malformedCallClassified);
+    const malformedCallProbe = makeErrorAssistantMessage(malformedCallMsg);
+    assert.equal(isRetryableAssistantError(malformedCallProbe), true);
+    assert.equal(isContextOverflow(malformedCallProbe), false);
+    assert.match(malformedCallMsg, /Malformed function call/);
+    assert.doesNotMatch(malformedCallMsg, /Agent execution (?:halted|terminated) due to error/i);
+
+    // 6. Content safety filter block with generic userErrorMessage unmasks real reason and stays non-retryable
+    const safetyClassified = classifyCascadeError({
+      userErrorMessage: 'Agent execution terminated due to error.',
+      shortError: 'A response attempt was blocked by content safety filters',
+    });
+    const safetyMsg = formatPiErrorMessage(safetyClassified);
+    const safetyProbe = makeErrorAssistantMessage(safetyMsg);
+    assert.equal(isRetryableAssistantError(safetyProbe), false);
+    assert.equal(isContextOverflow(safetyProbe), false);
+    assert.match(safetyMsg, /content safety filters/);
   });
 
   it('streams full thinking + text lifecycle and refreshes live catalog end-to-end against fake-lgsvr', async () => {

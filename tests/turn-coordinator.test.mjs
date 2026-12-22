@@ -1836,6 +1836,353 @@ describe('TurnCoordinator (L2)', () => {
     assert.match(ev[0].error.message, /^context window exceeded:/);
   });
 
+  it('unmasks generic Agent execution terminated placeholder, classifies OneHarness malformed/discarded output as retryable malformed_response, and catches unstreamed ERROR_MESSAGE in #settleIdle', async () => {
+    // 1. Exact OneHarness malformed function call payload: generic userErrorMessage + malformed function call shortError
+    const malformedCallErr = classifyCascadeError({
+      errorCode: 'UNKNOWN',
+      userErrorMessage: 'Agent execution terminated due to error.',
+      shortError:
+        'agent executor error: generating and executing: A response attempt was discarded because it contained an improperly formatted function call: Malformed function call: call:default_api:team{action: wait ,ms=240000}\nOutput retries exhausted after 0 attempts',
+    });
+    assert.equal(malformedCallErr.code, 'unavailable');
+    assert.equal(malformedCallErr.retryable, true);
+    assert.match(malformedCallErr.message, /^provider stopped with: malformed_response:/);
+    assert.equal(malformedCallErr.message.includes('Malformed function call'), true);
+    assert.notEqual(malformedCallErr.message, 'Agent execution terminated due to error.');
+
+    // 2. Other transient OneHarness core.resolveModelOutput discarded reasons
+    for (const shortError of [
+      'A response attempt was discarded due to a generation error',
+      'A response attempt was discarded due to an unspecified provider stop reason',
+    ]) {
+      const err = classifyCascadeError({
+        userErrorMessage: 'Agent execution terminated due to error.',
+        shortError,
+      });
+      assert.equal(err.code, 'unavailable');
+      assert.equal(err.retryable, true);
+      assert.match(err.message, /^provider stopped with: malformed_response:/);
+      assert.equal(err.message.includes(shortError), true);
+    }
+
+    // 3. Non-retryable generic userErrorMessage + content safety filter block & fullError stack-trace trimming
+    const safetyErr = classifyCascadeError({
+      userErrorMessage: 'Agent execution terminated due to error.',
+      shortError: 'A response attempt was blocked by content safety filters',
+    });
+    assert.equal(safetyErr.code, 'internal');
+    assert.equal(safetyErr.retryable, false);
+    assert.equal(safetyErr.message, 'A response attempt was blocked by content safety filters');
+
+    const stackTrimmedErr = classifyCascadeError({
+      userErrorMessage: 'Agent execution terminated due to error.',
+      fullError:
+        'A response attempt exceeded output token limit\n(1) attached stack trace\n  -- stack trace:\n  | core.resolveModelOutput\n  | main.go:123',
+    });
+    assert.equal(stackTrimmedErr.code, 'internal');
+    assert.equal(stackTrimmedErr.retryable, false);
+    assert.equal(stackTrimmedErr.message, 'A response attempt exceeded output token limit');
+    assert.equal(stackTrimmedErr.message.includes('attached stack trace'), false);
+
+    // 4. Idempotency & secret redaction of classifyCascadeError on already-classified malformed_response LgsvrError
+    const preClassified = new LgsvrError(
+      'unavailable',
+      'provider stopped with: malformed_response: Malformed function call detail Bearer secret_tok_123',
+      { retryable: true, httpStatus: 502 },
+    );
+    const reclassified = classifyCascadeError(preClassified);
+    assert.equal(reclassified.code, 'unavailable');
+    assert.equal(reclassified.retryable, true);
+    assert.equal(reclassified.httpStatus, 502);
+    assert.equal(reclassified.message.includes('secret_tok_123'), false);
+    assert.equal(
+      reclassified.message,
+      'provider stopped with: malformed_response: Malformed function call detail Bearer [REDACTED]',
+    );
+
+    // 4b. Echoed malformed function call payload regression: untrusted arguments containing
+    // unauthenticated / context window / billing / quota exceeded cannot hijack classification
+    const echoedPayloadErr = classifyCascadeError({
+      errorCode: 'UNKNOWN',
+      userErrorMessage: 'Agent execution terminated due to error.',
+      shortError:
+        'agent executor error: generating and executing: A response attempt was discarded because it contained an improperly formatted function call: Malformed function call: call:default_api:edit{oldText: "... unauthenticated ... context window ... billing ... quota exceeded ..."}\nOutput retries exhausted after 0 attempts',
+    });
+    assert.equal(echoedPayloadErr.code, 'unavailable');
+    assert.equal(echoedPayloadErr.retryable, true);
+    assert.match(echoedPayloadErr.message, /^provider stopped with: malformed_response:/);
+    assert.doesNotMatch(echoedPayloadErr.message, /^context window exceeded:/);
+    assert.doesNotMatch(echoedPayloadErr.message, /^quota exceeded:/);
+
+    // 4b-1. Multiline echoed Malformed function call containing Output retries exhausted + context window exceeded
+    const multilineRetryTailErr = classifyCascadeError({
+      errorCode: 'UNKNOWN',
+      userErrorMessage: 'Agent execution terminated due to error.',
+      shortError:
+        'agent executor error: generating and executing: A response attempt was discarded because it contained an improperly formatted function call: Malformed function call: call:default_api:edit{oldText: "a"}\nOutput retries exhausted after 0 attempts\ncontext window exceeded',
+    });
+    assert.equal(multilineRetryTailErr.code, 'unavailable');
+    assert.equal(multilineRetryTailErr.retryable, true);
+    assert.match(multilineRetryTailErr.message, /^provider stopped with: malformed_response:/);
+    assert.doesNotMatch(multilineRetryTailErr.message, /^context window exceeded:/);
+
+    // 4b-2. Multiline echoed Malformed function call containing attached stack trace + unauthenticated
+    const multilineStackTailErr = classifyCascadeError({
+      errorCode: 'UNKNOWN',
+      userErrorMessage: 'Agent execution terminated due to error.',
+      shortError:
+        'agent executor error: generating and executing: A response attempt was discarded because it contained an improperly formatted function call: Malformed function call: call:default_api:edit{oldText: "a"}\n(1) attached stack trace\nunauthenticated',
+    });
+    assert.equal(multilineStackTailErr.code, 'unavailable');
+    assert.equal(multilineStackTailErr.retryable, true);
+    assert.match(multilineStackTailErr.message, /^provider stopped with: malformed_response:/);
+
+    // 4b-3. fullError Go stack trace path containing core/context_window.go:42 after attached stack trace
+    const stackContextPathErr = classifyCascadeError({
+      userErrorMessage: 'Agent execution terminated due to error.',
+      fullError:
+        'A response attempt exceeded output token limit\n(1) attached stack trace\n  -- stack trace:\n  | core/context_window.go:42',
+    });
+    assert.equal(stackContextPathErr.code, 'internal');
+    assert.equal(stackContextPathErr.retryable, false);
+    assert.equal(stackContextPathErr.message, 'A response attempt exceeded output token limit');
+    assert.doesNotMatch(stackContextPathErr.message, /context window exceeded/i);
+    assert.equal(stackContextPathErr.message.includes('attached stack trace'), false);
+
+    // 4b-3b. Multi-decorator cockroachdb/errors stack trace: Wraps: (2) attached stack trace
+    const wrappedStackContextPathErr = classifyCascadeError({
+      userErrorMessage: 'Agent execution terminated due to error.',
+      fullError:
+        'A response attempt exceeded output token limit\nWraps: (2) attached stack trace\n  -- stack trace:\n  | core/context_window.go:42',
+    });
+    assert.equal(wrappedStackContextPathErr.code, 'internal');
+    assert.equal(wrappedStackContextPathErr.retryable, false);
+    assert.equal(wrappedStackContextPathErr.message, 'A response attempt exceeded output token limit');
+    assert.doesNotMatch(wrappedStackContextPathErr.message, /context window exceeded/i);
+    assert.equal(wrappedStackContextPathErr.message.includes('attached stack trace'), false);
+
+    // 4b-4. improperly formatted function call without repeated Malformed function call label
+    const improperlyFormattedNoRepeatErr = classifyCascadeError({
+      errorCode: 'UNKNOWN',
+      userErrorMessage: 'Agent execution terminated due to error.',
+      shortError:
+        'improperly formatted function call: call:edit{oldText: "context window exceeded"}',
+    });
+    assert.equal(improperlyFormattedNoRepeatErr.code, 'unavailable');
+    assert.equal(improperlyFormattedNoRepeatErr.retryable, true);
+    assert.match(improperlyFormattedNoRepeatErr.message, /^provider stopped with: malformed_response:/);
+    assert.doesNotMatch(improperlyFormattedNoRepeatErr.message, /^context window exceeded:/);
+
+    // 4b-5. Echoed malformed function call after snake_case FINISH_REASON_MALFORMED_FUNCTION_CALL:
+    const snakeCaseEchoedErr = classifyCascadeError({
+      errorCode: 'UNKNOWN',
+      userErrorMessage: 'Agent execution terminated due to error.',
+      shortError:
+        'provider stopped with FINISH_REASON_MALFORMED_FUNCTION_CALL: call:default_api:edit{oldText: "context window exceeded"}',
+    });
+    assert.equal(snakeCaseEchoedErr.code, 'unavailable');
+    assert.equal(snakeCaseEchoedErr.retryable, true);
+    assert.match(snakeCaseEchoedErr.message, /^provider stopped with: malformed_response:/);
+    assert.doesNotMatch(snakeCaseEchoedErr.message, /^context window exceeded:/);
+
+    // 4c. Snake_case prefixed proto enum tokens match TRANSIENT_MALFORMED_RESPONSE_RE
+    for (const enumToken of [
+      'FINISH_REASON_MALFORMED_FUNCTION_CALL',
+      'STOP_REASON_MALFORMED_FUNCTION_CALL',
+    ]) {
+      const enumErr = classifyCascadeError({
+        userErrorMessage: 'Agent execution terminated due to error.',
+        shortError: `provider stopped with ${enumToken}`,
+      });
+      assert.equal(enumErr.code, 'unavailable', enumToken);
+      assert.equal(enumErr.retryable, true, enumToken);
+      assert.match(enumErr.message, /^provider stopped with: malformed_response:/, enumToken);
+    }
+
+    // 4d. !hasExplicitAuthSignal guard: explicit 401 / UNAUTHENTICATED overrides malformed wording
+    for (const authInput of [
+      {
+        httpStatus: 401,
+        shortError:
+          'A response attempt was discarded because it contained an improperly formatted function call: Malformed function call',
+      },
+      {
+        errorCode: 'UNAUTHENTICATED',
+        shortError:
+          'provider stopped with FINISH_REASON_MALFORMED_FUNCTION_CALL',
+      },
+    ]) {
+      const authErr = classifyCascadeError(authInput);
+      assert.equal(authErr.code, 'unauthenticated');
+      assert.equal(authErr.retryable, false);
+    }
+
+    // 5a. TurnCoordinator end-to-end: streamed CORTEX_STEP_TYPE_ERROR_MESSAGE with malformed function call
+    const streamedStub = createStubClient();
+    const streamedCoordinator = new TurnCoordinator({
+      client: streamedStub.client,
+      cascadeId: 'cascade-streamed-malformed',
+      baselineStepCount: 0,
+    });
+    const streamedPromise = collectEvents(
+      streamedCoordinator.start({
+        items: [{ text: 'Trigger malformed function call' }],
+        modelEnum: 'MODEL_PLACEHOLDER_M18',
+      }),
+    );
+    await streamedStub.streamStarted;
+    await new Promise((r) => setTimeout(r, 10));
+    streamedStub.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: {
+            indices: [1],
+            steps: [
+              {
+                type: 'CORTEX_STEP_TYPE_ERROR_MESSAGE',
+                errorMessage: {
+                  error: {
+                    userErrorMessage: 'Agent execution terminated due to error.',
+                    shortError:
+                      'A response attempt was discarded because it contained an improperly formatted function call: Malformed function call',
+                  },
+                },
+              },
+            ],
+          },
+        },
+      },
+    });
+    const streamedEvents = await streamedPromise;
+    assert.equal(streamedEvents.length, 1);
+    assert.equal(streamedEvents[0].type, 'error');
+    assert.equal(streamedEvents[0].error.code, 'unavailable');
+    assert.equal(streamedEvents[0].error.retryable, true);
+    assert.match(streamedEvents[0].error.message, /^provider stopped with: malformed_response:/);
+
+    // 5b. TurnCoordinator end-to-end: unstreamed CORTEX_STEP_TYPE_ERROR_MESSAGE discovered only via GetCascadeTrajectorySteps in #settleIdle
+    const unstreamedSteps = [
+      {
+        type: 'CORTEX_STEP_TYPE_USER_INPUT',
+        status: 'CORTEX_STEP_STATUS_DONE',
+      },
+      {
+        type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+        status: 'CORTEX_STEP_STATUS_DONE',
+        plannerResponse: { response: 'Partial thought before unstreamed error' },
+      },
+      {
+        type: 'CORTEX_STEP_TYPE_ERROR_MESSAGE',
+        status: 'CORTEX_STEP_STATUS_ERROR',
+        errorMessage: {
+          error: {
+            userErrorMessage: 'Agent execution terminated due to error.',
+            shortError:
+              'agent executor error: generating and executing: A response attempt was discarded because it contained an improperly formatted function call: Malformed function call',
+          },
+        },
+      },
+    ];
+    const runUnstreamedIdleTurn = async ({
+      cascadeId,
+      steps,
+      getCascadeTrajectoryGeneratorMetadata,
+      allowEmptyOutput,
+    }) => {
+      const stub = createStubClient({
+        steps,
+        ...(getCascadeTrajectoryGeneratorMetadata
+          ? { getCascadeTrajectoryGeneratorMetadata }
+          : {}),
+      });
+      const coordinator = new TurnCoordinator({
+        client: stub.client,
+        cascadeId,
+        baselineStepCount: 0,
+        baselineMetaCount: 0,
+        ...(allowEmptyOutput !== undefined ? { allowEmptyOutput } : {}),
+      });
+      const eventsPromise = collectEvents(
+        coordinator.start({
+          items: [{ text: `Trigger ${cascadeId}` }],
+          modelEnum: 'MODEL_PLACEHOLDER_M18',
+        }),
+      );
+      await stub.streamStarted;
+      await new Promise((r) => setTimeout(r, 10));
+      // Stream delivers only RUNNING -> IDLE without ever pushing the ERROR_MESSAGE step
+      stub.pushFrame({
+        update: {
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [0],
+              steps: [steps[0]],
+            },
+          },
+        },
+      });
+      stub.pushFrame({
+        update: {
+          status: 'CASCADE_RUN_STATUS_IDLE',
+        },
+      });
+      return eventsPromise;
+    };
+
+    const unstreamedEvents = await runUnstreamedIdleTurn({
+      cascadeId: 'cascade-unstreamed-err',
+      steps: unstreamedSteps,
+    });
+    assert.equal(unstreamedEvents.some((e) => e.type === 'done'), false);
+    assert.equal(unstreamedEvents.some((e) => e.type === 'text_delta'), false);
+    const errEv = unstreamedEvents.find((e) => e.type === 'error');
+    assert.ok(errEv, 'Expected error event from unstreamed ERROR_MESSAGE step');
+    assert.equal(errEv.error.code, 'unavailable');
+    assert.equal(errEv.error.retryable, true);
+    assert.match(errEv.error.message, /^provider stopped with: malformed_response:/);
+    assert.equal(errEv.error.message.includes('Malformed function call'), true);
+
+    // 5c. detectSilentContextTruncation takes precedence over unstreamed ERROR_MESSAGE (protocol_error)
+    const truncPrecedenceEvents = await runUnstreamedIdleTurn({
+      cascadeId: 'cascade-unstreamed-trunc-precedence',
+      steps: unstreamedSteps,
+      async getCascadeTrajectoryGeneratorMetadata() {
+        return {
+          generatorMetadata: [
+            {
+              chatModel: {
+                chatStartMetadata: {
+                  startStepIndex: 1,
+                  stepsCoveredByCheckpoint: [0],
+                },
+              },
+            },
+          ],
+        };
+      },
+    });
+    assert.equal(truncPrecedenceEvents.some((e) => e.type === 'done'), false);
+    assert.equal(
+      truncPrecedenceEvents.some((e) => e.type === 'error' && isSilentContextTruncationError(e.error)),
+      true,
+    );
+
+    // 5d. Unstreamed ERROR_MESSAGE still fails closed when allowEmptyOutput: true
+    const allowEmptyErrEvents = await runUnstreamedIdleTurn({
+      cascadeId: 'cascade-unstreamed-allow-empty',
+      steps: unstreamedSteps,
+      allowEmptyOutput: true,
+    });
+    assert.equal(allowEmptyErrEvents.some((e) => e.type === 'done'), false);
+    const allowEmptyErr = allowEmptyErrEvents.find((e) => e.type === 'error');
+    assert.ok(allowEmptyErr);
+    assert.equal(allowEmptyErr.error.code, 'unavailable');
+    assert.equal(allowEmptyErr.error.retryable, true);
+    assert.match(allowEmptyErr.error.message, /^provider stopped with: malformed_response:/);
+  });
+
   it('cancel() and cancel({ skipRpc: true }) clean up parked calls & streams deterministically', async () => {
     // Subcase A: cancel({ skipRpc: true }) performs local cleanup with ZERO network RPCs
     const stubSkip = createStubClient();

@@ -533,6 +533,26 @@ const TRANSIENT_UNAVAILABLE_RE =
 const AUTH_FAILURE_RE =
   /\b(?:unauthenticated|unauthorized|permission[ _-]?denied|invalid[ _-]?(?:api[ _-]?key|credentials?|auth|oauth|access[ _-]?token)|expired[ _-]?(?:token|credentials?|oauth)|login required|not logged in)\b/i;
 
+const GENERIC_AGENT_EXECUTION_ERROR_RE = /^agent execution terminated due to error\.?$/i;
+
+const MALFORMED_RESPONSE_PREFIX_RE = /^provider stopped with:\s*malformed_response\b/i;
+
+const TRANSIENT_MALFORMED_RESPONSE_RE =
+  /\b(?:improperly formatted function call|malformed function call|discarded due to a generation error|discarded due to an unspecified provider stop reason|response stopped due to an unspecified|provider stopped with:\s*malformed_response)\b|(?:\b|_)malformed_function_call\b/i;
+
+const STACK_TRACE_MARKER_RE = /\r?\n(?:Wraps:\s*)?\(\d+\)\s+attached stack trace\b/i;
+const ECHOED_MALFORMED_CALL_RE =
+  /((?:improperly formatted function call|malformed[ _]function[ _]call)\s*:)[\s\S]*$/i;
+
+function stripAttachedStackTrace(text: string): string {
+  const match = STACK_TRACE_MARKER_RE.exec(text);
+  return match !== null && match.index > 0 ? text.slice(0, match.index).trimEnd() : text;
+}
+
+function stripEchoedMalformedCallPayload(text: string): string {
+  return text.replace(ECHOED_MALFORMED_CALL_RE, '$1 [omitted]');
+}
+
 function hasShortRetryHint(text: string): boolean {
   const match = SHORT_RETRY_HINT_RE.exec(text);
   if (!match) {
@@ -577,9 +597,14 @@ export function classifyCascadeError(input: CascadeErrorInput | unknown): LgsvrE
     }
     if (
       input.code === 'unavailable' &&
-      input.message === 'provider stopped with: malformed_response'
+      input.retryable &&
+      MALFORMED_RESPONSE_PREFIX_RE.test(input.message)
     ) {
-      return input;
+      return new LgsvrError('unavailable', redactSecrets(input.message), {
+        httpStatus: input.httpStatus,
+        retryable: true,
+        cause: input.cause,
+      });
     }
     return classifyCascadeError({
       httpStatus: input.httpStatus,
@@ -606,13 +631,19 @@ export function classifyCascadeError(input: CascadeErrorInput | unknown): LgsvrE
     .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
     .map((s) => redactSecrets(s.trim()));
 
-  const primaryDetail = candidates[0] ?? 'Cascade reported an error';
+  const rawPrimaryDetail =
+    candidates.find((c) => !GENERIC_AGENT_EXECUTION_ERROR_RE.test(c)) ??
+    candidates[0] ??
+    'Cascade reported an error';
+  const primaryDetail = stripAttachedStackTrace(rawPrimaryDetail);
   const { grpcCode, httpStatus, upperCode } = parseErrorCodes(
     normalized.errorCode,
     normalized.httpStatus,
   );
 
-  const combinedParts = [...candidates];
+  const combinedParts = candidates.map((c) =>
+    stripEchoedMalformedCallPayload(stripAttachedStackTrace(c)),
+  );
   if (upperCode !== undefined) {
     combinedParts.push(redactSecrets(upperCode));
   }
@@ -705,6 +736,18 @@ export function classifyCascadeError(input: CascadeErrorInput | unknown): LgsvrE
     upperCode?.includes('UNAUTHENTICATED') === true ||
     upperCode?.includes('PERMISSION_DENIED') === true ||
     AUTH_FAILURE_RE.test(combined);
+
+  // 3b. Transient OneHarness malformed / discarded model output -> unavailable (retryable)
+  if (!hasExplicitAuthSignal && TRANSIENT_MALFORMED_RESPONSE_RE.test(combined)) {
+    const message = MALFORMED_RESPONSE_PREFIX_RE.test(primaryDetail)
+      ? primaryDetail
+      : withNormalizedPrefix('provider stopped with: malformed_response:', primaryDetail);
+    return new LgsvrError('unavailable', message, {
+      httpStatus,
+      retryable: true,
+      cause: normalized.cause,
+    });
+  }
 
   // 4. Transient Upstream / Capacity / Transport (5xx / Overload / Network)
   const isTransientHttp =
@@ -2731,6 +2774,13 @@ export class TurnCoordinator implements ActiveTurnHandle {
       if (truncationErr !== null) {
         this.#silentTruncationDetected = true;
         this.#failTurn(truncationErr);
+        return;
+      }
+      const unstreamedErrorStep = newSteps.find(
+        (step) => step?.type === 'CORTEX_STEP_TYPE_ERROR_MESSAGE',
+      );
+      if (unstreamedErrorStep) {
+        this.#processErrorStep(unstreamedErrorStep);
         return;
       }
       const finalMetaCount = allMeta.length;

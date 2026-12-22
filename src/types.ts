@@ -374,6 +374,14 @@ export type GetAuthStatusRequest = EmptyObject;
 export interface GetAuthStatusResponse {
   authResult?: {
     hasValidAuth?: boolean;
+    uiMessage?: string;
+    generalError?: Record<string, unknown>;
+    ineligible?: Record<string, unknown>;
+    verificationRequired?: Record<string, unknown>;
+    tosViolation?: Record<string, unknown>;
+    projectRequired?: Record<string, unknown>;
+    headlessAuthRequired?: Record<string, unknown>;
+    licenseRequired?: Record<string, unknown>;
   };
 }
 

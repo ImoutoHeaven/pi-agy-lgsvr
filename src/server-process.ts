@@ -45,11 +45,35 @@ import {
   reportError,
   resolveConfig,
 } from './types.ts';
-import type { LgsvrConfig, LgsvrConfigInput, ServerHandle } from './types.ts';
+import type {
+  GetAuthStatusResponse,
+  LgsvrConfig,
+  LgsvrConfigInput,
+  ServerHandle,
+} from './types.ts';
 
 const DEFAULT_MAX_LAUNCH_ATTEMPTS = 4;
 const DEFAULT_POLL_INTERVAL_MS = 100;
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 2_000;
+const DEFAULT_PROBE_TIMEOUT_MS = 5_000;
+const MAX_PROBE_DETAIL_CHARS = 512;
+const BARE_UNAUTH_CONFIRM_PROBES = 3;
+const PERMANENT_AUTH_ONEOF_KEYS = [
+  'tosViolation',
+  'ineligible',
+  'verificationRequired',
+  'projectRequired',
+  'headlessAuthRequired',
+  'licenseRequired',
+] as const;
+const HARD_TERMINAL_AUTH_MESSAGE_RE =
+  /\b(?:invalid_grant|unauthorized_client|revoked|account suspended)\b|personal plans are not allowed|doesn'?t have access to antigravity|disabled by mdm policy/i;
+
+const TRANSIENT_AUTH_TRANSPORT_RE =
+  /\b(?:dial tcp|read tcp|write tcp|wsarecv|wsasend|connectex|forcibly closed|no such host|temporary failure in name resolution|broken pipe|network is unreachable|i\/o timeout|timed? out|timeout|deadline[ _-]?exceeded|connection (?:reset|refused|closed|aborted|lost)|econnreset|econnrefused|econnaborted|etimedout|epipe|enotfound|eai_again|eof|tls handshake|proxy|407|429|500|502|503|504|service unavailable|temporarily unavailable|too many requests|rate[ _-]?limit|try again later|refreshing|retrying)\b/i;
+
+const SOFT_TERMINAL_AUTH_MESSAGE_RE =
+  /\b(?:unauthenticated|unauthorized|not authorized|permission[ _-]?denied|access denied|login required|not logged in|logged out|not signed in|signed out|verification required|invalid[ _-]?(?:credentials?|oauth|token)|expired[ _-]?(?:token|credentials?|oauth)|(?:please|must|need to)\s+sign in|sign in (?:required|again|to continue))\b/i;
 const MAX_DIAGNOSTIC_BYTES = 4_096;
 const RECLAIM_STALE_MS = 10_000;
 const RECLAIM_MAX_ATTEMPTS = 3;
@@ -1100,6 +1124,109 @@ function reportKillError(scope: string, err: unknown): void {
   if ((err as NodeJS.ErrnoException | null)?.code !== 'ESRCH') reportError(scope, err);
 }
 
+type AuthStatusFailure =
+  | { kind: 'permanent'; detail: string }
+  | { kind: 'transient'; detail: string }
+  | { kind: 'bare_no_auth'; detail: string };
+
+function isTerminalAuthMessage(fullMessage: string): boolean {
+  if (HARD_TERMINAL_AUTH_MESSAGE_RE.test(fullMessage)) {
+    return true;
+  }
+  if (TRANSIENT_AUTH_TRANSPORT_RE.test(fullMessage)) {
+    return false;
+  }
+  return SOFT_TERMINAL_AUTH_MESSAGE_RE.test(fullMessage);
+}
+
+function extractRedactedRecordDetail(
+  record: Record<string, unknown>,
+  secretsToRedact: readonly string[],
+): string {
+  const msg =
+    typeof record['message'] === 'string' && record['message'].trim().length > 0
+      ? redactSecrets(record['message'], secretsToRedact).trim()
+      : '';
+  const reason =
+    typeof record['reason'] === 'string' && record['reason'].trim().length > 0
+      ? redactSecrets(record['reason'], secretsToRedact).trim()
+      : '';
+  if (msg.length > 0 && reason.length > 0 && msg !== reason) {
+    return `${msg} (${reason})`;
+  }
+  return msg || reason;
+}
+
+function classifyAuthStatusFailure(
+  authResult: GetAuthStatusResponse['authResult'],
+  secretsToRedact: readonly string[],
+): AuthStatusFailure {
+  const fullUiMessage =
+    typeof authResult?.uiMessage === 'string'
+      ? redactSecrets(authResult.uiMessage.trim(), secretsToRedact)
+      : '';
+
+  for (const key of PERMANENT_AUTH_ONEOF_KEYS) {
+    const record = authResult?.[key];
+    if (isPlainRecord(record)) {
+      const fullDetail = fullUiMessage || extractRedactedRecordDetail(record, secretsToRedact);
+      const detail = fullDetail.slice(0, MAX_PROBE_DETAIL_CHARS);
+      return {
+        kind: 'permanent',
+        detail:
+          detail.length > 0
+            ? `Language server does not have valid authentication (GetAuthStatus ${key}: ${detail})`
+            : `Language server does not have valid authentication (GetAuthStatus ${key})`,
+      };
+    }
+  }
+
+  const generalErrorRecord = isPlainRecord(authResult?.generalError)
+    ? authResult.generalError
+    : undefined;
+  const hasGeneralError = generalErrorRecord !== undefined;
+  const generalErrorDetail = hasGeneralError
+    ? extractRedactedRecordDetail(generalErrorRecord, secretsToRedact)
+    : '';
+  const combinedDetail = [fullUiMessage, generalErrorDetail]
+    .filter((part) => part.length > 0)
+    .join(' | ');
+
+  if (combinedDetail.length > 0 && isTerminalAuthMessage(combinedDetail)) {
+    const rawDetail =
+      fullUiMessage.length > 0 &&
+      generalErrorDetail.length > 0 &&
+      fullUiMessage !== generalErrorDetail
+        ? `${fullUiMessage} (${generalErrorDetail})`
+        : fullUiMessage || generalErrorDetail;
+    return {
+      kind: 'permanent',
+      detail: `Language server does not have valid authentication (GetAuthStatus: ${rawDetail.slice(0, MAX_PROBE_DETAIL_CHARS)})`,
+    };
+  }
+
+  if (hasGeneralError || fullUiMessage.length > 0) {
+    const rawDetail =
+      fullUiMessage.length > 0 &&
+      generalErrorDetail.length > 0 &&
+      fullUiMessage !== generalErrorDetail
+        ? `${fullUiMessage} (${generalErrorDetail})`
+        : fullUiMessage || generalErrorDetail;
+    return {
+      kind: 'transient',
+      detail:
+        rawDetail.length > 0
+          ? `GetAuthStatus transient failure: ${rawDetail.slice(0, MAX_PROBE_DETAIL_CHARS)}`
+          : 'GetAuthStatus returned generalError',
+    };
+  }
+
+  return {
+    kind: 'bare_no_auth',
+    detail: 'Language server does not have valid authentication (GetAuthStatus hasValidAuth !== true)',
+  };
+}
+
 async function launchSingleAttempt(params: {
   commandPath: string;
   binDir: string;
@@ -1278,11 +1405,12 @@ async function launchSingleAttempt(params: {
     const client = new ConnectClient({
       baseUrl,
       csrfToken,
-      unaryTimeoutMs: Math.min(2_000, config.startupTimeoutMs),
+      unaryTimeoutMs: Math.min(DEFAULT_PROBE_TIMEOUT_MS, config.startupTimeoutMs),
       maxFrameBytes: config.maxFrameBytes,
     });
 
     const deadline = Date.now() + config.startupTimeoutMs;
+    let consecutiveBareUnauth = 0;
 
     while (true) {
       if (signal?.aborted) {
@@ -1311,18 +1439,26 @@ async function launchSingleAttempt(params: {
         const authRes = await client.getAuthStatus(
           {},
           {
-            timeoutMs: Math.min(2_000, Math.max(100, remainingMs)),
+            timeoutMs: Math.min(DEFAULT_PROBE_TIMEOUT_MS, Math.max(100, remainingMs)),
             signal: probeAbort.signal,
           },
         );
-        if (authRes.authResult?.hasValidAuth !== true) {
-          throw new LgsvrError(
-            'unauthenticated',
-            'Language server does not have valid authentication (GetAuthStatus hasValidAuth !== true)',
-            { retryable: false },
-          );
+        if (authRes.authResult?.hasValidAuth === true) {
+          break;
         }
-        break;
+        const failure = classifyAuthStatusFailure(authRes.authResult, secretsToRedact);
+        if (failure.kind === 'permanent') {
+          throw new LgsvrError('unauthenticated', failure.detail, { retryable: false });
+        }
+        if (failure.kind === 'bare_no_auth') {
+          consecutiveBareUnauth += 1;
+          if (consecutiveBareUnauth >= BARE_UNAUTH_CONFIRM_PROBES) {
+            throw new LgsvrError('unauthenticated', failure.detail, { retryable: false });
+          }
+        } else {
+          consecutiveBareUnauth = 0;
+        }
+        lastProbe = failure.detail;
       } catch (err) {
         if (signal?.aborted) {
           throw new LgsvrError('canceled', 'Language server startup canceled', {
@@ -1334,11 +1470,16 @@ async function launchSingleAttempt(params: {
         if (err instanceof LgsvrError && err.code === 'unauthenticated') {
           throw err;
         }
-        lastProbe = redactSecrets(err instanceof Error ? err.message : String(err), secretsToRedact).slice(0, 512);
-        const sleepMs = Math.min(pollIntervalMs, Math.max(0, deadline - Date.now()));
-        if (sleepMs > 0) {
-          await sleepInterruptible(sleepMs, probeAbort.signal);
-        }
+        consecutiveBareUnauth = 0;
+        lastProbe = redactSecrets(err instanceof Error ? err.message : String(err), secretsToRedact).slice(
+          0,
+          MAX_PROBE_DETAIL_CHARS,
+        );
+      }
+
+      const sleepMs = Math.min(pollIntervalMs, Math.max(0, deadline - Date.now()));
+      if (sleepMs > 0) {
+        await sleepInterruptible(sleepMs, probeAbort.signal);
       }
     }
 
