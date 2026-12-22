@@ -20,7 +20,18 @@ const CURATED_MOD_CHECKS = [
     patchCount: 1,
     requiredSymbolSuffixes: ['fork.requireForkAtTurnBoundary'],
   },
-  { name: 'context-1m', patchCount: 3 },
+  {
+    name: 'context-1m',
+    patchCount: 6,
+    requiredSymbolSuffixes: [
+      'model_config.ModelDetailsToModelInfo',
+      'utils.GetCheckpointConfig',
+      'config.applyCheckpointExperimentOverride',
+      '(*TrajectoryChatConverter).TrajectoryToChatMessages',
+      'serializers.DefaultSerializer.serialize',
+      'serializers.DefaultSerializer.finalizeMCDI',
+    ],
+  },
   {
     name: 'no-fork-notice',
     patchCount: 1,

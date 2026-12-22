@@ -40,6 +40,7 @@ import {
   getEnvCaseInsensitive,
   isPlainRecord,
   LgsvrError,
+  MAX_TIMEOUT_MS,
   redactSecrets,
   reportError,
   resolveConfig,
@@ -826,10 +827,17 @@ function isChildAlive(child: ChildProcess): boolean {
   return child.exitCode === null && child.signalCode === null;
 }
 
+function normalizeShutdownTimeoutMs(timeoutMs: number): number {
+  return typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs >= 0
+    ? Math.min(MAX_TIMEOUT_MS, timeoutMs)
+    : DEFAULT_SHUTDOWN_TIMEOUT_MS;
+}
+
 function waitForChildExit(child: ChildProcess, timeoutMs: number): Promise<boolean> {
   if (!isChildAlive(child)) {
     return Promise.resolve(true);
   }
+  const safeTimeoutMs = normalizeShutdownTimeoutMs(timeoutMs);
   return new Promise<boolean>((resolveWait) => {
     let settled = false;
     const onDone = (): void => {
@@ -850,7 +858,7 @@ function waitForChildExit(child: ChildProcess, timeoutMs: number): Promise<boole
       child.off('exit', onDone);
       child.off('close', onDone);
       resolveWait(!isChildAlive(child));
-    }, Math.max(0, timeoutMs));
+    }, safeTimeoutMs);
     timer.unref();
     child.once('exit', onDone);
     child.once('close', onDone);
@@ -888,7 +896,7 @@ function runForceTaskkill(pid: number, timeoutMs: number): Promise<boolean> {
         reportKillError('server: stop taskkill', err);
       }
       finish(false);
-    }, Math.max(200, timeoutMs));
+    }, Math.max(200, normalizeShutdownTimeoutMs(timeoutMs)));
     timer.unref();
 
     killer.once('error', (err) => {
@@ -1003,7 +1011,8 @@ async function terminateProcessTree(child: ChildProcess, shutdownTimeoutMs: numb
 }
 
 async function waitForPidExit(pid: number, timeoutMs: number): Promise<boolean> {
-  const deadline = Date.now() + Math.max(0, timeoutMs);
+  const safeTimeoutMs = normalizeShutdownTimeoutMs(timeoutMs);
+  const deadline = Date.now() + safeTimeoutMs;
   while (isPidAliveSync(pid)) {
     if (Date.now() >= deadline) {
       return !isPidAliveSync(pid);
@@ -1026,10 +1035,11 @@ export async function terminatePidTree(
   if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid || !isPidAliveSync(pid)) {
     return;
   }
+  const safeTimeoutMs = normalizeShutdownTimeoutMs(timeoutMs);
 
   if (process.platform === 'win32') {
-    await runForceTaskkill(pid, timeoutMs);
-    if (await waitForPidExit(pid, timeoutMs)) {
+    await runForceTaskkill(pid, safeTimeoutMs);
+    if (await waitForPidExit(pid, safeTimeoutMs)) {
       return;
     }
     try {
@@ -1052,7 +1062,7 @@ export async function terminatePidTree(
     }
   }
 
-  if (await waitForPidExit(pid, timeoutMs)) {
+  if (await waitForPidExit(pid, safeTimeoutMs)) {
     return;
   }
 
@@ -1387,7 +1397,9 @@ export async function startLanguageServer(
   const spawnFn = options.spawnImpl ?? spawn;
   const allocatePort = options.allocatePortImpl ?? allocateEphemeralPort;
   const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
-  const shutdownTimeoutMs = options.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS;
+  const shutdownTimeoutMs = normalizeShutdownTimeoutMs(
+    options.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS,
+  );
   const maxAttempts = Math.max(1, options.maxAttempts ?? DEFAULT_MAX_LAUNCH_ATTEMPTS);
 
   // 1. Fail-closed Doorstop preflight (no bypass path).

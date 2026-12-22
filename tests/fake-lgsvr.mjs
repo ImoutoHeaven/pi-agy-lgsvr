@@ -342,6 +342,9 @@ export async function createFakeLgsvr(options = {}) {
   let extraForkSteps = Array.isArray(options.extraForkSteps)
     ? structuredClone(options.extraForkSteps)
     : [];
+  let extraForkMeta = Array.isArray(options.extraForkMeta)
+    ? structuredClone(options.extraForkMeta)
+    : [];
   let failNextGetSteps = false;
   let failNextSteerSend = false;
   const sendInitialIdle = options.sendInitialIdle ?? true;
@@ -1350,6 +1353,12 @@ export async function createFakeLgsvr(options = {}) {
               forkedSteps.push(structuredClone(extra));
             }
           }
+          if (extraForkMeta.length > 0) {
+            for (const meta of extraForkMeta) {
+              nextMeta.push(structuredClone(meta));
+              nextIndices.push(Math.max(0, forkedSteps.length - 1));
+            }
+          }
           const forkedRecord = {
             cascadeId: newCascadeId,
             model: source.model,
@@ -1537,6 +1546,9 @@ export async function createFakeLgsvr(options = {}) {
     },
     setExtraForkSteps(steps) {
       extraForkSteps = Array.isArray(steps) ? structuredClone(steps) : [];
+    },
+    setExtraForkMeta(meta) {
+      extraForkMeta = Array.isArray(meta) ? structuredClone(meta) : [];
     },
     setFailNextGetSteps(val) {
       failNextGetSteps = Boolean(val);

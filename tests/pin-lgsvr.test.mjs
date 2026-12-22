@@ -11,7 +11,6 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
-  renameSync,
   rmSync,
   symlinkSync,
   unlinkSync,
@@ -333,7 +332,7 @@ test('pins controlled 22-mod layout offline, verifies via --check (CLI & in-proc
     // 2. --check succeeds (even when doorstop.log exists)
     writeFileSync(
       join(destDir, 'lgsvr-mods', 'doorstop.log'),
-      '[pid=99] [OK] context-1m (3 patches applied, first=0x1000)\r\n',
+      '[pid=99] [OK] context-1m (6 patches applied, first=0x1000)\r\n',
       'utf8',
     );
     assert.doesNotThrow(() => runPinLgsvr(['--check', '--dest', destDir]));
@@ -496,30 +495,24 @@ test('rolls back installed files and restores previous read-only binaries and mo
 
 test('rejects symlinked doorstop/build before spawning build.mjs when --dll is omitted', () => {
   const ws = makeWorkspace();
-  const doorstopBuildDir = join(REPO_ROOT, 'doorstop', 'build');
-  const doorstopBuildBackup = join(REPO_ROOT, 'doorstop', `.build-backup-test-${process.pid}`);
-  const hadExistingBuildDir = lstatSync(doorstopBuildDir, { throwIfNoEntry: false }) !== undefined;
-
-  if (hadExistingBuildDir) {
-    renameSync(doorstopBuildDir, doorstopBuildBackup);
-  }
-
   try {
     const symlinkTarget = join(ws.root, 'untrusted-build-target');
+    const symlinkBuildDir = join(ws.root, 'doorstop-build');
     mkdirSync(symlinkTarget, { recursive: true });
-    createDirSymlink(symlinkTarget, doorstopBuildDir);
+    createDirSymlink(symlinkTarget, symlinkBuildDir);
 
     assert.throws(
-      () => runPinLgsvr(['--source', ws.exeV1, '--dest', join(ws.root, 'default-dll-dest')]),
+      () =>
+        runPinLgsvr(
+          ['--source', ws.exeV1, '--dest', join(ws.root, 'default-dll-dest')],
+          process.env,
+          { defaultDllPath: join(symlinkBuildDir, 'dbghelp.dll') },
+        ),
       /symlink/i,
     );
     // Verify build.mjs / gcc never ran or wrote files through the symlinked build directory
     assert.deepEqual(readdirSync(symlinkTarget), []);
   } finally {
-    rmSync(doorstopBuildDir, { recursive: true, force: true });
-    if (hadExistingBuildDir) {
-      renameSync(doorstopBuildBackup, doorstopBuildDir);
-    }
     ws.cleanup();
   }
 });

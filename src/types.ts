@@ -77,7 +77,7 @@ export function redactSecrets(input: string, extraSecrets?: readonly string[]): 
     '$1[REDACTED]',
   );
   out = out.replace(
-    /"(access_token|refresh_token|id_token|client_secret|api_key|private_key|authorization|token|password|secret)"\s*:\s*"[^"]*"/gi,
+    /"(access_token|refresh_token|id_token|client_secret|api_key|private_key|authorization|token|password|secret)"\s*:\s*"(?:\\.|[^"\\])*"/gi,
     '"$1":"[REDACTED]"',
   );
   return out;
@@ -230,22 +230,87 @@ export const DEFAULT_CONFIG: LgsvrConfig = {
   ideVersion: '2.40.0',
 };
 
+export const MAX_TIMEOUT_MS = 2_147_483_647;
+
 export function normalizeMaxParallelTools(raw: number | undefined): number {
   return typeof raw === 'number' && Number.isFinite(raw)
     ? Math.min(64, Math.max(1, Math.trunc(raw)))
     : DEFAULT_CONFIG.maxParallelTools;
 }
 
+function normalizePositiveInt(
+  raw: number | undefined,
+  fallback: number,
+  max?: number,
+): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    return fallback;
+  }
+  const truncated = Math.trunc(raw);
+  if (truncated <= 0) {
+    return fallback;
+  }
+  return max !== undefined ? Math.min(max, truncated) : truncated;
+}
+
+function normalizeNonNegativeInt(
+  raw: number | undefined,
+  fallback: number,
+  max?: number,
+): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) {
+    return fallback;
+  }
+  const truncated = Math.trunc(raw);
+  const normalized = truncated === 0 ? 0 : truncated;
+  return max !== undefined ? Math.min(max, normalized) : normalized;
+}
+
 export function resolveConfig(input?: LgsvrConfigInput): LgsvrConfig {
   if (!input) {
     return DEFAULT_CONFIG;
   }
+  const startupTimeoutMs = normalizePositiveInt(
+    input.startupTimeoutMs,
+    DEFAULT_CONFIG.startupTimeoutMs,
+    MAX_TIMEOUT_MS,
+  );
+  const unaryTimeoutMs = normalizePositiveInt(
+    input.unaryTimeoutMs,
+    DEFAULT_CONFIG.unaryTimeoutMs,
+    MAX_TIMEOUT_MS,
+  );
+  const cancelTimeoutMs = normalizePositiveInt(
+    input.cancelTimeoutMs,
+    DEFAULT_CONFIG.cancelTimeoutMs,
+    MAX_TIMEOUT_MS,
+  );
+  const quotaTtlMs = normalizeNonNegativeInt(input.quotaTtlMs, DEFAULT_CONFIG.quotaTtlMs);
+  const idleSessionTtlMs = normalizeNonNegativeInt(
+    input.idleSessionTtlMs,
+    DEFAULT_CONFIG.idleSessionTtlMs,
+  );
   const rawMaxLiveSessions = input.maxLiveSessions;
   const maxLiveSessions =
     typeof rawMaxLiveSessions === 'number' && Number.isFinite(rawMaxLiveSessions)
       ? Math.min(256, Math.max(1, Math.trunc(rawMaxLiveSessions)))
       : DEFAULT_CONFIG.maxLiveSessions;
   const maxParallelTools = normalizeMaxParallelTools(input.maxParallelTools);
+  const microSettleMs = normalizeNonNegativeInt(
+    input.microSettleMs,
+    DEFAULT_CONFIG.microSettleMs,
+    MAX_TIMEOUT_MS,
+  );
+  const sseKeepaliveMs = normalizeNonNegativeInt(
+    input.sseKeepaliveMs,
+    DEFAULT_CONFIG.sseKeepaliveMs,
+    MAX_TIMEOUT_MS,
+  );
+  const maxFrameBytes = normalizePositiveInt(input.maxFrameBytes, DEFAULT_CONFIG.maxFrameBytes);
+  const maxMcpBodyBytes = normalizePositiveInt(
+    input.maxMcpBodyBytes,
+    DEFAULT_CONFIG.maxMcpBodyBytes,
+  );
   const rawContinuations = input.longDecodeContinuations;
   const longDecodeContinuations =
     typeof rawContinuations === 'number' && Number.isFinite(rawContinuations)
@@ -254,13 +319,25 @@ export function resolveConfig(input?: LgsvrConfigInput): LgsvrConfig {
   const rawInactivity = input.turnInactivityTimeoutMs;
   const turnInactivityTimeoutMs =
     typeof rawInactivity === 'number' && Number.isFinite(rawInactivity)
-      ? Math.max(0, Math.trunc(rawInactivity))
+      ? Math.min(MAX_TIMEOUT_MS, Math.max(0, Math.trunc(rawInactivity)))
       : DEFAULT_CONFIG.turnInactivityTimeoutMs;
+  const definedInput: LgsvrConfigInput = Object.fromEntries(
+    Object.entries(input).filter(([, value]) => value !== undefined),
+  ) as LgsvrConfigInput;
   return {
     ...DEFAULT_CONFIG,
-    ...input,
+    ...definedInput,
+    startupTimeoutMs,
+    unaryTimeoutMs,
+    cancelTimeoutMs,
+    quotaTtlMs,
+    idleSessionTtlMs,
     maxLiveSessions,
     maxParallelTools,
+    microSettleMs,
+    sseKeepaliveMs,
+    maxFrameBytes,
+    maxMcpBodyBytes,
     longDecodeContinuations,
     turnInactivityTimeoutMs,
   };
@@ -506,9 +583,30 @@ export interface GetCascadeTrajectoryGeneratorMetadataRequest {
   cascadeId: string;
 }
 
+export type TruncationReason =
+  | 'TRUNCATION_REASON_UNSPECIFIED'
+  | 'TRUNCATION_REASON_PROMPT_CACHE_TTL_EXPIRED'
+  | 'TRUNCATION_REASON_MAX_TOKEN_LIMIT'
+  | (string & {})
+  | number;
+
+export interface ContextWindowMetadata {
+  estimatedTokensUsed?: number;
+  truncationReason?: TruncationReason;
+  maxContextTokens?: number;
+}
+
+export interface ChatStartMetadata {
+  startStepIndex?: number;
+  checkpointIndex?: number;
+  stepsCoveredByCheckpoint?: readonly number[];
+  contextWindowMetadata?: ContextWindowMetadata;
+}
+
 export interface GeneratorMetadataEntry {
   chatModel?: {
     usage?: CortexStepUsage;
+    chatStartMetadata?: ChatStartMetadata;
   };
 }
 
@@ -681,6 +779,7 @@ export interface ActiveTurnHandle {
   readonly activePlannerStepIndex: number;
   readonly phaseMetaWatermark: number;
   readonly settledDeltaSteps: readonly CortexStep[] | undefined;
+  readonly silentTruncationDetected: boolean;
   expectedPreToolPrefixKeys: string[];
   handleToolCall: McpToolCallHandler;
   noteShortCircuitedToolCall(rawName: string, rawArgs: Record<string, unknown>): void;

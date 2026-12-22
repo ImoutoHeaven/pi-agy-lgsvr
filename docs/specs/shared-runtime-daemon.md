@@ -151,15 +151,15 @@ The module DAG is strictly lower-triangular: `L0 -> L1 -> L2 -> L3 -> L3.5 -> L4
 | `/v1/health` | `GET` | — | `200` `{ ok: true, pid, buildHash, commandPath, toolsetKey, toolsetDigest, draining, status, quotaDisplayMode, models }` |
 | `/v1/lease` | `GET` | `?clientId=<uuid>` | `200` `text/event-stream`: initial `event: snapshot` (`{ status, models, quotaDisplayMode }`), live `event: models`, `event: quotaMode`, `event: running`, `event: draining`, and `: keepalive` every 15s |
 | `/v1/turn` | `POST` | `{ clientId, request: Omit<RuntimeTurnRequest, 'signal'>, preAborted?: boolean }` | `200` `application/x-ndjson`: one JSON line per `TurnEvent` (`error` events carry `SerializedLgsvrError`). Validates `request` & `request.tools` shape first (`400 invalid_argument` if malformed), then requires active `clientId` lease (`409` if unleased) and matching `computeToolsDigest(request.tools) === daemon.toolsetDigest` (`409` on mismatch). |
-| `/v1/models` | `POST` | `{ force?: boolean }` | `200` `{ models: CatalogModel[] }` (propagates client abort) |
-| `/v1/quota` | `POST` | `{ force?: boolean, mode?: QuotaDisplayMode }` | `200` `RuntimeQuotaResult` (propagates client abort) |
+| `/v1/models` | `POST` | `{ force?: boolean }` | `200` `{ models: CatalogModel[], quotaDisplayMode: QuotaDisplayMode }` (propagates client abort) |
+| `/v1/quota` | `POST` | `{ force?: boolean, mode?: QuotaDisplayMode }` | `200` `RuntimeQuotaResult & { mode: QuotaDisplayMode }` (propagates client abort) |
 | `/v1/quota-mode` | `POST` | `{ mode: QuotaDisplayMode }` | `200` `{ mode: QuotaDisplayMode }` (broadcasts `event: quotaMode`) |
 | `/v1/session/teardown` | `POST` | `{ sessionId: string }` | `200` `{ ok: true }` |
 | `/v1/session/reset` | `POST` | `{ sessionId?: string }` | `200` `{ ok: true }` |
 | `/v1/drain-restart` | `POST` | `{}` | `200` `{ ok: true, draining: true }` |
 
 - **Error framing & reconstruction**:
-  - Pre-headers errors return `{ error: SerializedLgsvrError }` with HTTP status mapped from `LgsvrError.httpStatus` (default 500; 400 `invalid_argument`, 409 `failed_precondition`, 503 `draining`).
+  - Pre-headers errors return `{ error: SerializedLgsvrError }` with HTTP status mapped from `LgsvrError.httpStatus` (default 500; 400 `invalid_argument`, 409 `failed_precondition`, 503 `draining` with additive `'x-daemon-draining': '1'` response header).
   - Post-headers errors thrown by `runtime.runTurn()` flush a final NDJSON `{ type: 'error', error: SerializedLgsvrError }` line before ending the response.
   - `DaemonRuntimeClient` reconstructs real `new LgsvrError(e.code, e.message, { httpStatus: e.httpStatus, retryable: e.retryable })` instances for both HTTP errors and NDJSON `error` events so L4 `formatPiErrorMessage` (`error instanceof LgsvrError`) works identically to in-process mode.
 - **Disconnect cancellation (Node 22/24 safe)**:
@@ -191,7 +191,7 @@ The module DAG is strictly lower-triangular: `L0 -> L1 -> L2 -> L3 -> L3.5 -> L4
    - If `!request.ephemeral` and `sessionToolsetMap.get(request.sessionId)` points to a *different* `prevToolsetKey` that still has an active connection in this client, call `teardownSessionTurn(request.sessionId)` on `prevToolsetKey` first (so no parked turn leaks on the old daemon), update `sessionToolsetMap.set(request.sessionId, toolsetKey)`, and immediately release (close `/v1/lease` on) `prevToolsetKey` if it now has zero local active turns and zero remaining `sessionToolsetMap` entries pointing to it.
    - For ephemeral turns or control-only calls (`listModels`, `getQuota`) that attach to a connection with zero `sessionToolsetMap` entries, release that `/v1/lease` after a short client-side idle grace (`5_000 ms`, timer `.unref()`'d, canceled if reused) so temporary `EMPTY_TOOLSET_KEY` or prior-toolset daemons are never pinned alive indefinitely in RAM.
 4. **Drain-and-restart & Signal Shutdown on the Daemon**:
-   - On `POST /v1/drain-restart` (and on `SIGINT`/`SIGTERM`), set `draining = true`, broadcast `event: draining` on all `/v1/lease` streams, and reject new `/v1/lease` and `/v1/turn` requests with `503` (`unavailable`, `retryable: true`).
+   - On `POST /v1/drain-restart` (and on `SIGINT`/`SIGTERM`), set `draining = true`, broadcast `event: draining` on all `/v1/lease` streams, and reject new `/v1/lease`, `/v1/turn`, `/v1/models`, and `/v1/quota` requests with `503` (`unavailable`, `retryable: true`).
    - Wait until `activeTurns.size === 0 && runtime.getStatus().parkedSessionCount === 0` up to `15_000 ms` grace (immediate if already idle).
    - Call `await runtime.dispose()`, remove `<toolsetDir>/daemon.json` (only if `daemon.json.pid === process.pid`), call `server.closeAllConnections()` + `server.close()`, and exit `0`.
 5. **Lease-bound crash cleanup (in-flight AND parked sessions) & idle auto-exit**:

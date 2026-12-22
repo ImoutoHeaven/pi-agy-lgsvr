@@ -22,6 +22,7 @@ import type {
 import {
   DEFAULT_CONFIG,
   LgsvrError,
+  MAX_TIMEOUT_MS,
   normalizeMaxParallelTools,
   redactSecrets,
   reportError,
@@ -233,6 +234,118 @@ export function computeTurnUsage(usages: readonly CortexStepUsage[]): TurnUsage 
     return { input, output, cacheRead, cacheWrite, thinkingOutput, totalTokens };
   }
   return { input, output, cacheRead, cacheWrite, totalTokens };
+}
+
+const SILENT_CONTEXT_TRUNCATION_PREFIX =
+  'Upstream language_server silently truncated conversation history';
+
+function parseOptionalFiniteNumber(value: unknown): number | undefined {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : undefined;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed.length === 0) {
+      return undefined;
+    }
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : undefined;
+  }
+  return undefined;
+}
+
+function isActiveTruncationReason(reason: unknown): boolean {
+  if (typeof reason === 'number') {
+    return Number.isFinite(reason) && reason > 0;
+  }
+  if (typeof reason === 'string') {
+    const trimmed = reason.trim();
+    if (trimmed.length === 0 || trimmed === 'TRUNCATION_REASON_UNSPECIFIED') {
+      return false;
+    }
+    const parsedNum = parseOptionalFiniteNumber(trimmed);
+    if (parsedNum !== undefined) {
+      return parsedNum > 0;
+    }
+    return true;
+  }
+  return false;
+}
+
+export function isSilentContextTruncationError(error: unknown): boolean {
+  return (
+    error instanceof LgsvrError &&
+    error.code === 'protocol_error' &&
+    error.message.startsWith(SILENT_CONTEXT_TRUNCATION_PREFIX)
+  );
+}
+
+export function detectSilentContextTruncation(
+  entries: readonly GeneratorMetadataEntry[],
+): LgsvrError | null {
+  for (const entry of entries) {
+    if (entry == null || typeof entry !== 'object') {
+      continue;
+    }
+    const startMeta = entry.chatModel?.chatStartMetadata;
+    if (startMeta == null || typeof startMeta !== 'object') {
+      continue;
+    }
+    const rawWindowMeta = startMeta.contextWindowMetadata;
+    const windowMeta =
+      rawWindowMeta != null && typeof rawWindowMeta === 'object' ? rawWindowMeta : undefined;
+    const startStep = parseOptionalFiniteNumber(startMeta.startStepIndex);
+    const checkpointIdx = parseOptionalFiniteNumber(startMeta.checkpointIndex);
+    const coveredStepsCount = Array.isArray(startMeta.stepsCoveredByCheckpoint)
+      ? startMeta.stepsCoveredByCheckpoint.length
+      : 0;
+    const reason = windowMeta?.truncationReason;
+    const hasTruncationReason = isActiveTruncationReason(reason);
+
+    const hasStartStep = startStep !== undefined && startStep > 0;
+    const hasCheckpoint = checkpointIdx !== undefined && checkpointIdx >= 0;
+    const hasCoveredSteps = coveredStepsCount > 0;
+
+    if (!hasStartStep && !hasCheckpoint && !hasCoveredSteps && !hasTruncationReason) {
+      continue;
+    }
+
+    const details: string[] = [];
+    if (hasStartStep) {
+      details.push(`startStepIndex=${startStep}`);
+    }
+    if (hasCheckpoint) {
+      details.push(`checkpointIndex=${checkpointIdx}`);
+    }
+    if (hasCoveredSteps) {
+      details.push(`stepsCoveredByCheckpoint=${coveredStepsCount}`);
+    }
+    if (hasTruncationReason) {
+      let formatted: string;
+      if (typeof reason === 'string') {
+        const redacted = redactSecrets(reason.trim());
+        formatted = redacted.length > 128 ? `${redacted.slice(0, 128)}...` : redacted;
+      } else {
+        formatted = String(reason);
+      }
+      details.push(`truncationReason=${formatted}`);
+    }
+    const estimated = parseOptionalFiniteNumber(windowMeta?.estimatedTokensUsed);
+    if (estimated !== undefined && estimated >= 0) {
+      details.push(`estimatedTokensUsed=${estimated}`);
+    }
+    const maxCtx = parseOptionalFiniteNumber(windowMeta?.maxContextTokens);
+    if (maxCtx !== undefined && maxCtx > 0) {
+      details.push(`maxContextTokens=${maxCtx}`);
+    }
+
+    return new LgsvrError(
+      'protocol_error',
+      `${SILENT_CONTEXT_TRUNCATION_PREFIX} (${details.join(', ')}); verify context-1m doorstop patches and resend to replay cleanly`,
+      { retryable: false },
+    );
+  }
+  return null;
 }
 
 /**
@@ -733,6 +846,7 @@ export class TurnCoordinator implements ActiveTurnHandle {
   #settlingCancel = false;
   #terminated = false;
   #canceled = false;
+  #silentTruncationDetected = false;
   #cancelPromise: Promise<void> | null = null;
   #cancelSettlePromise: Promise<CancelTurnResult> | null = null;
   #cancelSettleAbortController: AbortController | null = null;
@@ -767,12 +881,20 @@ export class TurnCoordinator implements ActiveTurnHandle {
       ? [...options.expectedPreToolPrefixKeys]
       : [];
     this.#maxParallelTools = normalizeMaxParallelTools(options.maxParallelTools);
-    this.#microSettleMs = options.microSettleMs ?? DEFAULT_CONFIG.microSettleMs;
-    this.#cancelTimeoutMs = options.cancelTimeoutMs ?? DEFAULT_CONFIG.cancelTimeoutMs;
+    const rawMicroSettle = options.microSettleMs;
+    this.#microSettleMs =
+      typeof rawMicroSettle === 'number' && Number.isFinite(rawMicroSettle)
+        ? Math.min(MAX_TIMEOUT_MS, Math.max(0, Math.trunc(rawMicroSettle)))
+        : DEFAULT_CONFIG.microSettleMs;
+    const rawCancelTimeout = options.cancelTimeoutMs;
+    this.#cancelTimeoutMs =
+      typeof rawCancelTimeout === 'number' && Number.isFinite(rawCancelTimeout)
+        ? Math.min(MAX_TIMEOUT_MS, Math.max(0, Math.trunc(rawCancelTimeout)))
+        : DEFAULT_CONFIG.cancelTimeoutMs;
     const rawInactivity = options.inactivityTimeoutMs;
     this.#inactivityTimeoutMs =
       typeof rawInactivity === 'number' && Number.isFinite(rawInactivity)
-        ? Math.max(0, Math.trunc(rawInactivity))
+        ? Math.min(MAX_TIMEOUT_MS, Math.max(0, Math.trunc(rawInactivity)))
         : DEFAULT_CONFIG.turnInactivityTimeoutMs;
     this.#allowEmptyOutput = options.allowEmptyOutput === true;
     this.#settleCancelOnAbort = options.settleCancelOnAbort === true;
@@ -809,6 +931,10 @@ export class TurnCoordinator implements ActiveTurnHandle {
 
   get settledDeltaSteps(): readonly CortexStep[] | undefined {
     return this.#settledDeltaSteps;
+  }
+
+  get silentTruncationDetected(): boolean {
+    return this.#silentTruncationDetected;
   }
 
   readonly handleToolCall: McpToolCallHandler = (
@@ -1144,7 +1270,7 @@ export class TurnCoordinator implements ActiveTurnHandle {
     const rawTimeout = options?.timeoutMs ?? defaultTimeout;
     const timeoutMs =
       typeof rawTimeout === 'number' && Number.isFinite(rawTimeout)
-        ? Math.max(0, Math.trunc(rawTimeout))
+        ? Math.min(MAX_TIMEOUT_MS, Math.max(0, Math.trunc(rawTimeout)))
         : defaultTimeout;
 
     this.#settlingCancel = true;
@@ -1262,6 +1388,13 @@ export class TurnCoordinator implements ActiveTurnHandle {
           callOpts,
         ),
       ]);
+      const allMeta = Array.isArray(metaRes?.generatorMetadata)
+        ? metaRes.generatorMetadata
+        : [];
+      if (detectSilentContextTruncation(allMeta.slice(this.#baselineMetaCount)) !== null) {
+        this.#silentTruncationDetected = true;
+        return { settledIdle: false };
+      }
       if (settleAbort.signal.aborted) {
         return { settledIdle: false };
       }
@@ -1269,7 +1402,7 @@ export class TurnCoordinator implements ActiveTurnHandle {
       return {
         settledIdle: true,
         finalStepCount: this.#baselineStepCount + deltaSteps.length,
-        finalMetaCount: (metaRes.generatorMetadata ?? []).length,
+        finalMetaCount: allMeta.length,
         ...(lastStep?.type !== undefined ? { lastStepType: lastStep.type } : {}),
         ...(lastStep?.status !== undefined ? { lastStepStatus: lastStep.status } : {}),
         deltaSteps,
@@ -2252,8 +2385,9 @@ export class TurnCoordinator implements ActiveTurnHandle {
       const phaseMeta = options.allMeta.slice(prevWatermark);
       const generatorUsages: CortexStepUsage[] = [];
       for (const entry of phaseMeta) {
-        if (entry.chatModel?.usage) {
-          generatorUsages.push(entry.chatModel.usage);
+        const usage = entry?.chatModel?.usage;
+        if (usage) {
+          generatorUsages.push(usage);
         }
       }
       this.#phaseMetaWatermark = Math.max(prevWatermark, options.allMeta.length);
@@ -2439,6 +2573,7 @@ export class TurnCoordinator implements ActiveTurnHandle {
       return;
     }
 
+    let reevaluateAfterFinally = false;
     try {
       let allMeta: readonly GeneratorMetadataEntry[] | undefined;
       try {
@@ -2446,7 +2581,9 @@ export class TurnCoordinator implements ActiveTurnHandle {
           { cascadeId: this.cascadeId },
           { signal: this.#settleAbortController.signal },
         );
-        allMeta = metaRes?.generatorMetadata;
+        allMeta = Array.isArray(metaRes?.generatorMetadata)
+          ? metaRes.generatorMetadata
+          : undefined;
       } catch (err) {
         if (
           this.#terminated ||
@@ -2463,23 +2600,36 @@ export class TurnCoordinator implements ActiveTurnHandle {
         return;
       }
 
+      if (allMeta !== undefined) {
+        const truncationErr = detectSilentContextTruncation(
+          allMeta.slice(this.#baselineMetaCount),
+        );
+        if (truncationErr !== null) {
+          this.#silentTruncationDetected = true;
+          this.#failAndCancelTurn(truncationErr);
+          return;
+        }
+      }
+
       // Filter aborted parked calls BEFORE advancing usage watermarks
       const stillParked = yieldedCalls.filter((tc) => this.#parkedCalls.has(tc.id));
       if (stillParked.length === 0) {
-        this.#yieldingToolBatch = false;
-        this.#resetInactivityTimer();
-        this.#maybeSettlePendingIdle();
-        this.#evaluateYield();
-        return;
+        reevaluateAfterFinally = true;
+      } else {
+        const usage = this.#collectPhaseUsage({ allMeta });
+        this.#phaseSubstantiveOutput = true;
+        this.#pendingEvents.push({ type: 'tool_use', toolCalls: stillParked, usage });
+        this.#phaseDone = true;
+        this.#wakeEventWaiter();
       }
-
-      const usage = this.#collectPhaseUsage({ allMeta });
-      this.#phaseSubstantiveOutput = true;
-      this.#pendingEvents.push({ type: 'tool_use', toolCalls: stillParked, usage });
-      this.#phaseDone = true;
-      this.#wakeEventWaiter();
     } finally {
       this.#yieldingToolBatch = false;
+    }
+
+    if (reevaluateAfterFinally && !this.#terminated && !this.#canceled) {
+      this.#resetInactivityTimer();
+      this.#maybeSettlePendingIdle();
+      this.#evaluateYield();
     }
   }
 
@@ -2572,7 +2722,17 @@ export class TurnCoordinator implements ActiveTurnHandle {
       }
 
       const finalStepCount = this.#baselineStepCount + newSteps.length;
-      const allMeta = metaRes.generatorMetadata ?? [];
+      const allMeta = Array.isArray(metaRes?.generatorMetadata)
+        ? metaRes.generatorMetadata
+        : [];
+      const truncationErr = detectSilentContextTruncation(
+        allMeta.slice(this.#baselineMetaCount),
+      );
+      if (truncationErr !== null) {
+        this.#silentTruncationDetected = true;
+        this.#failTurn(truncationErr);
+        return;
+      }
       const finalMetaCount = allMeta.length;
 
       // Flush any unstreamed final cleaned thinking/text using absolute step index

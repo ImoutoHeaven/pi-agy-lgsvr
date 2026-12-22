@@ -10,6 +10,7 @@ import {
   getEnvCaseInsensitive,
   isPlainRecord,
   LgsvrError,
+  MAX_TIMEOUT_MS,
   normalizeMaxParallelTools,
   redactSecrets,
   reportError,
@@ -175,6 +176,52 @@ describe('L0 types & shared helpers', () => {
       resolveConfig({ turnInactivityTimeoutMs: Number.POSITIVE_INFINITY }).turnInactivityTimeoutMs,
       300_000,
     );
+    assert.equal(
+      resolveConfig({ turnInactivityTimeoutMs: 1e12 }).turnInactivityTimeoutMs,
+      MAX_TIMEOUT_MS,
+    );
+
+    const hardened = resolveConfig({
+      command: '/x',
+      turnInactivityTimeoutMs: 1e12,
+      startupTimeoutMs: Number.NaN,
+      maxFrameBytes: Number.NaN,
+    });
+    assert.equal(hardened.turnInactivityTimeoutMs, MAX_TIMEOUT_MS);
+    assert.equal(hardened.startupTimeoutMs, DEFAULT_CONFIG.startupTimeoutMs);
+    assert.equal(hardened.maxFrameBytes, DEFAULT_CONFIG.maxFrameBytes);
+
+    const zeroAllowed = resolveConfig({
+      sseKeepaliveMs: 0,
+      microSettleMs: 0,
+      quotaTtlMs: 0,
+      idleSessionTtlMs: 0,
+    });
+    assert.equal(zeroAllowed.sseKeepaliveMs, 0);
+    assert.equal(zeroAllowed.microSettleMs, 0);
+    assert.equal(zeroAllowed.quotaTtlMs, 0);
+    assert.equal(zeroAllowed.idleSessionTtlMs, 0);
+
+    const overflowAndInvalid = resolveConfig({
+      startupTimeoutMs: 1e12,
+      unaryTimeoutMs: 0,
+      cancelTimeoutMs: -10,
+      quotaTtlMs: -1,
+      idleSessionTtlMs: Number.NaN,
+      microSettleMs: 1e12,
+      sseKeepaliveMs: 1e12,
+      maxFrameBytes: 0,
+      maxMcpBodyBytes: -5,
+    });
+    assert.equal(overflowAndInvalid.startupTimeoutMs, MAX_TIMEOUT_MS);
+    assert.equal(overflowAndInvalid.unaryTimeoutMs, DEFAULT_CONFIG.unaryTimeoutMs);
+    assert.equal(overflowAndInvalid.cancelTimeoutMs, DEFAULT_CONFIG.cancelTimeoutMs);
+    assert.equal(overflowAndInvalid.quotaTtlMs, DEFAULT_CONFIG.quotaTtlMs);
+    assert.equal(overflowAndInvalid.idleSessionTtlMs, DEFAULT_CONFIG.idleSessionTtlMs);
+    assert.equal(overflowAndInvalid.microSettleMs, MAX_TIMEOUT_MS);
+    assert.equal(overflowAndInvalid.sseKeepaliveMs, MAX_TIMEOUT_MS);
+    assert.equal(overflowAndInvalid.maxFrameBytes, DEFAULT_CONFIG.maxFrameBytes);
+    assert.equal(overflowAndInvalid.maxMcpBodyBytes, DEFAULT_CONFIG.maxMcpBodyBytes);
   });
 
   it('retains persistentHomeDir on ServerHandle and omits rootHomeDir and geminiDir', () => {
@@ -236,5 +283,28 @@ describe('L0 types & shared helpers', () => {
     };
     assert.equal(sampleEvent.type, 'tool_use');
     assert.equal(sampleEvent.usage.totalTokens, 200);
+  });
+
+  it('strips explicit undefined entries in resolveConfig so DEFAULT_CONFIG defaults are preserved', () => {
+    const resolved = resolveConfig({
+      command: '/path',
+      startupTimeoutMs: undefined,
+      maxFrameBytes: undefined,
+      ideVersion: undefined,
+    });
+    assert.equal(resolved.command, '/path');
+    assert.equal(resolved.startupTimeoutMs, DEFAULT_CONFIG.startupTimeoutMs);
+    assert.equal(resolved.maxFrameBytes, DEFAULT_CONFIG.maxFrameBytes);
+    assert.equal(resolved.ideVersion, DEFAULT_CONFIG.ideVersion);
+    assert.equal('isolatedHome' in resolved, false);
+  });
+
+  it('redacts JSON secret string values containing escaped quotes without leaking trailing characters', () => {
+    const redacted = redactSecrets('{"secret":"foo\\"bar-LEAKED","ok":1}');
+    assert.equal(redacted, '{"secret":"[REDACTED]","ok":1}');
+    assert.equal(redacted.includes('LEAKED'), false);
+
+    const escapedBackslash = redactSecrets('{"token":"abc\\\\","ok":1}');
+    assert.equal(escapedBackslash, '{"token":"[REDACTED]","ok":1}');
   });
 });

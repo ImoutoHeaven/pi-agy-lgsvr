@@ -1452,3 +1452,21 @@ test('Bug #4: startLanguageServer sweeps orphaned agy-lgsvr-cfg-* directories on
     stage.cleanup();
   }
 });
+
+test('terminatePidTree handles non-finite timeoutMs without hanging or throwing', async () => {
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+    stdio: 'ignore',
+    windowsHide: true,
+  });
+  try {
+    assert.ok(child.pid && child.pid > 0);
+    await terminatePidTree(child.pid, Number.NaN);
+    assert.equal(isPidAliveSync(child.pid), false);
+  } finally {
+    try {
+      child.kill('SIGKILL');
+    } catch {
+      // ignore if already dead
+    }
+  }
+});

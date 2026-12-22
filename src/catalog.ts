@@ -242,6 +242,10 @@ function selectDefaultEffort(
   return 'medium';
 }
 
+function isSafeRecordKey(key: string): boolean {
+  return key !== '__proto__' && key !== 'constructor' && key !== 'prototype';
+}
+
 function groupEffortFamilies(entries: readonly CatalogModel[]): CatalogModel[] {
   interface Candidate {
     readonly index: number;
@@ -252,10 +256,15 @@ function groupEffortFamilies(entries: readonly CatalogModel[]): CatalogModel[] {
 
   const byBaseId = new Map<string, Candidate[]>();
   const indexToBaseId = new Map<number, string>();
+  const ungroupedIds = new Set<string>();
 
   for (let i = 0; i < entries.length; i += 1) {
     const entry = entries[i];
-    if (entry === undefined || !entry.supportsThinking) {
+    if (entry === undefined) {
+      continue;
+    }
+    if (!entry.supportsThinking) {
+      ungroupedIds.add(entry.id);
       continue;
     }
     const suffixMatch = EFFORT_ID_SUFFIX_RE.exec(entry.id);
@@ -263,6 +272,7 @@ function groupEffortFamilies(entries: readonly CatalogModel[]): CatalogModel[] {
     const suffixTier = normalizeThinkingLevel(suffixMatch?.[2]);
     const tier = normalizeThinkingLevel(entry.thinkingLevel) ?? suffixTier;
     if (tier === undefined) {
+      ungroupedIds.add(entry.id);
       continue;
     }
     let group = byBaseId.get(baseId);
@@ -276,7 +286,10 @@ function groupEffortFamilies(entries: readonly CatalogModel[]): CatalogModel[] {
 
   const groupedByBaseId = new Map<string, CatalogModel>();
   for (const [baseId, candidates] of byBaseId.entries()) {
-    if (candidates.length < 2) {
+    if (candidates.length < 2 || ungroupedIds.has(baseId)) {
+      for (const candidate of candidates) {
+        ungroupedIds.add(candidate.entry.id);
+      }
       continue;
     }
     // Keep first-seen entry on duplicate (baseId, tier) collision.
@@ -287,6 +300,9 @@ function groupEffortFamilies(entries: readonly CatalogModel[]): CatalogModel[] {
       }
     }
     if (tierToEntry.size < 2) {
+      for (const candidate of candidates) {
+        ungroupedIds.add(candidate.entry.id);
+      }
       continue;
     }
 
@@ -298,7 +314,9 @@ function groupEffortFamilies(entries: readonly CatalogModel[]): CatalogModel[] {
       const member = tierToEntry.get(tier);
       if (member !== undefined) {
         effortVariants[tier] = member.modelEnum;
-        rawVariantsById[member.id] = { tier, modelEnum: member.modelEnum };
+        if (isSafeRecordKey(member.id)) {
+          rawVariantsById[member.id] = { tier, modelEnum: member.modelEnum };
+        }
         keptEntries.push(member);
       }
     }
@@ -325,6 +343,21 @@ function groupEffortFamilies(entries: readonly CatalogModel[]): CatalogModel[] {
       grouped.quota = quota;
     }
     groupedByBaseId.set(baseId, grouped);
+  }
+
+  // Re-check for collisions caused by candidates whose groups failed later in the pass.
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const baseId of groupedByBaseId.keys()) {
+      if (ungroupedIds.has(baseId)) {
+        groupedByBaseId.delete(baseId);
+        for (const candidate of byBaseId.get(baseId) ?? []) {
+          ungroupedIds.add(candidate.entry.id);
+        }
+        changed = true;
+      }
+    }
   }
 
   const result: CatalogModel[] = [];
@@ -533,6 +566,9 @@ export function stripModelQuota(model: CatalogModel): CatalogModel {
   if (model.rawVariantsById !== undefined) {
     const clonedRaw: Record<string, { tier: ThinkingLevelName; modelEnum: string }> = {};
     for (const [key, value] of Object.entries(model.rawVariantsById)) {
+      if (!isSafeRecordKey(key)) {
+        continue;
+      }
       clonedRaw[key] = { tier: value.tier, modelEnum: value.modelEnum };
     }
     stripped.rawVariantsById = clonedRaw;
@@ -675,7 +711,7 @@ export function parsePersistedModelCatalog(rawText: string): CatalogModel[] | nu
       let count = 0;
       for (const [k, v] of Object.entries(rawVariants)) {
         const variantId = parseNonEmptyString(k);
-        if (variantId === undefined || !isPlainRecord(v)) {
+        if (variantId === undefined || !isSafeRecordKey(variantId) || !isPlainRecord(v)) {
           continue;
         }
         const tier = parseExactThinkingLevel(v['tier']);
@@ -728,7 +764,7 @@ export function findCatalogModel(
 ): CatalogModel | undefined {
   return (
     models.find((m) => m.id === modelId) ??
-    models.find((m) => m.rawVariantsById?.[modelId] !== undefined) ??
+    models.find((m) => m.rawVariantsById !== undefined && Object.hasOwn(m.rawVariantsById, modelId)) ??
     models.find((m) => m.modelEnum === modelId) ??
     models.find((m) => Object.values(m.effortVariants ?? {}).includes(modelId))
   );

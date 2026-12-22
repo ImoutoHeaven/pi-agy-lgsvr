@@ -43,7 +43,12 @@ import {
   resolveCandidateIsolatedHome,
   startLanguageServer,
 } from './server-process.ts';
-import { stableCanonicalJson, TurnCoordinator } from './turn-coordinator.ts';
+import {
+  detectSilentContextTruncation,
+  isSilentContextTruncationError,
+  stableCanonicalJson,
+  TurnCoordinator,
+} from './turn-coordinator.ts';
 import type { TurnCoordinatorClient } from './turn-coordinator.ts';
 import {
   getEnvCaseInsensitive,
@@ -61,6 +66,7 @@ import type {
   CascadeSession,
   CatalogModel,
   CortexStep,
+  GeneratorMetadataEntry,
   LgsvrConfig,
   LgsvrConfigInput,
   McpBridge,
@@ -146,6 +152,7 @@ interface TurnExecutionOutcome {
   settledDone: boolean;
   usedContinuation: boolean;
   sawNonCancelError: boolean;
+  poisonedCascadeId: string | null;
   finalStepCount: number;
   finalMetaCount: number;
   accumulatedText: string;
@@ -286,7 +293,10 @@ function resolveModelEnumForRequest(
       }
     }
   }
-  const rawVariant = model.rawVariantsById?.[requestedModelId];
+  const rawVariant =
+    model.rawVariantsById !== undefined && Object.hasOwn(model.rawVariantsById, requestedModelId)
+      ? model.rawVariantsById[requestedModelId]
+      : undefined;
   if (reasoningEffort === undefined && rawVariant !== undefined) {
     return rawVariant.modelEnum;
   }
@@ -1870,6 +1880,7 @@ export class LgsvrRuntime implements RuntimeLike {
                   settledDone: false,
                   usedContinuation: false,
                   sawNonCancelError: false,
+                  poisonedCascadeId: null,
                   finalStepCount: existingSession.lastStepCount,
                   finalMetaCount: existingSession.lastMetaCount,
                   accumulatedText: '',
@@ -1970,6 +1981,7 @@ export class LgsvrRuntime implements RuntimeLike {
                         expectedEpoch: turnResetEpoch,
                         expectedHostGeneration: step1HostGeneration,
                         canAttemptCancelAnchor,
+                        deleteAfterCancelCascadeId: drainState.outcome.poisonedCascadeId,
                       });
                     } else {
                       this.#clearSettledTurnTracking(
@@ -2036,6 +2048,7 @@ export class LgsvrRuntime implements RuntimeLike {
           settledDone: false,
           usedContinuation: false,
           sawNonCancelError: false,
+          poisonedCascadeId: null,
           finalStepCount: 0,
           finalMetaCount: 0,
           accumulatedText: '',
@@ -2454,23 +2467,30 @@ export class LgsvrRuntime implements RuntimeLike {
                 return false;
               }
 
-              const copiedAnchors = candidate.sourceSession.turnAnchors
-                .slice(0, candidate.index + 1)
-                .map((a) => cloneTurnAnchor(a));
-
-              // Fail-closed post-fork step calibration: with `no-fork-notice` (mod #22),
+              // Fail-closed post-fork step & metadata calibration: with `no-fork-notice` (mod #22),
               // extraForkSteps is normally empty. If trailing steps exist, only accept
-              // CORTEX_STEP_TYPE_SYSTEM_MESSAGE (DONE); any query error or unexpected
-              // step deletes the forked cascade and falls back cleanly.
+              // CORTEX_STEP_TYPE_SYSTEM_MESSAGE (DONE); any query error, unexpected step, or
+              // silent context truncation deletes the forked cascade and falls back cleanly.
               let forkedStepCount = candidate.anchor.stepCount;
               let extraForkSteps: CortexStep[];
+              let forkedMeta: GeneratorMetadataEntry[];
               try {
-                extraForkSteps = await fetchTrajectoryStepsFrom(
-                  host.client,
-                  createdCascadeId,
-                  candidate.anchor.stepCount,
-                  { signal: request.signal },
-                );
+                const [steps, metaRes] = await Promise.all([
+                  fetchTrajectoryStepsFrom(
+                    host.client,
+                    createdCascadeId,
+                    candidate.anchor.stepCount,
+                    { signal: request.signal },
+                  ),
+                  host.client.getCascadeTrajectoryGeneratorMetadata(
+                    { cascadeId: createdCascadeId },
+                    { signal: request.signal },
+                  ),
+                ]);
+                extraForkSteps = steps;
+                forkedMeta = Array.isArray(metaRes?.generatorMetadata)
+                  ? metaRes.generatorMetadata
+                  : [];
               } catch (extraErr) {
                 if (
                   request.signal?.aborted ||
@@ -2497,6 +2517,16 @@ export class LgsvrRuntime implements RuntimeLike {
                 });
               }
 
+              const truncationErr = detectSilentContextTruncation(forkedMeta);
+              if (truncationErr !== null) {
+                cleanupCreatedCascade();
+                reportRecoveryFailure(
+                  'runtime: forked cascade contains silent context truncation',
+                  truncationErr,
+                );
+                return false;
+              }
+
               if (extraForkSteps.length > 0) {
                 const allExtraSystemDone = extraForkSteps.every(
                   (step) =>
@@ -2517,14 +2547,20 @@ export class LgsvrRuntime implements RuntimeLike {
                   return false;
                 }
                 forkedStepCount = candidate.anchor.stepCount + extraForkSteps.length;
-                if (copiedAnchors.length > 0) {
-                  const lastCopied = copiedAnchors[copiedAnchors.length - 1]!;
-                  copiedAnchors[copiedAnchors.length - 1] = {
-                    ...lastCopied,
-                    stepCount: forkedStepCount,
-                  };
-                }
               }
+
+              const forkedMetaCount = forkedMeta.length;
+              const copiedAnchors = candidate.sourceSession.turnAnchors
+                .slice(0, candidate.index + 1)
+                .map((a, i, arr) =>
+                  i === arr.length - 1
+                    ? {
+                        prefixKeys: [...a.prefixKeys],
+                        stepCount: forkedStepCount,
+                        metaCount: forkedMetaCount,
+                      }
+                    : cloneTurnAnchor(a, forkedMetaCount),
+                );
 
               if (
                 !isEpochCurrent() ||
@@ -2543,7 +2579,7 @@ export class LgsvrRuntime implements RuntimeLike {
                 dirty: false,
                 verified: true,
                 lastStepCount: forkedStepCount,
-                lastMetaCount: candidate.anchor.metaCount,
+                lastMetaCount: forkedMetaCount,
                 turnAnchors: copiedAnchors,
                 toolsetDigest: candidate.sourceSession.toolsetDigest,
                 allowedTools: buildAllowedToolsMap(clonedTools),
@@ -2851,6 +2887,7 @@ export class LgsvrRuntime implements RuntimeLike {
               this.#activeEphemeralTurns.delete(currentActiveTurn);
             }
 
+            let deletedPoisonedCid: string | null = null;
             if (currentActiveTurn !== null && !drainState.outcome.settledDone) {
               if (isPersistent && sessionForTurn !== null) {
                 const canAttemptCancelAnchor =
@@ -2862,7 +2899,7 @@ export class LgsvrRuntime implements RuntimeLike {
                     outcome: drainState.outcome,
                   }) && committedInitialDelta;
 
-                await this.#settleInterruptedTurn({
+                deletedPoisonedCid = await this.#settleInterruptedTurn({
                   session: sessionForTurn,
                   turn: currentActiveTurn,
                   origin: 'initial_turn',
@@ -2871,6 +2908,7 @@ export class LgsvrRuntime implements RuntimeLike {
                   expectedEpoch: turnResetEpoch,
                   expectedHostGeneration: runHostGeneration,
                   canAttemptCancelAnchor,
+                  deleteAfterCancelCascadeId: drainState.outcome.poisonedCascadeId,
                 });
               } else {
                 host.mcpBridge.unregisterCascadeHandler(currentActiveTurn.cascadeId);
@@ -2880,6 +2918,7 @@ export class LgsvrRuntime implements RuntimeLike {
               this.#clearSettledTurnTracking(sessionForTurn, currentActiveTurn);
               if (!drainState.outcome.settledDone && sessionForTurn.cascadeId.length > 0) {
                 sessionForTurn.dirty = true;
+                this.#clearSessionVerified(sessionForTurn);
                 saveResidentIfCurrent(sessionForTurn);
               }
             } else if (currentActiveTurn !== null) {
@@ -2890,7 +2929,7 @@ export class LgsvrRuntime implements RuntimeLike {
               ephemeralCascadeId ??
               (orphanedResetCascadeId ??
                 (isPersistent && !isEpochCurrent() ? targetCascadeId : null));
-            if (deleteCid !== null && this.#client !== null) {
+            if (deleteCid !== null && deleteCid !== deletedPoisonedCid && this.#client !== null) {
               await this.#client
                 .deleteCascadeTrajectory({ cascadeId: deleteCid })
                 .catch(reportDeleteFailure);
@@ -4097,6 +4136,7 @@ export class LgsvrRuntime implements RuntimeLike {
     }
 
     let serverSteps: CortexStep[];
+    let allMeta: GeneratorMetadataEntry[];
     let metaCount = 0;
     try {
       const [stepsRes, metaRes] = await Promise.all([
@@ -4107,7 +4147,8 @@ export class LgsvrRuntime implements RuntimeLike {
         ),
       ]);
       serverSteps = stepsRes;
-      metaCount = (metaRes.generatorMetadata ?? []).length;
+      allMeta = Array.isArray(metaRes?.generatorMetadata) ? metaRes.generatorMetadata : [];
+      metaCount = allMeta.length;
     } catch (err) {
       if (signal?.aborted || (err instanceof LgsvrError && err.code === 'canceled')) {
         throw new LgsvrError('canceled', 'Turn canceled', {
@@ -4123,6 +4164,21 @@ export class LgsvrRuntime implements RuntimeLike {
       working.dirty = false;
       working.verified = true;
       return { ok: false, verifiedSnapshot: working, staleCascadeIdToDelete: null };
+    }
+
+    if (detectSilentContextTruncation(allMeta) !== null) {
+      const staleCascadeId = working.cascadeId;
+      working.cascadeId = '';
+      working.turnAnchors = [];
+      working.lastStepCount = 0;
+      working.lastMetaCount = 0;
+      working.dirty = false;
+      working.verified = true;
+      return {
+        ok: false,
+        verifiedSnapshot: working,
+        staleCascadeIdToDelete: staleCascadeId,
+      };
     }
 
     const prunedAnchors = [...working.turnAnchors];
@@ -4192,7 +4248,11 @@ export class LgsvrRuntime implements RuntimeLike {
         this.#deleteVerifiedPersistedBySessionId(session.sessionId);
         this.#persistSessionsSync();
       }
-      if (res.staleCascadeIdToDelete !== null) {
+      if (
+        epochCurrent &&
+        res.staleCascadeIdToDelete !== null &&
+        !this.#isCascadeTrackedLocally(res.staleCascadeIdToDelete)
+      ) {
         void host.client
           .deleteCascadeTrajectory({ cascadeId: res.staleCascadeIdToDelete })
           .catch(reportDeleteFailure);
@@ -4209,6 +4269,35 @@ export class LgsvrRuntime implements RuntimeLike {
       this.#syncResidentToPersistedAndSave(session);
     }
     return true;
+  }
+
+  #clearSessionVerified(session: CascadeSession): void {
+    session.verified = false;
+    if (session.cascadeId.length > 0) {
+      this.#verifiedPersistedCascades.delete(
+        verifiedCascadeKey(session.sessionId, session.cascadeId),
+      );
+    }
+  }
+
+  #evictPoisonedSession(session: CascadeSession, expectedEpoch?: number): string | null {
+    if (
+      this.#disposed ||
+      (expectedEpoch !== undefined && this.#resetEpoch !== expectedEpoch) ||
+      this.#sessions.get(session.sessionId) !== session
+    ) {
+      return null;
+    }
+    const poisonedCid = session.cascadeId.length > 0 ? session.cascadeId : null;
+    this.#sessions.delete(session.sessionId);
+    this.#persistedSessions.delete(session.sessionId);
+    this.#deleteVerifiedPersistedBySessionId(session.sessionId);
+    this.#parkedSessions.delete(session.sessionId);
+    session.turnAnchors = [];
+    session.dirty = true;
+    session.verified = false;
+    this.#persistSessionsSync();
+    return poisonedCid;
   }
 
   #archiveSessionToBranch(session: CascadeSession, ownerSessionId: string): void {
@@ -4442,7 +4531,7 @@ export class LgsvrRuntime implements RuntimeLike {
             this.#persistedSessions.delete(candidate.peerId);
             this.#deleteVerifiedPersistedBySessionId(candidate.peerId);
             this.#persistSessionsSync();
-            if (res.staleCascadeIdToDelete !== null) {
+            if (res.staleCascadeIdToDelete !== null && !this.#isCascadeTrackedLocally(res.staleCascadeIdToDelete)) {
               void host.client
                 .deleteCascadeTrajectory({ cascadeId: res.staleCascadeIdToDelete })
                 .catch(reportDeleteFailure);
@@ -4701,8 +4790,16 @@ export class LgsvrRuntime implements RuntimeLike {
         }
 
         this.#recordTurnEvent(state.outcome, rawEvent);
-        if (rawEvent.type === 'error') {
-          if (isPersistent) {
+        if (rawEvent.type === 'error' && isPersistent) {
+          if (isSilentContextTruncationError(rawEvent.error)) {
+            if (boundSession.activeTurn === currentTurn) {
+              boundSession.activeTurn = null;
+            }
+            const evictedCid = this.#evictPoisonedSession(boundSession, turnResetEpoch);
+            if (evictedCid !== null) {
+              state.outcome.poisonedCascadeId = evictedCid;
+            }
+          } else {
             const keepActiveTurnForCancelSettle =
               rawEvent.error.code === 'canceled' && signal?.aborted === true;
             if (!keepActiveTurnForCancelSettle && boundSession.activeTurn === currentTurn) {
@@ -4710,6 +4807,9 @@ export class LgsvrRuntime implements RuntimeLike {
             }
             this.#parkedSessions.delete(boundSession.sessionId);
             boundSession.dirty = true;
+            if (!keepActiveTurnForCancelSettle) {
+              this.#clearSessionVerified(boundSession);
+            }
             saveResidentIfCurrent(boundSession);
           }
         }
@@ -5002,7 +5102,8 @@ export class LgsvrRuntime implements RuntimeLike {
     expectedEpoch: number;
     expectedHostGeneration: number;
     canAttemptCancelAnchor: boolean;
-  }): Promise<void> {
+    deleteAfterCancelCascadeId?: string | null;
+  }): Promise<string | null> {
     const {
       session,
       turn,
@@ -5013,6 +5114,7 @@ export class LgsvrRuntime implements RuntimeLike {
       expectedEpoch,
       expectedHostGeneration,
       canAttemptCancelAnchor,
+      deleteAfterCancelCascadeId,
     } = params;
 
     // Prevent any new MCP tool dispatches while canceling, and pre-persist dirty=true
@@ -5030,6 +5132,7 @@ export class LgsvrRuntime implements RuntimeLike {
         this.#resetEpoch === expectedEpoch &&
         this.#sessions.get(session.sessionId) === session
       ) {
+        this.#clearSessionVerified(session);
         this.#syncResidentToPersistedAndSave(session);
       }
     }
@@ -5077,6 +5180,16 @@ export class LgsvrRuntime implements RuntimeLike {
         session.activeTurn = null;
       }
     }
+
+    const poisonedCid =
+      deleteAfterCancelCascadeId ??
+      (turn.silentTruncationDetected ? this.#evictPoisonedSession(session, expectedEpoch) : null);
+    if (poisonedCid !== null && this.#client !== null) {
+      await this.#client
+        .deleteCascadeTrajectory({ cascadeId: poisonedCid })
+        .catch(reportDeleteFailure);
+    }
+    return poisonedCid;
   }
 
   async #teardownParkedTurn(session: CascadeSession): Promise<void> {
@@ -5088,8 +5201,17 @@ export class LgsvrRuntime implements RuntimeLike {
     }
     if (staleTurn !== null) {
       session.dirty = true;
+      this.#clearSessionVerified(session);
       this.#syncResidentToPersistedAndSave(session);
       await staleTurn.cancel();
+      if (staleTurn.silentTruncationDetected) {
+        const poisonedCid = this.#evictPoisonedSession(session);
+        if (poisonedCid !== null && this.#client !== null) {
+          await this.#client
+            .deleteCascadeTrajectory({ cascadeId: poisonedCid })
+            .catch(reportDeleteFailure);
+        }
+      }
     }
   }
 

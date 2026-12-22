@@ -11,11 +11,14 @@ SYSTEM32_DBGHELP = os.path.join(SYSTEM_ROOT, "System32", "dbghelp.dll")
 FORWARD_PREFIX = r"C:\Windows\System32\dbghelp"
 
 
-def rva_to_offset(rva, sections):
-    for vaddr, vsize, rptr, rsize in sections:
-        if vaddr <= rva < vaddr + max(vsize, rsize):
-            return rptr + (rva - vaddr)
-    raise ValueError(f"RVA 0x{rva:x} not in any PE section")
+def rva_to_offset(rva, sections, data_len):
+    for vaddr, _vsize, rptr, rsize in sections:
+        if vaddr <= rva < vaddr + rsize:
+            off = rptr + (rva - vaddr)
+            if off >= data_len:
+                raise ValueError(f"RVA 0x{rva:x} maps to offset 0x{off:x} past EOF (0x{data_len:x})")
+            return off
+    raise ValueError(f"RVA 0x{rva:x} not in any PE section raw data")
 
 
 def read_cstr(data, offset):
@@ -53,7 +56,7 @@ def parse_exports(path):
         vsize, vaddr, rsize, rptr = struct.unpack_from("<IIII", data, off + 8)
         sections.append((vaddr, vsize, rptr, rsize))
 
-    exp_off = rva_to_offset(export_rva, sections)
+    exp_off = rva_to_offset(export_rva, sections, len(data))
     (
         _flags,
         _ts,
@@ -68,15 +71,15 @@ def parse_exports(path):
         ords_rva,
     ) = struct.unpack_from("<IIHHIIIIIII", data, exp_off)
 
-    funcs_off = rva_to_offset(funcs_rva, sections)
-    names_off = rva_to_offset(names_rva, sections)
-    ords_off = rva_to_offset(ords_rva, sections)
+    funcs_off = rva_to_offset(funcs_rva, sections, len(data))
+    names_off = rva_to_offset(names_rva, sections, len(data))
+    ords_off = rva_to_offset(ords_rva, sections, len(data))
 
     ord_to_name = {}
     for i in range(num_names):
         name_rva = struct.unpack_from("<I", data, names_off + i * 4)[0]
         ord_idx = struct.unpack_from("<H", data, ords_off + i * 2)[0]
-        ord_to_name[ord_idx] = read_cstr(data, rva_to_offset(name_rva, sections))
+        ord_to_name[ord_idx] = read_cstr(data, rva_to_offset(name_rva, sections, len(data)))
 
     exports = []
     for i in range(num_funcs):

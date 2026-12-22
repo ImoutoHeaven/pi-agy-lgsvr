@@ -26,6 +26,7 @@ import {
   escapeHarnessBoundaryTags,
   LgsvrRuntime,
 } from '../src/runtime.ts';
+import { isSilentContextTruncationError } from '../src/turn-coordinator.ts';
 import { LgsvrError, REQUIRED_MOD_NAMES } from '../src/types.ts';
 import { createFakeLgsvr, createTrajectoryStore } from './fake-lgsvr.mjs';
 
@@ -8567,6 +8568,890 @@ describe('L3 LgsvrRuntime (src/runtime.ts)', () => {
       assert.equal(busyRes.text, 'Busy done');
     } finally {
       await runtime.dispose();
+    }
+  });
+
+  it('57. #computeTrajectoryVerification invalidates and deletes a pre-truncated persisted cascade and recovers via Step 5 Replay', async () => {
+    const home = makeTempDir();
+    const trajectoryStore = createTrajectoryStore();
+
+    try {
+      // Phase 1: persist a clean Turn 1 cascade to sessions.json
+      const { runtime: rt1 } = createTestRuntime(
+        {},
+        { persistentHomeDir: home, trajectoryStore },
+      );
+      let firstCid = '';
+      let firstText = '';
+      try {
+        const r1 = await collectTurn(
+          rt1.runTurn({
+            sessionId: 'sess-pretrunc',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-trunc',
+            tools: [],
+            messages: [userMsg('U1')],
+          }),
+        );
+        assert.equal(r1.doneEvent?.stopReason, 'stop');
+        firstText = r1.text;
+        firstCid = rt1.getStatus().sessions[0].cascadeId;
+        assert.ok(firstCid);
+      } finally {
+        await rt1.dispose();
+      }
+
+      // Inject silent truncation into the persisted cascade's generatorMetadata before runtime 2 starts
+      const persisted = trajectoryStore.cascades.get(firstCid);
+      assert.ok(persisted);
+      persisted.generatorMetadata[0] = {
+        chatModel: {
+          usage: { inputTokens: 100, outputTokens: 10 },
+          chatStartMetadata: {
+            startStepIndex: 1,
+            contextWindowMetadata: { truncationReason: 'TRUNCATION_REASON_MAX_TOKEN_LIMIT' },
+          },
+        },
+      };
+
+      // Phase 2: new runtime verifies persisted cascade -> detects truncation -> deletes c1 -> Step 5 Replay
+      const { runtime: rt2, fakes: fakes2 } = createTestRuntime(
+        {},
+        { persistentHomeDir: home, trajectoryStore },
+      );
+      try {
+        const r2 = await collectTurn(
+          rt2.runTurn({
+            sessionId: 'sess-pretrunc',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-trunc',
+            tools: [],
+            messages: [userMsg('U1'), assistantMsg(firstText), userMsg('U2')],
+          }),
+        );
+        assert.equal(r2.doneEvent?.stopReason, 'stop');
+        const fake2 = fakes2[0];
+        assert.equal(
+          fake2.rpcLog.some(
+            (r) => r.method === 'DeleteCascadeTrajectory' && r.body.cascadeId === firstCid,
+          ),
+          true,
+        );
+        assert.equal(fake2.rpcLog.filter((r) => r.method === 'ForkConversation').length, 0);
+        assert.equal(fake2.cascades.has(firstCid), false);
+        const newCid = rt2.getStatus().sessions[0].cascadeId;
+        assert.notEqual(newCid, firstCid);
+      } finally {
+        await rt2.dispose();
+      }
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('58. live silent-truncation protocol_error evicts session from #sessions and sessions.json, awaits DeleteCascadeTrajectory, and replays cleanly on next turn', async () => {
+    const home = makeTempDir();
+    try {
+      const { runtime, fakes } = createTestRuntime({}, { persistentHomeDir: home });
+      try {
+        // Turn 1 settles cleanly -> c1
+        const r1 = await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-live-trunc',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-live',
+            tools: [],
+            messages: [userMsg('U1')],
+          }),
+        );
+        assert.equal(r1.doneEvent?.stopReason, 'stop');
+        const c1 = runtime.getStatus().sessions[0].cascadeId;
+        const fake = fakes[0];
+
+        // Turn 2 reports silent truncation on c1
+        fake.enqueueScenario(async (ctx) => {
+          const uIdx = ctx.appendStep({
+            type: 'CORTEX_STEP_TYPE_USER_INPUT',
+            status: 'CORTEX_STEP_STATUS_DONE',
+          });
+          const pIdx = ctx.appendStep({
+            type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+            status: 'CORTEX_STEP_STATUS_DONE',
+            plannerResponse: { response: 'Truncated reply' },
+          });
+          ctx.cascade.generatorMetadata.push({
+            chatModel: {
+              usage: { inputTokens: 100, outputTokens: 10 },
+              chatStartMetadata: {
+                startStepIndex: 2,
+                contextWindowMetadata: { truncationReason: 'TRUNCATION_REASON_MAX_TOKEN_LIMIT' },
+              },
+            },
+          });
+          ctx.cascade.metaStepIndices.push(pIdx);
+          ctx.pushUpdate({
+            status: 'CASCADE_RUN_STATUS_IDLE',
+            mainTrajectoryUpdate: {
+              stepsUpdate: {
+                indices: [uIdx, pIdx],
+                steps: [ctx.cascade.steps[uIdx], ctx.cascade.steps[pIdx]],
+              },
+            },
+          });
+        });
+
+        const r2 = await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-live-trunc',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-live',
+            tools: [],
+            messages: [userMsg('U1'), assistantMsg(r1.text), userMsg('U2')],
+          }),
+        );
+        assert.equal(r2.doneEvent, null);
+        assert.ok(r2.errorEvent);
+        assert.equal(isSilentContextTruncationError(r2.errorEvent), true);
+        assert.equal(r2.errorEvent.retryable, false);
+
+        // Session evicted from #sessions and sessions.json, and c1 deleted BEFORE runTurn finishes
+        assert.equal(runtime.getStatus().sessions.length, 0);
+        const onDisk = JSON.parse(readFileSync(join(home, 'sessions.json'), 'utf8'));
+        assert.equal(onDisk.sessions.length, 0);
+        assert.equal(fake.cascades.has(c1), false);
+        assert.equal(
+          fake.rpcLog.some(
+            (r) => r.method === 'DeleteCascadeTrajectory' && r.body.cascadeId === c1,
+          ),
+          true,
+        );
+
+        // Turn 3 replays cleanly without looping
+        const r3 = await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-live-trunc',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-live',
+            tools: [],
+            messages: [userMsg('U1'), assistantMsg(r1.text), userMsg('U2')],
+          }),
+        );
+        assert.equal(r3.doneEvent?.stopReason, 'stop');
+        assert.equal(fake.rpcLog.filter((r) => r.method === 'ForkConversation').length, 0);
+        const c2 = runtime.getStatus().sessions[0].cascadeId;
+        assert.notEqual(c2, c1);
+      } finally {
+        await runtime.dispose();
+      }
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('59. canceled truncated turn (cancelAndSettle) and early iterator.return() before error pull both evict and delete poisoned cascade', async () => {
+    const home = makeTempDir();
+    try {
+      const { runtime, fakes } = createTestRuntime({}, { persistentHomeDir: home });
+      try {
+        // Subcase A: cancelAndSettle() detects silent truncation
+        const r1 = await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-cancel-trunc',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-cancel',
+            tools: [],
+            messages: [userMsg('U1')],
+          }),
+        );
+        const c1 = runtime.getStatus().sessions[0].cascadeId;
+        const fake = fakes[0];
+
+        const ac = new AbortController();
+        fake.enqueueScenario(async (ctx) => {
+          const uIdx = ctx.appendStep({
+            type: 'CORTEX_STEP_TYPE_USER_INPUT',
+            status: 'CORTEX_STEP_STATUS_DONE',
+          });
+          const pIdx = ctx.appendStep({
+            type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+            status: 'CORTEX_STEP_STATUS_GENERATING',
+            plannerResponse: { response: 'partial chunk' },
+          });
+          ctx.cascade.generatorMetadata.push({
+            chatModel: {
+              usage: { inputTokens: 80, outputTokens: 5 },
+              chatStartMetadata: { checkpointIndex: 0 },
+            },
+          });
+          ctx.cascade.metaStepIndices.push(pIdx);
+          ctx.pushUpdate({
+            status: 'CASCADE_RUN_STATUS_RUNNING',
+            mainTrajectoryUpdate: {
+              stepsUpdate: {
+                indices: [uIdx, pIdx],
+                steps: [ctx.cascade.steps[uIdx], ctx.cascade.steps[pIdx]],
+              },
+            },
+          });
+          await new Promise((resolve) => {
+            if (ctx.signal.aborted) resolve();
+            else ctx.signal.addEventListener('abort', resolve, { once: true });
+          });
+        });
+
+        const cancelEvents = [];
+        for await (const ev of runtime.runTurn({
+          sessionId: 'sess-cancel-trunc',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys-cancel',
+          tools: [],
+          messages: [userMsg('U1'), assistantMsg(r1.text), userMsg('U2')],
+          signal: ac.signal,
+        })) {
+          cancelEvents.push(ev);
+          if (ev.type === 'text_delta') {
+            ac.abort();
+          }
+        }
+
+        assert.equal(
+          cancelEvents.some((e) => e.type === 'error' && e.error.code === 'canceled'),
+          true,
+        );
+        assert.equal(runtime.getStatus().sessions.length, 0);
+        const diskAfterCancel = JSON.parse(readFileSync(join(home, 'sessions.json'), 'utf8'));
+        assert.equal(diskAfterCancel.sessions.length, 0);
+        assert.equal(fake.cascades.has(c1), false);
+        assert.equal(
+          fake.rpcLog.some(
+            (r) => r.method === 'DeleteCascadeTrajectory' && r.body.cascadeId === c1,
+          ),
+          true,
+        );
+
+        // Subcase B: early consumer iterator.return() BEFORE consuming queued error event
+        const r2 = await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-early-return',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-early',
+            tools: [],
+            messages: [userMsg('U1')],
+          }),
+        );
+        const c2 = runtime.getStatus().sessions.find((s) => s.sessionId === 'sess-early-return').cascadeId;
+
+        let releaseIdle;
+        const idleGate = new Promise((res) => {
+          releaseIdle = res;
+        });
+        fake.enqueueScenario(async (ctx) => {
+          const uIdx = ctx.appendStep({
+            type: 'CORTEX_STEP_TYPE_USER_INPUT',
+            status: 'CORTEX_STEP_STATUS_DONE',
+          });
+          const pIdx = ctx.appendStep({
+            type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+            status: 'CORTEX_STEP_STATUS_GENERATING',
+            plannerResponse: { response: 'first part' },
+          });
+          ctx.pushUpdate({
+            status: 'CASCADE_RUN_STATUS_RUNNING',
+            mainTrajectoryUpdate: {
+              stepsUpdate: {
+                indices: [uIdx, pIdx],
+                steps: [ctx.cascade.steps[uIdx], ctx.cascade.steps[pIdx]],
+              },
+            },
+          });
+          await idleGate;
+          ctx.updateStep(pIdx, {
+            type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+            status: 'CORTEX_STEP_STATUS_DONE',
+            plannerResponse: { response: 'first part finished' },
+          });
+          ctx.cascade.generatorMetadata.push({
+            chatModel: {
+              usage: { inputTokens: 90, outputTokens: 12 },
+              chatStartMetadata: { stepsCoveredByCheckpoint: [0, 1] },
+            },
+          });
+          ctx.cascade.metaStepIndices.push(pIdx);
+          ctx.pushUpdate({
+            status: 'CASCADE_RUN_STATUS_IDLE',
+            mainTrajectoryUpdate: {
+              stepsUpdate: { indices: [pIdx], steps: [ctx.cascade.steps[pIdx]] },
+            },
+          });
+        });
+
+        const gen = runtime.runTurn({
+          sessionId: 'sess-early-return',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys-early',
+          tools: [],
+          messages: [userMsg('U1'), assistantMsg(r2.text), userMsg('U2')],
+        });
+
+        const firstEv = await gen.next();
+        assert.equal(firstEv.done, false);
+        assert.equal(firstEv.value.type, 'text_delta');
+
+        const activeSub = [...fake.cascades.get(c2).subscribers][0];
+        assert.ok(activeSub);
+        const streamClosed = new Promise((resolve) => {
+          activeSub.once('close', resolve);
+          activeSub.req?.once('close', resolve);
+        });
+
+        // Release IDLE + truncated metadata, wait for TurnCoordinator.#settleIdle -> #failTurn
+        // to abort/close the StreamAgentStateUpdates stream WITHOUT calling gen.next() again.
+        releaseIdle();
+        await streamClosed;
+
+        // Consumer closes iterator early before pulling { type: 'error' }
+        await gen.return(undefined);
+
+        assert.equal(runtime.getStatus().sessions.length, 0);
+        const diskAfterReturn = JSON.parse(readFileSync(join(home, 'sessions.json'), 'utf8'));
+        assert.equal(diskAfterReturn.sessions.length, 0);
+        assert.equal(fake.cascades.has(c2), false);
+        assert.equal(
+          fake.rpcLog.some(
+            (r) => r.method === 'DeleteCascadeTrajectory' && r.body.cascadeId === c2,
+          ),
+          true,
+        );
+      } finally {
+        await runtime.dispose();
+      }
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('60. unsettled dirty turn forces #computeTrajectoryVerification on next turn (clean 0-trailing continues with 0 forks; truncated deletes + replays)', async () => {
+    const home = makeTempDir();
+    try {
+      const { runtime, fakes } = createTestRuntime(
+        { cancelTimeoutMs: 50 },
+        { persistentHomeDir: home },
+      );
+      try {
+        // 1. Clean Turn 1 -> c1
+        const r1 = await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-unsettled-clean',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-dirty',
+            tools: [],
+            messages: [userMsg('U1')],
+          }),
+        );
+        const c1 = runtime.getStatus().sessions[0].cascadeId;
+        const fake = fakes[0];
+
+        // 2. Turn 2 aborts with suppressCancelIdle=true and 0 new steps appended -> unsettled dirty (verified=false)
+        fake.setSuppressCancelIdle(true);
+        const acClean = new AbortController();
+        let resolveTurn2Started;
+        const turn2Started = new Promise((resolve) => {
+          resolveTurn2Started = resolve;
+        });
+        fake.enqueueScenario(async (ctx) => {
+          ctx.pushUpdate({ status: 'CASCADE_RUN_STATUS_RUNNING' });
+          setImmediate(resolveTurn2Started);
+          await new Promise((resolve) => {
+            if (ctx.signal.aborted) resolve();
+            else ctx.signal.addEventListener('abort', resolve, { once: true });
+          });
+        });
+        const turn2Gen = runtime.runTurn({
+          sessionId: 'sess-unsettled-clean',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys-dirty',
+          tools: [],
+          messages: [userMsg('U1'), assistantMsg(r1.text), userMsg('U2')],
+          signal: acClean.signal,
+        });
+        const firstNext = turn2Gen.next();
+        await turn2Started;
+        await new Promise((r) => setImmediate(r));
+        acClean.abort();
+        await firstNext;
+        for await (const _ev of turn2Gen) {
+          // drain
+        }
+        fake.setSuppressCancelIdle(false);
+        assert.equal(runtime.getStatus().sessions[0].dirty, true);
+
+        // 3. Turn 3 must run #computeTrajectoryVerification (GetCascadeTrajectorySteps + Meta),
+        // see clean cascade with 0 trailing steps, and continue on c1 with 0 forks!
+        const rpcsBeforeTurn3 = fake.rpcLog.length;
+        const startCountBeforeTurn3 = fake.rpcLog.filter((r) => r.method === 'StartCascade').length;
+        const r3 = await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-unsettled-clean',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-dirty',
+            tools: [],
+            messages: [userMsg('U1'), assistantMsg(r1.text), userMsg('U2')],
+          }),
+        );
+        assert.equal(r3.doneEvent?.stopReason, 'stop');
+        assert.equal(runtime.getStatus().sessions[0].cascadeId, c1);
+        assert.equal(fake.rpcLog.filter((r) => r.method === 'ForkConversation').length, 0);
+        assert.equal(
+          fake.rpcLog.filter((r) => r.method === 'StartCascade').length,
+          startCountBeforeTurn3,
+        );
+        const turn3Rpcs = fake.rpcLog.slice(rpcsBeforeTurn3);
+        const turn3SendIdx = turn3Rpcs.findIndex(
+          (r) => r.method === 'SendUserCascadeMessage' && r.body.cascadeId === c1,
+        );
+        assert.ok(turn3SendIdx > 0);
+        const preSendRpcs = turn3Rpcs.slice(0, turn3SendIdx);
+        assert.equal(
+          preSendRpcs.some(
+            (r) =>
+              r.method === 'GetCascadeTrajectoryGeneratorMetadata' && r.body.cascadeId === c1,
+          ),
+          true,
+        );
+        assert.equal(
+          preSendRpcs.some(
+            (r) =>
+              r.method === 'GetCascadeTrajectorySteps' &&
+              r.body.cascadeId === c1 &&
+              (r.body.stepOffset ?? 0) === 0,
+          ),
+          true,
+        );
+
+        // 4. Now repeat with Turn 4 unsettled dirty + truncated metadata on c1 -> Turn 5 deletes c1 and replays c2!
+        fake.setSuppressCancelIdle(true);
+        const acTrunc = new AbortController();
+        let resolveTurn4Started;
+        const turn4Started = new Promise((resolve) => {
+          resolveTurn4Started = resolve;
+        });
+        fake.enqueueScenario(async (ctx) => {
+          ctx.cascade.generatorMetadata.push({
+            chatModel: {
+              usage: { inputTokens: 200, outputTokens: 5 },
+              chatStartMetadata: { startStepIndex: 4 },
+            },
+          });
+          const uIdx = ctx.appendStep({
+            type: 'CORTEX_STEP_TYPE_USER_INPUT',
+            status: 'CORTEX_STEP_STATUS_DONE',
+          });
+          const pIdx = ctx.appendStep({
+            type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+            status: 'CORTEX_STEP_STATUS_GENERATING',
+            plannerResponse: { response: 't4-partial' },
+          });
+          ctx.pushUpdate({
+            status: 'CASCADE_RUN_STATUS_RUNNING',
+            mainTrajectoryUpdate: {
+              stepsUpdate: {
+                indices: [uIdx, pIdx],
+                steps: [ctx.cascade.steps[uIdx], ctx.cascade.steps[pIdx]],
+              },
+            },
+          });
+          resolveTurn4Started();
+          await new Promise((resolve) => {
+            if (ctx.signal.aborted) resolve();
+            else ctx.signal.addEventListener('abort', resolve, { once: true });
+          });
+        });
+        const turn4Gen = runtime.runTurn({
+          sessionId: 'sess-unsettled-clean',
+          ephemeral: false,
+          modelId: 'gemini-3-flash',
+          systemPrompt: 'sys-dirty',
+          tools: [],
+          messages: [userMsg('U1'), assistantMsg(r1.text), userMsg('U2'), assistantMsg(r3.text), userMsg('U3')],
+          signal: acTrunc.signal,
+        });
+        const turn4First = await turn4Gen.next();
+        assert.equal(turn4First.done, false);
+        assert.equal(turn4First.value.type, 'text_delta');
+        await turn4Started;
+        acTrunc.abort();
+        for await (const _ev of turn4Gen) {
+          // drain
+        }
+        fake.setSuppressCancelIdle(false);
+
+        const r5 = await collectTurn(
+          runtime.runTurn({
+            sessionId: 'sess-unsettled-clean',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-dirty',
+            tools: [],
+            messages: [userMsg('U1'), assistantMsg(r1.text), userMsg('U2'), assistantMsg(r3.text), userMsg('U3')],
+          }),
+        );
+        assert.equal(r5.doneEvent?.stopReason, 'stop');
+        assert.equal(fake.cascades.has(c1), false);
+        assert.notEqual(runtime.getStatus().sessions[0].cascadeId, c1);
+        assert.equal(fake.rpcLog.filter((r) => r.method === 'ForkConversation').length, 0);
+      } finally {
+        await runtime.dispose();
+      }
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('61. Step 4 post-fork calibration updates lastMetaCount to forkedMeta.length (preventing false negative) and rejects truncated forked cascades', async () => {
+    const home = makeTempDir();
+    const trajectoryStore = createTrajectoryStore();
+    try {
+      // Part A: anchor.metaCount > forkedMeta.length calibration prevents post-fork false negative
+      const { runtime: rt1 } = createTestRuntime({}, { persistentHomeDir: home, trajectoryStore });
+      let c1 = '';
+      let t1Text = '';
+      try {
+        const r1 = await collectTurn(
+          rt1.runTurn({
+            sessionId: 'sess-fork-cal',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-fork-cal',
+            tools: [],
+            messages: [userMsg('U1')],
+          }),
+        );
+        t1Text = r1.text;
+        const r2 = await collectTurn(
+          rt1.runTurn({
+            sessionId: 'sess-fork-cal',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-fork-cal',
+            tools: [],
+            messages: [userMsg('U1'), assistantMsg(t1Text), userMsg('U2')],
+          }),
+        );
+        assert.equal(r2.doneEvent?.stopReason, 'stop');
+        c1 = rt1.getStatus().sessions[0].cascadeId;
+      } finally {
+        await rt1.dispose();
+      }
+
+      // Bump Turn 1 anchor's metaCount on disk to simulate an earlier #phaseMetaWatermark overshoot;
+      // #computeTrajectoryVerification clamps anchor[0].metaCount to source's total metaCount (2),
+      // while ForkConversation at anchor[0] (stepCount=2 -> forkAt=1) returns only 1 metadata entry!
+      const sessionsFilePath = join(home, 'sessions.json');
+      const saved = JSON.parse(readFileSync(sessionsFilePath, 'utf8'));
+      saved.sessions[0].turnAnchors[0].metaCount = 5;
+      writeFileSync(sessionsFilePath, JSON.stringify(saved), 'utf8');
+
+      const { runtime: rt2, fakes: fakes2 } = createTestRuntime(
+        {},
+        { persistentHomeDir: home, trajectoryStore },
+      );
+      try {
+        // Trigger Step 4 fork from anchor[0] (diverging at U2-alt) and emit truncated metadata at index 1
+        // on the forked cascade. Without Step 4 calibration, lastMetaCount would stay 2 and slice(2)
+        // would miss index 1!
+        await rt2.listModels();
+        const fake2 = fakes2[0];
+        fake2.enqueueScenario(async (ctx) => {
+          const uIdx = ctx.appendStep({
+            type: 'CORTEX_STEP_TYPE_USER_INPUT',
+            status: 'CORTEX_STEP_STATUS_DONE',
+          });
+          const pIdx = ctx.appendStep({
+            type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+            status: 'CORTEX_STEP_STATUS_DONE',
+            plannerResponse: { response: 'Forked truncated response' },
+          });
+          ctx.cascade.generatorMetadata.push({
+            chatModel: {
+              usage: { inputTokens: 120, outputTokens: 10 },
+              chatStartMetadata: { startStepIndex: 2 },
+            },
+          });
+          ctx.cascade.metaStepIndices.push(pIdx);
+          ctx.pushUpdate({
+            status: 'CASCADE_RUN_STATUS_IDLE',
+            mainTrajectoryUpdate: {
+              stepsUpdate: {
+                indices: [uIdx, pIdx],
+                steps: [ctx.cascade.steps[uIdx], ctx.cascade.steps[pIdx]],
+              },
+            },
+          });
+        });
+
+        const forkedRes = await collectTurn(
+          rt2.runTurn({
+            sessionId: 'sess-fork-cal',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-fork-cal',
+            tools: [],
+            messages: [userMsg('U1'), assistantMsg(t1Text), userMsg('U2-alt')],
+          }),
+        );
+        const partAForks = fake2.rpcLog.filter((r) => r.method === 'ForkConversation');
+        assert.equal(partAForks.length, 1);
+        assert.equal(partAForks[0].body.sourceCascadeId, c1);
+        assert.equal(forkedRes.doneEvent, null);
+        assert.ok(forkedRes.errorEvent);
+        assert.equal(isSilentContextTruncationError(forkedRes.errorEvent), true);
+
+        // Part B: Step 4 fails closed and deletes createdCascadeId if forked metadata itself contains silent truncation
+        // First create a fresh clean source cascade c_src
+        const rSrc = await collectTurn(
+          rt2.runTurn({
+            sessionId: 'sess-fork-src',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-fork-cal',
+            tools: [],
+            messages: [userMsg('S1')],
+          }),
+        );
+        assert.equal(rSrc.doneEvent?.stopReason, 'stop');
+        const cSrc = rt2.getStatus().sessions.find((s) => s.sessionId === 'sess-fork-src').cascadeId;
+
+        fake2.setExtraForkMeta([
+          {
+            chatModel: {
+              chatStartMetadata: {
+                contextWindowMetadata: { truncationReason: 'TRUNCATION_REASON_MAX_TOKEN_LIMIT' },
+              },
+            },
+          },
+        ]);
+        const rpcsBeforePeer = fake2.rpcLog.length;
+        const forksBefore = fake2.rpcLog.filter((r) => r.method === 'ForkConversation').length;
+        const startsBefore = fake2.rpcLog.filter((r) => r.method === 'StartCascade').length;
+        const existingCidsBefore = new Set(fake2.cascades.keys());
+
+        const rPeer = await collectTurn(
+          rt2.runTurn({
+            sessionId: 'sess-fork-peer',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-fork-cal',
+            tools: [],
+            messages: [userMsg('S1'), assistantMsg(rSrc.text), userMsg('S2')],
+          }),
+        );
+        assert.equal(rPeer.doneEvent?.stopReason, 'stop');
+        const peerFinalCid = rt2.getStatus().sessions.find(
+          (s) => s.sessionId === 'sess-fork-peer',
+        ).cascadeId;
+        const peerRpcs = fake2.rpcLog.slice(rpcsBeforePeer);
+        const forkCalls = fake2.rpcLog.filter((r) => r.method === 'ForkConversation');
+        assert.equal(forkCalls.length, forksBefore + 1);
+        const startCalls = fake2.rpcLog.filter((r) => r.method === 'StartCascade');
+        assert.equal(startCalls.length, startsBefore + 1);
+
+        const forkIdx = peerRpcs.findIndex((r) => r.method === 'ForkConversation');
+        assert.ok(forkIdx >= 0);
+        const calMetaRpc = peerRpcs
+          .slice(forkIdx + 1)
+          .find(
+            (r) =>
+              r.method === 'GetCascadeTrajectoryGeneratorMetadata' &&
+              r.body.cascadeId !== cSrc &&
+              r.body.cascadeId !== peerFinalCid &&
+              !existingCidsBefore.has(r.body.cascadeId),
+          );
+        assert.ok(calMetaRpc);
+        const forkedCid = calMetaRpc.body.cascadeId;
+
+        let deletedForked = false;
+        for (let i = 0; i < 100; i++) {
+          if (
+            fake2.rpcLog
+              .slice(rpcsBeforePeer)
+              .some((r) => r.method === 'DeleteCascadeTrajectory' && r.body.cascadeId === forkedCid)
+          ) {
+            deletedForked = true;
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        assert.equal(deletedForked, true, `Expected DeleteCascadeTrajectory for ${forkedCid}`);
+        assert.equal(fake2.cascades.has(forkedCid), false);
+      } finally {
+        await rt2.dispose();
+      }
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('62. #verifySessionTrajectory + resetSession() race does not issue a duplicate DeleteCascadeTrajectory', async () => {
+    const home = makeTempDir();
+    const trajectoryStore = createTrajectoryStore();
+    try {
+      const { runtime: rt1 } = createTestRuntime({}, { persistentHomeDir: home, trajectoryStore });
+      let c1 = '';
+      let t1Text = '';
+      try {
+        const r1 = await collectTurn(
+          rt1.runTurn({
+            sessionId: 'sess-verify-reset',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-vr',
+            tools: [],
+            messages: [userMsg('U1')],
+          }),
+        );
+        t1Text = r1.text;
+        c1 = rt1.getStatus().sessions[0].cascadeId;
+        assert.ok(c1);
+      } finally {
+        await rt1.dispose();
+      }
+
+      // Truncate c1 so #computeTrajectoryVerification returns { ok: false, staleCascadeIdToDelete: c1 }
+      const persisted = trajectoryStore.cascades.get(c1);
+      assert.ok(persisted);
+      persisted.generatorMetadata[0] = {
+        chatModel: {
+          usage: { inputTokens: 100, outputTokens: 10 },
+          chatStartMetadata: { startStepIndex: 1 },
+        },
+      };
+
+      let resolveVerifyEntered;
+      const verifyEntered = new Promise((r) => {
+        resolveVerifyEntered = r;
+      });
+      let releaseVerify;
+      const verifyGate = new Promise((r) => {
+        releaseVerify = r;
+      });
+
+      let fake2;
+      let proxyServer;
+      const rt2 = new LgsvrRuntime(
+        {
+          microSettleMs: 15,
+          cancelTimeoutMs: 1_000,
+          unaryTimeoutMs: 5_000,
+          sseKeepaliveMs: 5_000,
+        },
+        {
+          async startServer(mcpUrl, mcpToken) {
+            fake2 = await createFakeLgsvr({
+              mcpUrl,
+              mcpToken,
+              trajectoryStore,
+              persistentHomeDir: home,
+            });
+            const target = new URL(fake2.baseUrl);
+            let interceptedOnce = false;
+            proxyServer = createHttpServer((req, res) => {
+              const chunks = [];
+              req.on('data', (c) => chunks.push(c));
+              req.on('end', async () => {
+                const bodyBuf = Buffer.concat(chunks);
+                if (
+                  !interceptedOnce &&
+                  req.url?.endsWith('/GetCascadeTrajectoryGeneratorMetadata') &&
+                  bodyBuf.toString('utf8').includes(c1)
+                ) {
+                  interceptedOnce = true;
+                  resolveVerifyEntered();
+                  await verifyGate;
+                }
+                const proxyReq = httpRequest(
+                  {
+                    hostname: target.hostname,
+                    port: Number(target.port),
+                    path: req.url,
+                    method: req.method,
+                    headers: req.headers,
+                    agent: false,
+                  },
+                  (proxyRes) => {
+                    res.writeHead(proxyRes.statusCode ?? 500, proxyRes.headers);
+                    proxyRes.pipe(res);
+                  },
+                );
+                proxyReq.on('error', (err) => {
+                  if (!res.headersSent) {
+                    res.writeHead(502);
+                  }
+                  res.end(String(err));
+                });
+                if (bodyBuf.byteLength > 0) {
+                  proxyReq.write(bodyBuf);
+                }
+                proxyReq.end();
+              });
+            });
+            await new Promise((r) => proxyServer.listen(0, '127.0.0.1', r));
+            const addr = proxyServer.address();
+            const fakeHandle = fake2.toServerHandle({ persistentHomeDir: home });
+            return {
+              ...fakeHandle,
+              baseUrl: `http://127.0.0.1:${addr.port}`,
+              async dispose() {
+                proxyServer.closeAllConnections();
+                await new Promise((r) => proxyServer.close(r));
+                await fakeHandle.dispose();
+              },
+            };
+          },
+        },
+      );
+
+      try {
+        const turnPromise = collectTurn(
+          rt2.runTurn({
+            sessionId: 'sess-verify-reset',
+            ephemeral: false,
+            modelId: 'gemini-3-flash',
+            systemPrompt: 'sys-vr',
+            tools: [],
+            messages: [userMsg('U1'), assistantMsg(t1Text), userMsg('U2')],
+          }),
+        );
+        await verifyEntered;
+
+        // Global resetSession() increments #resetEpoch and deletes c1 once
+        await rt2.resetSession();
+        releaseVerify();
+
+        const turnRes = await turnPromise;
+        assert.equal(turnRes.doneEvent?.stopReason, 'stop');
+        await new Promise((r) => setTimeout(r, 30));
+        const deletesForC1 = fake2.rpcLog.filter(
+          (r) => r.method === 'DeleteCascadeTrajectory' && r.body.cascadeId === c1,
+        );
+        assert.equal(deletesForC1.length, 1);
+      } finally {
+        releaseVerify();
+        await rt2.dispose();
+      }
+    } finally {
+      rmSync(home, { recursive: true, force: true });
     }
   });
 });

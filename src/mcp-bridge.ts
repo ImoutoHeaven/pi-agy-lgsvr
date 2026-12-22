@@ -203,8 +203,18 @@ function verifyBearerToken(
  * Creates a pure L1 loopback Streamable HTTP/SSE MCP bridge bound strictly to `127.0.0.1:0`.
  */
 export async function createMcpBridge(options?: McpBridgeOptions): Promise<McpBridge> {
-  const sseKeepaliveMs = options?.sseKeepaliveMs ?? DEFAULT_CONFIG.sseKeepaliveMs;
-  const maxBodyBytes = options?.maxBodyBytes ?? DEFAULT_CONFIG.maxMcpBodyBytes;
+  const rawKeepalive = options?.sseKeepaliveMs;
+  const sseKeepaliveMs =
+    typeof rawKeepalive === 'number' && Number.isFinite(rawKeepalive)
+      ? Math.min(2_147_483_647, Math.max(0, Math.trunc(rawKeepalive)))
+      : DEFAULT_CONFIG.sseKeepaliveMs;
+  const rawMaxBodyBytes = options?.maxBodyBytes;
+  const maxBodyBytes =
+    typeof rawMaxBodyBytes === 'number' &&
+    Number.isFinite(rawMaxBodyBytes) &&
+    Math.trunc(rawMaxBodyBytes) > 0
+      ? Math.trunc(rawMaxBodyBytes)
+      : DEFAULT_CONFIG.maxMcpBodyBytes;
   const serverName = options?.serverName ?? DEFAULT_SERVER_NAME;
   const serverVersion = options?.serverVersion ?? DEFAULT_SERVER_VERSION;
   const mcpPath = options?.path ?? DEFAULT_MCP_PATH;

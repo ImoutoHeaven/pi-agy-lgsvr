@@ -14,6 +14,7 @@
 bool doorstop_test_resolve_mods_dir_path(const WCHAR *module_path, WCHAR *out_dir, size_t out_cap);
 bool doorstop_test_build_mods_dir(HMODULE hinst, WCHAR *out_dir, size_t out_cap);
 bool doorstop_test_join_wide_path(WCHAR *out, size_t cap, const WCHAR *dir, const WCHAR *leaf);
+bool doorstop_test_is_symlink_or_mount_handle(HANDLE h);
 void doorstop_test_log(const WCHAR *log_path, bool log_info, bool is_error, const char *msg);
 
 static void wr_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
@@ -28,6 +29,18 @@ static size_t fail_second_calls = 0;
 static bool test_fail_second_write(void *dst, const uint8_t *src, size_t len) {
     fail_second_calls++;
     if (fail_second_calls == 2) {
+        return false;
+    }
+    memcpy(dst, src, len);
+    return true;
+}
+
+static size_t fail_commit_and_rollback_calls = 0;
+static bool test_fail_commit_and_partial_rollback(void *dst, const uint8_t *src, size_t len) {
+    fail_commit_and_rollback_calls++;
+    /* Patch 1 commit (call 1): ok; Patch 2 commit (call 2): ok; Patch 3 commit (call 3): fail!
+       Rollback Patch 2 (call 4): fail! Rollback Patch 1 (call 5): ok. */
+    if (fail_commit_and_rollback_calls == 3 || fail_commit_and_rollback_calls == 4) {
         return false;
     }
     memcpy(dst, src, len);
@@ -136,7 +149,72 @@ static void test_build_mods_dir(void) {
     assert(doorstop_test_build_mods_dir(NULL, out, MAX_PATH));
     assert(wcscmp(out, expected_dir) == 0);
 
+    /* Real directory handle is not a symlink or mount point; invalid handle fails closed */
+    HANDLE real_h = CreateFileW(
+        expected_dir,
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        NULL
+    );
+    assert(real_h != INVALID_HANDLE_VALUE);
+    assert(!doorstop_test_is_symlink_or_mount_handle(real_h));
+    CloseHandle(real_h);
+    assert(doorstop_test_is_symlink_or_mount_handle(INVALID_HANDLE_VALUE));
+
+    /* join_wide_path fails closed on buffer overflow */
+    WCHAR tiny_buf[8];
+    assert(!doorstop_test_join_wide_path(tiny_buf, sizeof(tiny_buf) / sizeof(tiny_buf[0]), expected_dir, L"doorstop.log"));
+
     RemoveDirectoryW(expected_dir);
+
+    /* NTFS junction on <exe_dir>\lgsvr-mods must be rejected by build_mods_dir and is_symlink_or_mount_handle */
+    WCHAR target_dir[MAX_PATH];
+    assert(_snwprintf(target_dir, MAX_PATH, L"%ls-junction-target", expected_dir) > 0);
+    RemoveDirectoryW(target_dir);
+    assert(CreateDirectoryW(target_dir, NULL) || GetLastError() == ERROR_ALREADY_EXISTS);
+
+    WCHAR cmdline[MAX_PATH * 3];
+    int clen = _snwprintf(
+        cmdline,
+        sizeof(cmdline) / sizeof(cmdline[0]),
+        L"cmd.exe /c mklink /J \"%ls\" \"%ls\"",
+        expected_dir,
+        target_dir
+    );
+    assert(clen > 0 && (size_t)clen < sizeof(cmdline) / sizeof(cmdline[0]));
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    assert(CreateProcessW(NULL, cmdline, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi));
+    assert(WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0);
+    DWORD exit_code = 1;
+    assert(GetExitCodeProcess(pi.hProcess, &exit_code) && exit_code == 0);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    HANDLE junc_h = CreateFileW(
+        expected_dir,
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        NULL
+    );
+    assert(junc_h != INVALID_HANDLE_VALUE);
+    assert(doorstop_test_is_symlink_or_mount_handle(junc_h));
+    CloseHandle(junc_h);
+
+    assert(!doorstop_test_build_mods_dir(NULL, out, MAX_PATH));
+
+    RemoveDirectoryW(expected_dir);
+    RemoveDirectoryW(target_dir);
     printf("[PASS] test_build_mods_dir\n");
 }
 
@@ -425,7 +503,44 @@ static void test_json_and_apply(void) {
     memset(&log, 0, sizeof(log));
     assert(!mod_apply(&ctx, &spec, test_fail_second_write, test_log_fn, &log));
     assert(log.err_count == 1);
+    assert(strstr(log.last_msg, "rolled back 1 patch") != NULL);
     assert(fake_text[0] == 0xAA && fake_text[0x40] == 0xBB);
+
+    /* 8b. Rollback write failure reports both rolled_back and rollback_failed in [ERROR] */
+    fail_commit_and_rollback_calls = 0;
+    fake_text[0] = 0xAA;
+    fake_text[1] = 0xCC;
+    fake_text[0x40] = 0xBB;
+    const char *j_rb_fail =
+        "{\"name\":\"rb-fail\",\"patches\":["
+        "{\"symbol\":\"pkg/mod.Alpha\",\"offset\":0,\"expected\":\"aa\",\"patch\":\"11\"},"
+        "{\"symbol\":\"pkg/mod.Alpha\",\"offset\":1,\"expected\":\"cc\",\"patch\":\"33\"},"
+        "{\"symbol\":\"pkg/mod.Beta\",\"offset\":0,\"expected\":\"bb\",\"patch\":\"22\"}"
+        "]}";
+    assert(mod_parse_json(j_rb_fail, strlen(j_rb_fail), &spec, err, sizeof(err)));
+    memset(&log, 0, sizeof(log));
+    assert(!mod_apply(&ctx, &spec, test_fail_commit_and_partial_rollback, test_log_fn, &log));
+    assert(log.err_count == 1);
+    assert(strncmp(log.last_msg, "[ERROR] rb-fail:", 16) == 0);
+    assert(strstr(log.last_msg, "rolled_back=1") != NULL);
+    assert(strstr(log.last_msg, "rollback_failed=1") != NULL);
+    /* Patch 1 rolled back to 0xAA, Patch 2 rollback failed so 0x33 remained, Patch 3 never applied */
+    assert(fake_text[0] == 0xAA && fake_text[1] == 0x33 && fake_text[0x40] == 0xBB);
+
+    /* 8c. Decoded control characters (< 0x20) in "name" and "symbol" rejected */
+    const char *j_ctrl_cases[] = {
+        "{\"name\":\"bad\\nname\",\"symbol\":\"pkg/mod.Alpha\",\"offset\":0,\"patch\":\"90\"}",
+        "{\"name\":\"bad\\rname\",\"symbol\":\"pkg/mod.Alpha\",\"offset\":0,\"patch\":\"90\"}",
+        "{\"name\":\"bad\\tname\",\"symbol\":\"pkg/mod.Alpha\",\"offset\":0,\"patch\":\"90\"}",
+        "{\"name\":\"ok-name\",\"symbol\":\"pkg/mod.Alpha\\n\",\"offset\":0,\"patch\":\"90\"}",
+        "{\"name\":\"ok-name\",\"symbol\":\"pkg/mod.Alpha\\r\",\"offset\":0,\"patch\":\"90\"}",
+        "{\"name\":\"ok-name\",\"symbol\":\"pkg/mod.Alpha\\t\",\"offset\":0,\"patch\":\"90\"}",
+    };
+    for (size_t ci = 0; ci < sizeof(j_ctrl_cases) / sizeof(j_ctrl_cases[0]); ++ci) {
+        err[0] = '\0';
+        assert(!mod_parse_json(j_ctrl_cases[ci], strlen(j_ctrl_cases[ci]), &spec, err, sizeof(err)));
+        assert(strcmp(err, "control character in string") == 0);
+    }
 
     /* 9. Cross-mode offset/patch_offset/pattern conflicts rejected */
     const char *j_both_offsets =
@@ -573,7 +688,7 @@ static void test_parse_curated_mods_dir(const char *dir_utf8) {
             assert(spec->patch_count == 1);
             saw_allow_midturn_fork = true;
         } else if (strcmp(spec->name, "context-1m") == 0) {
-            assert(spec->patch_count == 3);
+            assert(spec->patch_count == 6);
             saw_context_1m = true;
         } else if (strcmp(spec->name, "no-fork-notice") == 0) {
             assert(spec->patch_count == 1);

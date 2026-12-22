@@ -1,3 +1,9 @@
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#elif _WIN32_WINNT < 0x0600
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
@@ -16,20 +22,35 @@ typedef struct {
     bool log_info;
 } LogCtx;
 
+static bool is_symlink_or_mount_handle(HANDLE h) {
+    FILE_ATTRIBUTE_TAG_INFO info;
+    if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &info, sizeof(info))) {
+        return true;
+    }
+    if ((info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+        return false;
+    }
+    return info.ReparseTag == IO_REPARSE_TAG_SYMLINK || info.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT;
+}
+
 static void append_log_line(const LogCtx *ctx, const char *line) {
     if (!ctx || !ctx->log_path[0] || !line) {
         return;
     }
     HANDLE h = CreateFileW(
         ctx->log_path,
-        FILE_APPEND_DATA,
+        FILE_APPEND_DATA | FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE,
         NULL,
         OPEN_ALWAYS,
-        FILE_ATTRIBUTE_NORMAL,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
         NULL
     );
     if (h == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    if (is_symlink_or_mount_handle(h)) {
+        CloseHandle(h);
         return;
     }
     char buf[600];
@@ -99,8 +120,24 @@ static bool build_mods_dir(HMODULE hinst, WCHAR *out_dir, size_t out_cap) {
     if (!resolve_mods_dir_path(module_path, out_dir, out_cap)) {
         return false;
     }
-    DWORD attr = GetFileAttributesW(out_dir);
-    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    HANDLE h = CreateFileW(
+        out_dir,
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        NULL
+    );
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    FILE_ATTRIBUTE_TAG_INFO info;
+    bool is_dir = GetFileInformationByHandleEx(h, FileAttributeTagInfo, &info, sizeof(info)) != 0
+        && (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    bool is_link = is_symlink_or_mount_handle(h);
+    CloseHandle(h);
+    return is_dir && !is_link;
 }
 
 static int ascii_wcsicmp(const WCHAR *a, const WCHAR *b) {
@@ -150,7 +187,9 @@ static void run_doorstop(HMODULE hinst) {
     LogCtx log_ctx;
     memset(&log_ctx, 0, sizeof(log_ctx));
     log_ctx.log_info = env_is_one(L"AGY_DOORSTOP_LOG");
-    join_wide_path(log_ctx.log_path, MAX_PATH, mods_dir, L"doorstop.log");
+    if (!join_wide_path(log_ctx.log_path, MAX_PATH, mods_dir, L"doorstop.log")) {
+        return;
+    }
 
     const uint8_t *exe_base = (const uint8_t *)GetModuleHandleW(NULL);
     PclntabCtx pclntab;
@@ -214,11 +253,26 @@ static void run_doorstop(HMODULE hinst) {
                 FILE_SHARE_READ,
                 NULL,
                 OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
                 NULL
             );
             if (hf == INVALID_HANDLE_VALUE) {
                 doorstop_log(&log_ctx, true, "[ERROR] doorstop: failed to open mod file");
+                continue;
+            }
+            FILE_ATTRIBUTE_TAG_INFO finfo;
+            if (!GetFileInformationByHandleEx(hf, FileAttributeTagInfo, &finfo, sizeof(finfo)) ||
+                (finfo.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+                is_symlink_or_mount_handle(hf)) {
+                CloseHandle(hf);
+                char name_utf8[512];
+                int un = WideCharToMultiByte(CP_UTF8, 0, names[i], -1, name_utf8, sizeof(name_utf8), NULL, NULL);
+                if (un <= 0) {
+                    snprintf(name_utf8, sizeof(name_utf8), "<mod>");
+                }
+                char msg[580];
+                snprintf(msg, sizeof(msg), "[ERROR] %s: symlink mod rejected", name_utf8);
+                doorstop_log(&log_ctx, true, msg);
                 continue;
             }
             LARGE_INTEGER fsize;
@@ -273,6 +327,10 @@ bool doorstop_test_build_mods_dir(HMODULE hinst, WCHAR *out_dir, size_t out_cap)
 
 bool doorstop_test_join_wide_path(WCHAR *out, size_t cap, const WCHAR *dir, const WCHAR *leaf) {
     return join_wide_path(out, cap, dir, leaf);
+}
+
+bool doorstop_test_is_symlink_or_mount_handle(HANDLE h) {
+    return is_symlink_or_mount_handle(h);
 }
 
 void doorstop_test_log(const WCHAR *log_path, bool log_info, bool is_error, const char *msg) {

@@ -1022,4 +1022,150 @@ describe('ConnectClient & L0 redactSecrets', () => {
       },
     );
   });
+
+  it('rejects non-object JSON unary responses, non-object stream data/EndStream frames, and unknown EndStream flags with protocol_error', async () => {
+    for (const badUnaryBody of ['null', '[1,2,3]', '"string"']) {
+      await withStubServer(
+        async (req, res) => {
+          await readBody(req);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(badUnaryBody);
+        },
+        async ({ baseUrl }) => {
+          const client = new ConnectClient({ baseUrl, csrfToken: 'tok' });
+          await assert.rejects(
+            () => client.getAuthStatus(),
+            (err) => err instanceof LgsvrError && err.code === 'protocol_error',
+          );
+        },
+      );
+    }
+
+    await withStubServer(
+      async (req, res) => {
+        await readBody(req);
+        res.writeHead(200, { 'Content-Type': 'application/connect+json' });
+        res.end(makeFrame(0x00, 'null'));
+      },
+      async ({ baseUrl }) => {
+        const client = new ConnectClient({ baseUrl, csrfToken: 'tok' });
+        await assert.rejects(
+          async () => {
+            for await (const _msg of client.streamAgentStateUpdates({
+              conversationId: 'c1',
+              subscriberId: 's1',
+            })) {
+              // noop
+            }
+          },
+          (err) => err instanceof LgsvrError && err.code === 'protocol_error',
+        );
+      },
+    );
+
+    for (const badEndPayload of ['null', '[]']) {
+      await withStubServer(
+        async (req, res) => {
+          await readBody(req);
+          res.writeHead(200, { 'Content-Type': 'application/connect+json' });
+          res.end(makeFrame(0x02, badEndPayload));
+        },
+        async ({ baseUrl }) => {
+          const client = new ConnectClient({ baseUrl, csrfToken: 'tok' });
+          await assert.rejects(
+            async () => {
+              for await (const _msg of client.streamAgentStateUpdates({
+                conversationId: 'c1',
+                subscriberId: 's1',
+              })) {
+                // noop
+              }
+            },
+            (err) => err instanceof LgsvrError && err.code === 'protocol_error',
+          );
+        },
+      );
+    }
+
+    await withStubServer(
+      async (req, res) => {
+        await readBody(req);
+        res.writeHead(200, { 'Content-Type': 'application/connect+json' });
+        res.end(makeFrame(0x06, {}));
+      },
+      async ({ baseUrl }) => {
+        const client = new ConnectClient({ baseUrl, csrfToken: 'tok' });
+        await assert.rejects(
+          async () => {
+            for await (const _msg of client.streamAgentStateUpdates({
+              conversationId: 'c1',
+              subscriberId: 's1',
+            })) {
+              // noop
+            }
+          },
+          (err) => err instanceof LgsvrError && err.code === 'protocol_error',
+        );
+      },
+    );
+  });
+
+  it('ignores prototype-chain error codes ("constructor", "__proto__") on unary non-2xx and EndStream error frames, and rejects non-array trajectory steps', async () => {
+    for (const protoCode of ['constructor', '__proto__']) {
+      await withStubServer(
+        async (req, res) => {
+          await readBody(req);
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ code: protoCode, message: 'server error' }));
+        },
+        async ({ baseUrl }) => {
+          const client = new ConnectClient({ baseUrl, csrfToken: 'tok' });
+          await assert.rejects(
+            () => client.getAuthStatus(),
+            (err) => err instanceof LgsvrError && err.code === 'internal',
+          );
+        },
+      );
+
+      await withStubServer(
+        async (req, res) => {
+          await readBody(req);
+          res.writeHead(200, { 'Content-Type': 'application/connect+json' });
+          res.end(makeFrame(0x02, { error: { code: protoCode, message: 'stream error' } }));
+        },
+        async ({ baseUrl }) => {
+          const client = new ConnectClient({ baseUrl, csrfToken: 'tok' });
+          await assert.rejects(
+            async () => {
+              for await (const _msg of client.streamAgentStateUpdates({
+                conversationId: 'c1',
+                subscriberId: 's1',
+              })) {
+                // noop
+              }
+            },
+            (err) => err instanceof LgsvrError && err.code === 'unknown',
+          );
+        },
+      );
+    }
+
+    for (const badSteps of ['not-an-array', { 0: 'step' }, null, 42]) {
+      await assert.rejects(
+        () =>
+          fetchTrajectoryStepsFrom(
+            {
+              async getCascadeTrajectorySteps() {
+                return { steps: badSteps };
+              },
+            },
+            'cas-bad-steps',
+          ),
+        (err) =>
+          err instanceof LgsvrError &&
+          err.code === 'protocol_error' &&
+          /non-array steps/i.test(err.message),
+      );
+    }
+  });
 });

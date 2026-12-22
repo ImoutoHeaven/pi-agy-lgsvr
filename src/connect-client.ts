@@ -17,7 +17,7 @@
 
 import * as http from 'node:http';
 import type { ClientRequest, IncomingMessage } from 'node:http';
-import { DEFAULT_CONFIG, LgsvrError, redactSecrets } from './types.ts';
+import { DEFAULT_CONFIG, isPlainRecord, LgsvrError, redactSecrets } from './types.ts';
 import type {
   CancelCascadeInvocationRequest,
   CancelCascadeInvocationResponse,
@@ -154,7 +154,7 @@ function mapConnectCode(rawCode: unknown): LgsvrErrorCode | undefined {
     return undefined;
   }
   const normalized = rawCode.trim().toLowerCase();
-  return CONNECT_CODE_MAP[normalized];
+  return Object.hasOwn(CONNECT_CODE_MAP, normalized) ? CONNECT_CODE_MAP[normalized] : undefined;
 }
 
 function mapHttpStatusToErrorCode(status: number): LgsvrErrorCode {
@@ -509,9 +509,9 @@ export class ConnectClient {
             return;
           }
 
+          let parsed: unknown;
           try {
-            const parsed = JSON.parse(bodyText) as TRes;
-            succeed(parsed);
+            parsed = JSON.parse(bodyText);
           } catch (err) {
             fail(
               new LgsvrError(
@@ -520,7 +520,19 @@ export class ConnectClient {
                 { httpStatus: statusCode, cause: err },
               ),
             );
+            return;
           }
+          if (!isPlainRecord(parsed)) {
+            fail(
+              new LgsvrError(
+                'protocol_error',
+                this.#redact(`Connect RPC ${method} returned non-object JSON response`),
+                { httpStatus: statusCode },
+              ),
+            );
+            return;
+          }
+          succeed(parsed as TRes);
         };
 
         res.on('end', finalize);
@@ -769,13 +781,19 @@ export class ConnectClient {
             const payloadText = framePayload.toString('utf8');
 
             if ((flags & FLAG_END_STREAM) !== 0) {
+              if (flags !== FLAG_END_STREAM) {
+                throw new LgsvrError(
+                  'protocol_error',
+                  this.#redact(
+                    `Connect stream ${method} received unsupported EndStream frame flags 0x${flags.toString(16)}`,
+                  ),
+                );
+              }
               let endPayload: ConnectEndStreamPayload = {};
               if (payloadText.trim().length > 0) {
+                let parsed: unknown;
                 try {
-                  const parsed: unknown = JSON.parse(payloadText);
-                  if (parsed !== null && typeof parsed === 'object') {
-                    endPayload = parsed as ConnectEndStreamPayload;
-                  }
+                  parsed = JSON.parse(payloadText);
                 } catch (err) {
                   throw new LgsvrError(
                     'protocol_error',
@@ -783,6 +801,13 @@ export class ConnectClient {
                     { cause: err },
                   );
                 }
+                if (!isPlainRecord(parsed)) {
+                  throw new LgsvrError(
+                    'protocol_error',
+                    this.#redact(`Connect stream ${method} received non-object EndStream JSON`),
+                  );
+                }
+                endPayload = parsed as ConnectEndStreamPayload;
               }
 
               if (endPayload.error !== undefined && endPayload.error !== null) {
@@ -811,9 +836,9 @@ export class ConnectClient {
               );
             }
 
-            let parsedFrame: TRes;
+            let parsedFrame: unknown;
             try {
-              parsedFrame = JSON.parse(payloadText) as TRes;
+              parsedFrame = JSON.parse(payloadText);
             } catch (err) {
               throw new LgsvrError(
                 'protocol_error',
@@ -821,8 +846,14 @@ export class ConnectClient {
                 { cause: err },
               );
             }
+            if (!isPlainRecord(parsedFrame)) {
+              throw new LgsvrError(
+                'protocol_error',
+                this.#redact(`Connect stream ${method} received non-object JSON frame`),
+              );
+            }
 
-            yield parsedFrame;
+            yield parsedFrame as TRes;
           }
         }
       } catch (err) {
@@ -1019,6 +1050,9 @@ export async function fetchTrajectoryStepsFrom(
     const req: GetCascadeTrajectoryStepsRequest =
       offset > 0 ? { cascadeId, stepOffset: offset } : { cascadeId };
     const res = await client.getCascadeTrajectorySteps(req, options);
+    if (res.steps !== undefined && !Array.isArray(res.steps)) {
+      throw new LgsvrError('protocol_error', 'GetCascadeTrajectorySteps returned non-array steps');
+    }
     const page = res.steps ?? [];
     if (page.length === 0) {
       break;

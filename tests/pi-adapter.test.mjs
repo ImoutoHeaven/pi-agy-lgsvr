@@ -767,6 +767,29 @@ describe('L4 Pi 1.9.1 Adapter Unit & E2E Suite (100% offline)', () => {
       );
       assert.doesNotMatch(msg, /secret_csrf_abc|oauth_secret_xyz/);
     }
+
+    // 4. Silent context truncation protocol_error passes through verbatim and stays non-overflow / non-retryable
+    const standardTruncErr = new LgsvrError(
+      'protocol_error',
+      'Upstream language_server silently truncated conversation history (startStepIndex=4, truncationReason=TRUNCATION_REASON_MAX_TOKEN_LIMIT, estimatedTokensUsed=260000, maxContextTokens=1048576); verify context-1m doorstop patches and resend to replay cleanly',
+      { retryable: false },
+    );
+    const standardTruncMsg = formatPiErrorMessage(standardTruncErr);
+    assert.equal(standardTruncMsg, standardTruncErr.message);
+    const standardTruncProbe = makeErrorAssistantMessage(standardTruncMsg);
+    assert.equal(isContextOverflow(standardTruncProbe), false);
+    assert.equal(isRetryableAssistantError(standardTruncProbe), false);
+
+    // Custom truncationReason containing retryable/overflow tokens + HTTP 500/503 stays non-overflow / non-retryable
+    const hostileTruncErr = new LgsvrError(
+      'protocol_error',
+      'Upstream language_server silently truncated conversation history (truncationReason=503 service unavailable 429 rate limit exceeded prompt is too long please retry your request); verify context-1m doorstop patches and resend to replay cleanly',
+      { retryable: false },
+    );
+    const hostileTruncMsg = formatPiErrorMessage(hostileTruncErr);
+    const hostileTruncProbe = makeErrorAssistantMessage(hostileTruncMsg);
+    assert.equal(isContextOverflow(hostileTruncProbe), false);
+    assert.equal(isRetryableAssistantError(hostileTruncProbe), false);
   });
 
   it('streams full thinking + text lifecycle and refreshes live catalog end-to-end against fake-lgsvr', async () => {

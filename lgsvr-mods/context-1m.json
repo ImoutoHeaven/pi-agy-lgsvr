@@ -7,14 +7,21 @@
       "match_mode": "pattern",
       "pattern": "8b 4c 24 ?? 89 48 14 8b 4c 24 ?? 89 48 70",
       "patch_offset": 0,
-      "patch": "c7 40 14 40 42 0f 00"
+      "patch": "c7 40 14 00 00 10 00"
     },
     {
       "symbol": "google3/third_party/jetski/cortex/utils/utils.GetCheckpointConfig",
       "match_mode": "pattern",
       "pattern": "81 fa 00 e8 03 00 be 00 e8 03 00 0f 42 f2",
       "patch_offset": 0,
-      "patch": "81 fa 40 42 0f 00 be 40 42 0f 00"
+      "patch": "81 fa 00 00 10 00 be 00 00 10 00"
+    },
+    {
+      "symbol": "google3/third_party/jetski/cortex/config/config.applyCheckpointExperimentOverride",
+      "match_mode": "offset",
+      "offset": 0,
+      "expected": "49 3b 66 10 0f 86 ?? ?? 00 00 55 48 89 e5",
+      "patch": "c3"
     },
     {
       "symbol": "google3/third_party/jetski/cortex/chatconverters/chatconverters.(*TrajectoryChatConverter).TrajectoryToChatMessages",
@@ -22,6 +29,20 @@
       "pattern": "48 8b 50 10 48 85 d2 74 26 4c 8b 92 b8 00 00 00",
       "patch_offset": 7,
       "patch": "eb"
+    },
+    {
+      "symbol": "google3/third_party/oneharness/internal/core/serializers/serializers.DefaultSerializer.serialize",
+      "match_mode": "pattern",
+      "pattern": "48 89 f2 4c 29 c6 48 85 f6 41 b9 00 00 00 00 49 0f 4c f1",
+      "patch_offset": 0,
+      "patch": "be 00 00 00 01 48 89 f2 90 90 90 90 90 90 90 90 90 90 90"
+    },
+    {
+      "symbol": "google3/third_party/oneharness/internal/core/serializers/serializers.DefaultSerializer.finalizeMCDI",
+      "match_mode": "pattern",
+      "pattern": "48 01 c2 4c 8b 94 24 ?? ?? 00 00 49 39 d2 0f 8d ?? ?? 00 00",
+      "patch_offset": 14,
+      "patch": "90 e9"
     }
   ]
 }

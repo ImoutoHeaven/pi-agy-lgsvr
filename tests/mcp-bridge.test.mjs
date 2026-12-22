@@ -770,69 +770,118 @@ test('aborts handler AbortSignal when client disconnects prematurely', async () 
 
 test('close() aborts pending calls, clears timers, closes server cleanly, is idempotent, and handles reentrant close()', async () => {
   const bridge = await createMcpBridge({ sseKeepaliveMs: 25 });
-  let resolveHandlerEntered;
-  const handlerEntered = new Promise((resolve) => {
-    resolveHandlerEntered = resolve;
-  });
-
-  let reentrantClosePromise = null;
-  let abortCount = 0;
-
-  bridge.registerCascadeHandler('cas-close', async (_name, _args, signal) => {
-    resolveHandlerEntered();
-    return await new Promise((_resolve, reject) => {
-      signal.addEventListener(
-        'abort',
-        () => {
-          abortCount += 1;
-          reentrantClosePromise = bridge.close();
-          reject(new Error('reentrant-closed'));
-        },
-        { once: true },
-      );
+  try {
+    let resolveHandlerEntered;
+    const handlerEntered = new Promise((resolve) => {
+      resolveHandlerEntered = resolve;
     });
+
+    let reentrantClosePromise = null;
+    let abortCount = 0;
+
+    bridge.registerCascadeHandler('cas-close', async (_name, _args, signal) => {
+      resolveHandlerEntered();
+      return await new Promise((_resolve, reject) => {
+        signal.addEventListener(
+          'abort',
+          () => {
+            abortCount += 1;
+            reentrantClosePromise = bridge.close();
+            reject(new Error('reentrant-closed'));
+          },
+          { once: true },
+        );
+      });
+    });
+
+    const parsed = new URL(bridge.url);
+    const payload = JSON.stringify({
+      jsonrpc: '2.0',
+      id: 60,
+      method: 'tools/call',
+      params: {
+        name: 'reentrant_wait',
+        arguments: {},
+        _meta: { 'antigravity.google/conversation_id': 'cas-close' },
+      },
+    });
+
+    const req = http.request({
+      hostname: parsed.hostname,
+      port: parsed.port,
+      path: parsed.pathname,
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${bridge.token}`,
+        'Content-Type': 'application/json',
+        'Content-Length': String(Buffer.byteLength(payload, 'utf8')),
+      },
+    });
+    req.on('error', () => {
+      // Expected when server closes connections during close.
+    });
+    req.write(payload);
+    req.end();
+
+    await handlerEntered;
+
+    const outerClosePromise = bridge.close();
+    assert.equal(abortCount, 1);
+    assert.strictEqual(reentrantClosePromise, outerClosePromise);
+
+    await Promise.all([outerClosePromise, reentrantClosePromise]);
+    await bridge.close();
+
+    await assert.rejects(
+      postRpc(bridge, { jsonrpc: '2.0', id: 61, method: 'ping' }),
+      (err) => err && (err.code === 'ECONNREFUSED' || err.code === 'ECONNRESET'),
+    );
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('clamps/falls back non-finite or out-of-range sseKeepaliveMs and maxBodyBytes options cleanly', async () => {
+  const bridge = await createMcpBridge({
+    sseKeepaliveMs: 1e12,
+    maxBodyBytes: Number.NaN,
   });
+  try {
+    bridge.registerCascadeHandler('cas-bounds', async () => ({
+      content: [{ type: 'text', text: 'ok' }],
+      isError: false,
+    }));
 
-  const parsed = new URL(bridge.url);
-  const payload = JSON.stringify({
-    jsonrpc: '2.0',
-    id: 60,
-    method: 'tools/call',
-    params: {
-      name: 'reentrant_wait',
-      arguments: {},
-      _meta: { 'antigravity.google/conversation_id': 'cas-close' },
-    },
+    const pingRes = await postRpc(bridge, { jsonrpc: '2.0', id: 70, method: 'ping' });
+    assert.equal(pingRes.status, 200);
+
+    const callRes = await postRpc(bridge, {
+      jsonrpc: '2.0',
+      id: 71,
+      method: 'tools/call',
+      params: {
+        name: 'quick',
+        arguments: {},
+        _meta: { 'antigravity.google/conversation_id': 'cas-bounds' },
+      },
+    });
+    assert.equal(callRes.status, 200);
+    const frames = parseSseFrames(callRes.text);
+    const resultFrame = frames.find((f) => f.type === 'event' && f.data.id === 71);
+    assert.ok(resultFrame);
+    assert.equal(resultFrame.data.result.content[0].text, 'ok');
+  } finally {
+    await bridge.close();
+  }
+
+  const bridgeNegative = await createMcpBridge({
+    sseKeepaliveMs: Number.NaN,
+    maxBodyBytes: -50,
   });
-
-  const req = http.request({
-    hostname: parsed.hostname,
-    port: parsed.port,
-    path: parsed.pathname,
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${bridge.token}`,
-      'Content-Type': 'application/json',
-      'Content-Length': String(Buffer.byteLength(payload, 'utf8')),
-    },
-  });
-  req.on('error', () => {
-    // Expected when server closes connections during close.
-  });
-  req.write(payload);
-  req.end();
-
-  await handlerEntered;
-
-  const outerClosePromise = bridge.close();
-  assert.equal(abortCount, 1);
-  assert.strictEqual(reentrantClosePromise, outerClosePromise);
-
-  await Promise.all([outerClosePromise, reentrantClosePromise]);
-  await bridge.close();
-
-  await assert.rejects(
-    postRpc(bridge, { jsonrpc: '2.0', id: 61, method: 'ping' }),
-    (err) => err && (err.code === 'ECONNREFUSED' || err.code === 'ECONNRESET'),
-  );
+  try {
+    const pingRes = await postRpc(bridgeNegative, { jsonrpc: '2.0', id: 72, method: 'ping' });
+    assert.equal(pingRes.status, 200);
+  } finally {
+    await bridgeNegative.close();
+  }
 });

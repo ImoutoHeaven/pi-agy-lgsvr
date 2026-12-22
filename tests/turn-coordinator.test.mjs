@@ -5,6 +5,8 @@ import {
   TurnCoordinator,
   classifyCascadeError,
   computeTurnUsage,
+  detectSilentContextTruncation,
+  isSilentContextTruncationError,
   stableCanonicalJson,
   stripSystemMessageRegurgitation,
 } from '../src/turn-coordinator.ts';
@@ -6349,5 +6351,889 @@ describe('TurnCoordinator (L2)', () => {
     assert.equal(cancelResult.finalMetaCount, 2);
     assert.deepEqual(cancelResult.deltaSteps, canceledDelta);
     assert.equal(coordinator.settledDeltaSteps, undefined);
+  });
+});
+
+describe('L2 silent context truncation guard', () => {
+  it('detectSilentContextTruncation returns null for clean, missing, and malformed non-numeric metadata', () => {
+    const cleanCases = [
+      [],
+      [null],
+      [{}],
+      [{ chatModel: null }],
+      [{ chatModel: { chatStartMetadata: null } }],
+      [{ chatModel: { chatStartMetadata: { contextWindowMetadata: null } } }],
+      [{ chatModel: { usage: { inputTokens: 100, outputTokens: 20 } } }],
+      [
+        {
+          chatModel: {
+            chatStartMetadata: {
+              startStepIndex: 0,
+              checkpointIndex: -1,
+              stepsCoveredByCheckpoint: [],
+              contextWindowMetadata: {
+                truncationReason: 0,
+                estimatedTokensUsed: 1000,
+                maxContextTokens: 1048576,
+              },
+            },
+          },
+        },
+      ],
+      [{ chatModel: { chatStartMetadata: { contextWindowMetadata: { truncationReason: '0' } } } }],
+      [{ chatModel: { chatStartMetadata: { contextWindowMetadata: { truncationReason: '0.0' } } } }],
+      [{ chatModel: { chatStartMetadata: { contextWindowMetadata: { truncationReason: '0e0' } } } }],
+      [{ chatModel: { chatStartMetadata: { contextWindowMetadata: { truncationReason: '-0.0' } } } }],
+      [{ chatModel: { chatStartMetadata: { contextWindowMetadata: { truncationReason: '-1' } } } }],
+      [{ chatModel: { chatStartMetadata: { contextWindowMetadata: { truncationReason: '-1.5' } } } }],
+      [{ chatModel: { chatStartMetadata: { contextWindowMetadata: { truncationReason: -1 } } } }],
+      [{ chatModel: { chatStartMetadata: { contextWindowMetadata: { truncationReason: '' } } } }],
+      [{ chatModel: { chatStartMetadata: { contextWindowMetadata: { truncationReason: '   ' } } } }],
+      [
+        {
+          chatModel: {
+            chatStartMetadata: {
+              contextWindowMetadata: { truncationReason: 'TRUNCATION_REASON_UNSPECIFIED' },
+            },
+          },
+        },
+      ],
+      [
+        {
+          chatModel: {
+            chatStartMetadata: {
+              startStepIndex: Number.NaN,
+              checkpointIndex: Number.POSITIVE_INFINITY,
+              contextWindowMetadata: { truncationReason: Number.NaN },
+            },
+          },
+        },
+      ],
+      [
+        {
+          chatModel: {
+            chatStartMetadata: {
+              contextWindowMetadata: { truncationReason: Number.POSITIVE_INFINITY },
+            },
+          },
+        },
+      ],
+      // Malformed non-numeric values on startStepIndex / checkpointIndex must not coerce to 0
+      [{ chatModel: { chatStartMetadata: { startStepIndex: '', checkpointIndex: '' } } }],
+      [{ chatModel: { chatStartMetadata: { startStepIndex: '   ', checkpointIndex: '   ' } } }],
+      [{ chatModel: { chatStartMetadata: { startStepIndex: null, checkpointIndex: null } } }],
+      [{ chatModel: { chatStartMetadata: { startStepIndex: false, checkpointIndex: false } } }],
+      [{ chatModel: { chatStartMetadata: { startStepIndex: true, checkpointIndex: true } } }],
+      [{ chatModel: { chatStartMetadata: { startStepIndex: [], checkpointIndex: [] } } }],
+      [{ chatModel: { chatStartMetadata: { startStepIndex: 'NaN', checkpointIndex: 'NaN' } } }],
+      [
+        {
+          chatModel: {
+            chatStartMetadata: { startStepIndex: 'Infinity', checkpointIndex: 'Infinity' },
+          },
+        },
+      ],
+    ];
+
+    for (const entries of cleanCases) {
+      assert.equal(detectSilentContextTruncation(entries), null);
+    }
+
+    assert.equal(isSilentContextTruncationError(new Error('other')), false);
+    assert.equal(
+      isSilentContextTruncationError(new LgsvrError('invalid_argument', 'unrelated')),
+      false,
+    );
+    assert.equal(
+      isSilentContextTruncationError(new LgsvrError('protocol_error', 'other protocol error')),
+      false,
+    );
+  });
+
+  it('detectSilentContextTruncation triggers non-retryable protocol_error across enum, numeric, string, checkpoint, and secret-redacting cases', () => {
+    const triggeringCases = [
+      {
+        entry: {
+          chatModel: {
+            chatStartMetadata: {
+              contextWindowMetadata: {
+                truncationReason: 'TRUNCATION_REASON_MAX_TOKEN_LIMIT',
+                estimatedTokensUsed: 512000,
+                maxContextTokens: 1048576,
+              },
+            },
+          },
+        },
+        expectTokens: [
+          'truncationReason=TRUNCATION_REASON_MAX_TOKEN_LIMIT',
+          'estimatedTokensUsed=512000',
+          'maxContextTokens=1048576',
+        ],
+      },
+      {
+        entry: {
+          chatModel: { chatStartMetadata: { contextWindowMetadata: { truncationReason: 2 } } },
+        },
+        expectTokens: ['truncationReason=2'],
+      },
+      {
+        entry: {
+          chatModel: { chatStartMetadata: { contextWindowMetadata: { truncationReason: '2' } } },
+        },
+        expectTokens: ['truncationReason=2'],
+      },
+      {
+        entry: {
+          chatModel: { chatStartMetadata: { contextWindowMetadata: { truncationReason: '2.0' } } },
+        },
+        expectTokens: ['truncationReason=2.0'],
+      },
+      {
+        entry: {
+          chatModel: { chatStartMetadata: { contextWindowMetadata: { truncationReason: '1e1' } } },
+        },
+        expectTokens: ['truncationReason=1e1'],
+      },
+      {
+        entry: {
+          chatModel: {
+            chatStartMetadata: {
+              contextWindowMetadata: { truncationReason: 'TRUNCATION_REASON_PROMPT_CACHE_TTL_EXPIRED' },
+            },
+          },
+        },
+        expectTokens: ['truncationReason=TRUNCATION_REASON_PROMPT_CACHE_TTL_EXPIRED'],
+      },
+      {
+        entry: {
+          chatModel: { chatStartMetadata: { contextWindowMetadata: { truncationReason: 1 } } },
+        },
+        expectTokens: ['truncationReason=1'],
+      },
+      {
+        entry: {
+          chatModel: {
+            chatStartMetadata: {
+              startStepIndex: 42,
+              contextWindowMetadata: { truncationReason: 0 },
+            },
+          },
+        },
+        expectTokens: ['startStepIndex=42'],
+      },
+      {
+        entry: {
+          chatModel: {
+            chatStartMetadata: {
+              startStepIndex: '42',
+              contextWindowMetadata: { truncationReason: 0 },
+            },
+          },
+        },
+        expectTokens: ['startStepIndex=42'],
+      },
+      {
+        entry: {
+          chatModel: {
+            chatStartMetadata: {
+              startStepIndex: '1e5',
+            },
+          },
+        },
+        expectTokens: ['startStepIndex=100000'],
+      },
+      {
+        entry: {
+          chatModel: {
+            chatStartMetadata: {
+              checkpointIndex: 0,
+            },
+          },
+        },
+        expectTokens: ['checkpointIndex=0'],
+      },
+      {
+        entry: {
+          chatModel: {
+            chatStartMetadata: {
+              checkpointIndex: '-0',
+            },
+          },
+        },
+        expectTokens: ['checkpointIndex=0'],
+      },
+      {
+        entry: {
+          chatModel: {
+            chatStartMetadata: {
+              stepsCoveredByCheckpoint: [0, 1],
+            },
+          },
+        },
+        expectTokens: ['stepsCoveredByCheckpoint=2'],
+      },
+    ];
+
+    for (const tc of triggeringCases) {
+      const err = detectSilentContextTruncation([tc.entry]);
+      assert.ok(err instanceof LgsvrError);
+      assert.equal(err.code, 'protocol_error');
+      assert.equal(err.retryable, false);
+      assert.equal(isSilentContextTruncationError(err), true);
+      for (const tok of tc.expectTokens) {
+        assert.ok(err.message.includes(tok), `Expected "${tok}" in "${err.message}"`);
+      }
+    }
+
+    const secretErr = detectSilentContextTruncation([
+      {
+        chatModel: {
+          chatStartMetadata: {
+            contextWindowMetadata: {
+              truncationReason: 'CUSTOM_REASON Bearer ya29.secret_tok --csrf_token=csrf_secret_99',
+            },
+          },
+        },
+      },
+    ]);
+    assert.ok(secretErr instanceof LgsvrError);
+    assert.equal(isSilentContextTruncationError(secretErr), true);
+    assert.doesNotMatch(secretErr.message, /ya29\.secret_tok|csrf_secret_99/);
+
+    const longReason = `TRUNC_LONG_${'x'.repeat(150)}`;
+    const cappedErr = detectSilentContextTruncation([
+      {
+        chatModel: {
+          chatStartMetadata: {
+            contextWindowMetadata: { truncationReason: longReason },
+          },
+        },
+      },
+    ]);
+    assert.ok(cappedErr instanceof LgsvrError);
+    assert.equal(isSilentContextTruncationError(cappedErr), true);
+    assert.ok(cappedErr.message.includes(`truncationReason=${longReason.slice(0, 128)}...`));
+    assert.equal(cappedErr.message.includes(longReason.slice(0, 129)), false);
+  });
+
+  it('#settleIdle fails closed before delta flush and empty-output guard, ignoring < baselineMetaCount entries', async () => {
+    const truncatedMeta = {
+      chatModel: {
+        usage: { inputTokens: 200, outputTokens: 20 },
+        chatStartMetadata: {
+          startStepIndex: 2,
+          contextWindowMetadata: { truncationReason: 'TRUNCATION_REASON_MAX_TOKEN_LIMIT' },
+        },
+      },
+    };
+
+    // 1. Entry before baselineMetaCount does NOT trigger
+    const cleanStub = createStubClient({
+      steps: [
+        { type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE' },
+        {
+          type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+          status: 'CORTEX_STEP_STATUS_DONE',
+          plannerResponse: { response: 'clean reply' },
+        },
+      ],
+      async getCascadeTrajectoryGeneratorMetadata() {
+        return {
+          generatorMetadata: [
+            truncatedMeta,
+            { chatModel: { usage: { inputTokens: 50, outputTokens: 10 } } },
+          ],
+        };
+      },
+    });
+    const cleanCoord = new TurnCoordinator({
+      client: cleanStub.client,
+      cascadeId: 'cas-baseline-ok',
+      baselineStepCount: 0,
+      baselineMetaCount: 1,
+    });
+    const cleanPromise = collectEvents(
+      cleanCoord.start({ items: [{ text: 'hi' }], modelEnum: 'MODEL_M18' }),
+    );
+    await cleanStub.streamStarted;
+    cleanStub.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: { indices: [0], steps: [{ type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE' }] },
+        },
+      },
+    });
+    cleanStub.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_IDLE' } });
+    const cleanEvents = await cleanPromise;
+    assert.equal(cleanEvents.some((e) => e.type === 'done'), true);
+    assert.equal(cleanCoord.silentTruncationDetected, false);
+
+    // 2. Truncated entry >= baselineMetaCount fails closed BEFORE delta flush and empty-output guard
+    const truncStub = createStubClient({
+      steps: [
+        { type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE' },
+        {
+          type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+          status: 'CORTEX_STEP_STATUS_DONE',
+          plannerResponse: { response: 'unstreamed final text that must not flush' },
+        },
+      ],
+      async getCascadeTrajectoryGeneratorMetadata() {
+        return {
+          generatorMetadata: [{ chatModel: { usage: { inputTokens: 10, outputTokens: 1 } } }, truncatedMeta],
+        };
+      },
+    });
+    const truncCoord = new TurnCoordinator({
+      client: truncStub.client,
+      cascadeId: 'cas-idle-trunc',
+      baselineStepCount: 0,
+      baselineMetaCount: 1,
+    });
+    const truncPromise = collectEvents(
+      truncCoord.start({ items: [{ text: 'hi' }], modelEnum: 'MODEL_M18' }),
+    );
+    await truncStub.streamStarted;
+    truncStub.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: { indices: [0], steps: [{ type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE' }] },
+        },
+      },
+    });
+    truncStub.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_IDLE' } });
+    const truncEvents = await truncPromise;
+    assert.equal(truncCoord.silentTruncationDetected, true);
+    assert.equal(truncEvents.some((e) => e.type === 'text_delta'), false);
+    assert.equal(truncEvents.some((e) => e.type === 'done'), false);
+    const errEvent = truncEvents.find((e) => e.type === 'error');
+    assert.ok(errEvent);
+    assert.equal(isSilentContextTruncationError(errEvent.error), true);
+    assert.equal(errEvent.error.retryable, false);
+
+    // 3. Empty substantive output on truncated turn must NOT be masked by retryable malformed_response
+    const emptyStub = createStubClient({
+      steps: [{ type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE' }],
+      async getCascadeTrajectoryGeneratorMetadata() {
+        return { generatorMetadata: [truncatedMeta] };
+      },
+    });
+    const emptyCoord = new TurnCoordinator({
+      client: emptyStub.client,
+      cascadeId: 'cas-empty-trunc',
+      baselineStepCount: 0,
+      baselineMetaCount: 0,
+    });
+    const emptyPromise = collectEvents(
+      emptyCoord.start({ items: [{ text: 'hi' }], modelEnum: 'MODEL_M18' }),
+    );
+    await emptyStub.streamStarted;
+    emptyStub.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: { indices: [0], steps: [{ type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE' }] },
+        },
+      },
+    });
+    emptyStub.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_IDLE' } });
+    const emptyEvents = await emptyPromise;
+    assert.equal(emptyCoord.silentTruncationDetected, true);
+    assert.equal(emptyEvents.length, 1);
+    assert.equal(emptyEvents[0].type, 'error');
+    assert.equal(isSilentContextTruncationError(emptyEvents[0].error), true);
+  });
+
+  it('#triggerToolBatchYield fails closed before stillParked check, rejects parked calls, and cancels cascade', async () => {
+    const stub = createStubClient({
+      async getCascadeTrajectoryGeneratorMetadata() {
+        return {
+          generatorMetadata: [
+            {
+              chatModel: {
+                usage: { inputTokens: 100, outputTokens: 20 },
+                chatStartMetadata: { checkpointIndex: 0 },
+              },
+            },
+          ],
+        };
+      },
+    });
+    const coord = new TurnCoordinator({
+      client: stub.client,
+      cascadeId: 'cas-tool-trunc',
+      baselineStepCount: 0,
+      baselineMetaCount: 0,
+    });
+
+    const eventsPromise = collectEvents(
+      coord.start({ items: [{ text: 'run tool' }], modelEnum: 'MODEL_M18' }),
+    );
+    await stub.streamStarted;
+    stub.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: {
+            indices: [1],
+            steps: [
+              {
+                type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                status: 'CORTEX_STEP_STATUS_DONE',
+                plannerResponse: {
+                  toolCalls: [{ id: 'tc-1', name: 'read_file', argumentsJson: '{"path":"a"}' }],
+                },
+              },
+            ],
+          },
+        },
+      },
+    });
+
+    const toolPromise = coord.handleToolCall(
+      'read_file',
+      { path: 'a' },
+      new AbortController().signal,
+    );
+
+    const [events, toolOutcome] = await Promise.all([
+      eventsPromise,
+      toolPromise.then(
+        () => ({ ok: true }),
+        (err) => ({ ok: false, err }),
+      ),
+    ]);
+
+    assert.equal(coord.silentTruncationDetected, true);
+    assert.equal(toolOutcome.ok, false);
+    assert.equal(isSilentContextTruncationError(toolOutcome.err), true);
+    assert.equal(stub.cancelCalls.length, 1);
+    assert.equal(events.some((e) => e.type === 'tool_use'), false);
+    const errEv = events.find((e) => e.type === 'error');
+    assert.ok(errEv);
+    assert.equal(isSilentContextTruncationError(errEv.error), true);
+
+    // Subcase: parked call's AbortSignal aborts while metadata RPC is in flight (stillParked.length === 0)
+    // -> truncation must still fail closed BEFORE if (stillParked.length === 0)
+    let releaseMetaAbort;
+    const metaAbortGate = new Promise((r) => {
+      releaseMetaAbort = r;
+    });
+    let metaStartedResolve;
+    const metaStarted = new Promise((r) => {
+      metaStartedResolve = r;
+    });
+    const abortInFlightStub = createStubClient({
+      async getCascadeTrajectoryGeneratorMetadata() {
+        metaStartedResolve();
+        await metaAbortGate;
+        return {
+          generatorMetadata: [
+            {
+              chatModel: {
+                chatStartMetadata: { checkpointIndex: 0 },
+              },
+            },
+          ],
+        };
+      },
+    });
+    const abortInFlightCoord = new TurnCoordinator({
+      client: abortInFlightStub.client,
+      cascadeId: 'cas-tool-trunc-abort-inflight',
+      baselineStepCount: 0,
+      baselineMetaCount: 0,
+    });
+    const abortInFlightEventsPromise = collectEvents(
+      abortInFlightCoord.start({ items: [{ text: 'run tool' }], modelEnum: 'MODEL_M18' }),
+    );
+    await abortInFlightStub.streamStarted;
+    abortInFlightStub.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: {
+            indices: [1],
+            steps: [
+              {
+                type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                status: 'CORTEX_STEP_STATUS_DONE',
+                plannerResponse: {
+                  toolCalls: [{ id: 'tc-abort', name: 'read_file', argumentsJson: '{"path":"a"}' }],
+                },
+              },
+            ],
+          },
+        },
+      },
+    });
+    const callAc = new AbortController();
+    const abortedToolPromise = abortInFlightCoord.handleToolCall(
+      'read_file',
+      { path: 'a' },
+      callAc.signal,
+    );
+    await metaStarted;
+    callAc.abort();
+    await assert.rejects(() => abortedToolPromise, (err) => err instanceof LgsvrError && err.code === 'canceled');
+    releaseMetaAbort();
+    const abortInFlightEvents = await abortInFlightEventsPromise;
+    assert.equal(abortInFlightCoord.silentTruncationDetected, true);
+    assert.equal(abortInFlightStub.cancelCalls.length, 1);
+    assert.equal(abortInFlightEvents.some((e) => e.type === 'tool_use'), false);
+    const abortErrEv = abortInFlightEvents.find((e) => e.type === 'error');
+    assert.ok(abortErrEv);
+    assert.equal(isSilentContextTruncationError(abortErrEv.error), true);
+  });
+
+  it('#triggerToolBatchYield handles generatorMetadata: null without crashing', async () => {
+    const stub = createStubClient({
+      steps: [
+        { type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE' },
+        {
+          type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+          status: 'CORTEX_STEP_STATUS_DONE',
+          metadata: { usage: { inputTokens: 40, outputTokens: 8 } },
+          plannerResponse: {
+            toolCalls: [{ id: 'tc-null', name: 'read_file', argumentsJson: '{"path":"a"}' }],
+          },
+        },
+      ],
+      async getCascadeTrajectoryGeneratorMetadata() {
+        return { generatorMetadata: null };
+      },
+    });
+    const coord = new TurnCoordinator({
+      client: stub.client,
+      cascadeId: 'cas-null-meta',
+      baselineStepCount: 0,
+      baselineMetaCount: 0,
+    });
+    const gen = coord.start({ items: [{ text: 'go' }], modelEnum: 'MODEL_M18' });
+    const firstNext = gen.next();
+    await stub.streamStarted;
+    stub.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: {
+            indices: [0, 1],
+            steps: [
+              { type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE' },
+              {
+                type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                status: 'CORTEX_STEP_STATUS_DONE',
+                metadata: { usage: { inputTokens: 40, outputTokens: 8 } },
+                plannerResponse: {
+                  toolCalls: [{ id: 'tc-null', name: 'read_file', argumentsJson: '{"path":"a"}' }],
+                },
+              },
+            ],
+          },
+        },
+      },
+    });
+    const toolPromise = coord.handleToolCall('read_file', { path: 'a' }, new AbortController().signal);
+    const ev = await firstNext;
+    assert.equal(ev.done, false);
+    assert.equal(ev.value.type, 'tool_use');
+    assert.equal(ev.value.usage.input, 40);
+    await coord.cancel({ skipRpc: true });
+    await assert.rejects(() => toolPromise);
+  });
+
+  it('#triggerToolBatchYield does not clobber re-entrant Batch 2 #yieldingToolBatch lock when Batch 1 has stillParked === 0', async () => {
+    let metaCall = 0;
+    let resolveMeta1;
+    const meta1Gate = new Promise((r) => {
+      resolveMeta1 = r;
+    });
+    let resolveMeta1Started;
+    const meta1Started = new Promise((r) => {
+      resolveMeta1Started = r;
+    });
+    let resolveMeta2;
+    const meta2Gate = new Promise((r) => {
+      resolveMeta2 = r;
+    });
+    let resolveMeta2Started;
+    const meta2Started = new Promise((r) => {
+      resolveMeta2Started = r;
+    });
+    let settleStepsCalls = 0;
+
+    const stub = createStubClient({
+      steps: [
+        { type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE' },
+        {
+          type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+          status: 'CORTEX_STEP_STATUS_DONE',
+          plannerResponse: {
+            response: 'recovered after aborted batches',
+            toolCalls: [
+              { id: 'tc-1', name: 'read_file', argumentsJson: '{"path":"a"}' },
+              { id: 'tc-2', name: 'read_file', argumentsJson: '{"path":"b"}' },
+            ],
+          },
+        },
+      ],
+      async getCascadeTrajectorySteps() {
+        settleStepsCalls += 1;
+        return {
+          steps: [
+            { type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE' },
+            {
+              type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+              status: 'CORTEX_STEP_STATUS_DONE',
+              plannerResponse: { response: 'recovered after aborted batches' },
+            },
+          ],
+        };
+      },
+      async getCascadeTrajectoryGeneratorMetadata() {
+        metaCall += 1;
+        if (metaCall === 1) {
+          resolveMeta1Started();
+          await meta1Gate;
+          return { generatorMetadata: [{ chatModel: { usage: { inputTokens: 10, outputTokens: 2 } } }] };
+        }
+        if (metaCall === 2) {
+          resolveMeta2Started();
+          await meta2Gate;
+          return { generatorMetadata: [{ chatModel: { usage: { inputTokens: 10, outputTokens: 2 } } }] };
+        }
+        return { generatorMetadata: [{ chatModel: { usage: { inputTokens: 10, outputTokens: 2 } } }] };
+      },
+    });
+
+    const coord = new TurnCoordinator({
+      client: stub.client,
+      cascadeId: 'cas-reentrant-lock',
+      baselineStepCount: 0,
+      baselineMetaCount: 0,
+      maxParallelTools: 1,
+      microSettleMs: 1,
+    });
+    const eventsPromise = collectEvents(
+      coord.start({ items: [{ text: 'go' }], modelEnum: 'MODEL_M18' }),
+    );
+    await stub.streamStarted;
+    stub.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: {
+            indices: [0, 1, 2],
+            steps: [
+              { type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE' },
+              {
+                type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                status: 'CORTEX_STEP_STATUS_DONE',
+                plannerResponse: {
+                  toolCalls: [
+                    { id: 'tc-1', name: 'read_file', argumentsJson: '{"path":"a"}' },
+                    { id: 'tc-2', name: 'read_file', argumentsJson: '{"path":"b"}' },
+                  ],
+                },
+              },
+              {
+                type: 'CORTEX_STEP_TYPE_MCP_TOOL',
+                status: 'CORTEX_STEP_STATUS_RUNNING',
+                mcpTool: { toolCall: { id: 'tc-1' } },
+              },
+            ],
+          },
+        },
+      },
+    });
+
+    // Batch 1 starts and awaits meta1Gate
+    const ac1 = new AbortController();
+    const call1 = coord.handleToolCall('read_file', { path: 'a' }, ac1.signal);
+    await meta1Started;
+
+    // Abort Batch 1's parked call (stillParked becomes 0) and enqueue Batch 2 while Batch 1 awaits metadata
+    ac1.abort();
+    await assert.rejects(() => call1, (err) => err instanceof LgsvrError && err.code === 'canceled');
+    const ac2 = new AbortController();
+    const call2 = coord.handleToolCall('read_file', { path: 'b' }, ac2.signal);
+
+    // Batch 1 finishes -> re-evaluates AFTER its finally clears #yieldingToolBatch -> Batch 2 enters and sets #yieldingToolBatch = true
+    resolveMeta1();
+    await meta2Started;
+
+    // Push IDLE and abort Batch 2's parked call while Batch 2 STILL awaits meta2Gate:
+    // #settleIdle MUST be deferred until Batch 2 resolves instead of running concurrently!
+    stub.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_IDLE' } });
+    ac2.abort();
+    await assert.rejects(() => call2, (err) => err instanceof LgsvrError && err.code === 'canceled');
+    await new Promise((r) => setImmediate(r));
+    assert.equal(
+      settleStepsCalls,
+      0,
+      '#settleIdle must stay deferred while Batch 2 is still awaiting metadata',
+    );
+
+    // Release Batch 2 -> now #settleIdle runs cleanly once
+    resolveMeta2();
+    const events = await eventsPromise;
+    assert.equal(settleStepsCalls, 1);
+    assert.equal(events.some((e) => e.type === 'done'), true);
+  });
+
+  it('Phase 1 transient metadata failure bumping #phaseMetaWatermark still fails closed in #settleIdle', async () => {
+    let metaCalls = 0;
+    const steps = [
+      { type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE' },
+      {
+        type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+        status: 'CORTEX_STEP_STATUS_DONE',
+        metadata: { usage: { inputTokens: 100, outputTokens: 10 } },
+        plannerResponse: {
+          toolCalls: [{ id: 'tc-1', name: 'read_file', argumentsJson: '{"path":"a"}' }],
+        },
+      },
+    ];
+    const stub = createStubClient({
+      steps,
+      async getCascadeTrajectoryGeneratorMetadata() {
+        metaCalls += 1;
+        if (metaCalls === 1) {
+          throw new LgsvrError('unavailable', 'transient metadata error', { retryable: true });
+        }
+        return {
+          generatorMetadata: [
+            {
+              chatModel: {
+                usage: { inputTokens: 100, outputTokens: 10 },
+                chatStartMetadata: { startStepIndex: 3 },
+              },
+            },
+          ],
+        };
+      },
+    });
+    const coord = new TurnCoordinator({
+      client: stub.client,
+      cascadeId: 'cas-watermark-overshoot',
+      baselineStepCount: 0,
+      baselineMetaCount: 0,
+    });
+
+    const gen = coord.start({ items: [{ text: 'go' }], modelEnum: 'MODEL_M18' });
+    const firstNext = gen.next();
+    await stub.streamStarted;
+    stub.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: { stepsUpdate: { indices: [0, 1], steps } },
+      },
+    });
+    const toolPromise = coord.handleToolCall(
+      'read_file',
+      { path: 'a' },
+      new AbortController().signal,
+    );
+    const ev1 = await firstNext;
+    assert.equal(ev1.done, false);
+    assert.equal(ev1.value.type, 'tool_use');
+    // Fallback usage bumped #phaseMetaWatermark to 1 even though generatorMetadata only has 1 entry
+    assert.equal(coord.phaseMetaWatermark, 1);
+
+    const resumeEvents = [];
+    const resumeGen = coord.resumeWithToolResults(
+      new Map([['tc-1', { content: [{ type: 'text', text: 'ok' }] }]]),
+    );
+    const resumePromise = (async () => {
+      for await (const ev of resumeGen) {
+        resumeEvents.push(ev);
+      }
+    })();
+    await toolPromise;
+    stub.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: {
+            indices: [2],
+            steps: [
+              {
+                type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                status: 'CORTEX_STEP_STATUS_DONE',
+                plannerResponse: { response: 'done' },
+              },
+            ],
+          },
+        },
+      },
+    });
+    stub.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_IDLE' } });
+    await resumePromise;
+
+    assert.equal(coord.silentTruncationDetected, true);
+    assert.equal(resumeEvents.some((e) => e.type === 'done'), false);
+    assert.equal(resumeEvents.some((e) => e.type === 'error' && isSilentContextTruncationError(e.error)), true);
+  });
+
+  it('cancelAndSettle returns { settledIdle: false } and latches silentTruncationDetected when new metadata is truncated', async () => {
+    const stub = createStubClient({
+      steps: [
+        { type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE' },
+        {
+          type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+          status: 'CORTEX_STEP_STATUS_CANCELED',
+        },
+      ],
+      async getCascadeTrajectoryGeneratorMetadata() {
+        return {
+          generatorMetadata: [
+            { chatModel: { usage: { inputTokens: 10, outputTokens: 2 } } },
+            {
+              chatModel: {
+                chatStartMetadata: {
+                  stepsCoveredByCheckpoint: [0, 1],
+                },
+              },
+            },
+          ],
+        };
+      },
+      async cancelCascadeInvocation() {
+        queueMicrotask(() => {
+          stub.pushFrame({ update: { status: 'CASCADE_RUN_STATUS_IDLE' } });
+        });
+        return {};
+      },
+    });
+
+    const coord = new TurnCoordinator({
+      client: stub.client,
+      cascadeId: 'cas-cancel-trunc',
+      baselineStepCount: 0,
+      baselineMetaCount: 1,
+    });
+    const eventsPromise = collectEvents(
+      coord.start({ items: [{ text: 'hello' }], modelEnum: 'MODEL_M18' }),
+    );
+    await stub.streamStarted;
+    stub.pushFrame({
+      update: {
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        mainTrajectoryUpdate: {
+          stepsUpdate: {
+            indices: [0],
+            steps: [{ type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE' }],
+          },
+        },
+      },
+    });
+
+    const cancelResult = await coord.cancelAndSettle({ timeoutMs: 1_000 });
+    await eventsPromise;
+
+    assert.equal(cancelResult.settledIdle, false);
+    assert.equal(coord.silentTruncationDetected, true);
   });
 });

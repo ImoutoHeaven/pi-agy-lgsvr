@@ -153,7 +153,7 @@ test('preflight passes on valid 22-mod staged layout and returns logStartOffset'
     assert.equal(res1.logStartOffset, 0);
     assert.equal(Object.keys(res1.modFiles).length, REQUIRED_MOD_NAMES.length);
 
-    const priorContent = '[pid=100] [OK] context-1m (3 patches applied, first=0x1000)\r\n';
+    const priorContent = '[pid=100] [OK] context-1m (6 patches applied, first=0x1000)\r\n';
     const logPath = join(stage.modsDir, 'doorstop.log');
     writeFileSync(logPath, priorContent, 'utf8');
 
@@ -817,7 +817,7 @@ test('assertDoorstopLogApplied enforces incremental offset, PID filtering, and a
     appendFileSync(
       logPath,
       `[pid=${oldPid}] [ERROR] doorstop: unrelated old pid error\r\n` +
-        `[pid=${currentPid}] [OK] context-1m (3 patches applied, first=0x2000)\r\n`,
+        `[pid=${currentPid}] [OK] context-1m (6 patches applied, first=0x2000)\r\n`,
       'utf8',
     );
     assert.doesNotThrow(() => assertDoorstopLogApplied(modsDir, currentPid, logStartOffset));

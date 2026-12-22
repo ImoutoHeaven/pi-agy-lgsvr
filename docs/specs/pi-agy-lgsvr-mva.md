@@ -58,7 +58,7 @@ Redundant wrappers, duplicate methods, and static placeholder catalogs are omitt
 
 ### 2.3 Packaging, Scripts, Documentation & CI Surface
 
-- **`lgsvr-mods/context-1m.json`**: Required doorstop mod patching Cortex's internal 256K trajectory/checkpoint caps to 1M (`1,000,000` / `0x000f4240`).
+- **`lgsvr-mods/context-1m.json`**: Required 6-patch doorstop mod aligning `ModelInfo.MaxTokens` and `GetCheckpointConfig` to `1,048,576` (`0x00100000`), blocking remote checkpoint overrides, bypassing legacy `TrajectoryToChatMessages` clamping, and eliminating `oneharness` local hard-truncation and MCDI slicing (see [`docs/specs/oneharness-context-1m-and-truncation-guard.md`](oneharness-context-1m-and-truncation-guard.md)).
 - **`package.json`**: ESM (`"type": "module"`), `"license": "MIT"`, `"engines": { "node": ">=22.19.0" }`, zero `"dependencies"`, `"peerDependencies"` on `@earendil-works/pi-ai: "*"` and `@earendil-works/pi-coding-agent: "*"`, and an explicit `"files"` publish whitelist:
   ```json
   ["index.ts", "src", "doorstop/src", "doorstop/scripts", "lgsvr-mods", "scripts", "README.md", "LICENSE"]
@@ -212,9 +212,9 @@ Redundant wrappers, duplicate methods, and static placeholder catalogs are omitt
   - Windows x86_64 `dbghelp.dll` PE export-forwarding proxy (`dllmain.c`, `pclntab.c`, `mod_loader.c`, `gen_def.py`, `build.mjs`), built with MinGW-w64 (`x86_64-w64-mingw32-gcc`).
   - Resolves sibling `L"\\lgsvr-mods"`, honors `AGY_DOORSTOP_DISABLE` and `AGY_DOORSTOP_LOG`, and prefixes every `doorstop.log` line with `[pid=%lu] ` via `GetCurrentProcessId()`.
 - **22 Required `lgsvr-mods/*.json` (`REQUIRED_MOD_NAMES` in L0 `src/types.ts`)**:
-  `language_server.exe` reports `1048576` `maxTokens` in `GetAvailableModels`, **but** Cortex's internal `GetCheckpointConfig` (`256,000` token cap `0x0003e800`), `(*TrajectoryChatConverter).TrajectoryToChatMessages`, and `ModelDetailsToModelInfo` truncate trajectories at 256K unless patched in memory. `REQUIRED_MOD_NAMES` therefore contains **22** required mods:
+  `language_server.exe` reports `1048576` `maxTokens` in `GetAvailableModels`, while internal `ModelDetailsToModelInfo`, `GetCheckpointConfig`, remote checkpoint experiment overrides, `TrajectoryToChatMessages`, and `oneharness` `DefaultSerializer` token budgets (`serialize` and `finalizeMCDI`) clamp or truncate history unless patched in memory. `REQUIRED_MOD_NAMES` therefore contains **22** required mods (all **48** patches across all **22** mods match `language_server.exe`'s compiled x86_64 codegen with exact `count === 1`):
   1. `allow-midturn-fork` (bypasses local-only `fork.requireForkAtTurnBoundary` so `ForkConversation` succeeds at completed mid-turn tool-batch anchors; see [`docs/specs/native-tree-and-midturn-anchors.md`](native-tree-and-midturn-anchors.md))
-  2. `context-1m`
+  2. `context-1m` (**6 verified `language_server.exe` patches**: aligns `ModelDetailsToModelInfo` and `GetCheckpointConfig` to `1,048,576` (`0x00100000`), returns early from `config.applyCheckpointExperimentOverride`, bypasses `(*TrajectoryChatConverter).TrajectoryToChatMessages`, sets `DefaultSerializer.serialize` budgets to `0x01000000`, and skips `DefaultSerializer.finalizeMCDI` slicing; see [`docs/specs/oneharness-context-1m-and-truncation-guard.md`](oneharness-context-1m-and-truncation-guard.md))
   3. `no-builtin-tools`
   4. `no-checkpoint`
   5. `no-customization-truncation`
@@ -230,42 +230,12 @@ Redundant wrappers, duplicate methods, and static placeholder catalogs are omitt
   15. `no-settings-change`
   16. `no-sonar-monitoring` (**3 verified `language_server.exe` symbols**: `jetski.(*PreToolEvaluator).EvaluateToolCall`, `(*PostToolEvaluator).EvaluateToolResult`, `(*PostInvocationEvaluator).evaluateFinalResponse` (private core reached via `EnforceFinalResponse` and the post-invocation hook), each short-circuited at entry to its no-op early-return ABI (`rax/rbx/rcx/rdi/rsi = 0` + `ret` for `EvaluateToolCall`/`EvaluateToolResult`, and `rax/rbx/rcx/rdi = 0`, `rsi = -1` + `ret` matching `evaluateFinalResponse`'s own early-return sentinel) so no Sonar monitor — heuristic tool-safety or cloud LLM — ever evaluates a tool call, tool result, or final response)
   17. `no-step-truncation`
-  18. `no-tool-output-truncation` (**5 verified `language_server.exe` symbols**: `oneharness/internal/tooldecorators.NewOutputTruncationDecorator`, `oneharness/internal/tooldecorators.NewOutputTruncationDecoratorV202610`, `tools.newMcpToolRunner`, `handlers.(*McpHandler).Handle`, and `oneharness/internal/tools/tools.NewProviderTool` so MCP multimodal tool results — images, audio, video, PDF, embedded binary resources — are never stripped from `ToolResult.Media` by `(*providerToolWrapper).offloadMedia`; all 45 patches across all 22 mods match `language_server.exe`'s compiled x86_64 codegen with exact `count === 1`)
+  18. `no-tool-output-truncation` (**5 verified `language_server.exe` symbols**: `oneharness/internal/tooldecorators.NewOutputTruncationDecorator`, `oneharness/internal/tooldecorators.NewOutputTruncationDecoratorV202610`, `tools.newMcpToolRunner`, `handlers.(*McpHandler).Handle`, and `oneharness/internal/tools/tools.NewProviderTool` so MCP multimodal tool results — images, audio, video, PDF, embedded binary resources — are never stripped from `ToolResult.Media` by `(*providerToolWrapper).offloadMedia`)
   19. `no-tool-summary`
   20. `no-tool-timestamp`
   21. `parallel-mcp-tools` (**2 verified `language_server.exe` symbols**: patches `jetski/cortex/core/tools/tools.(*mcpToolWrapper).CanRunConcurrently` to return `true` so `oneharness` dispatches sibling MCP tool calls concurrently, and patches `oneharness/internal/agentexecutor/agentexecutor.(*PreparedTurn).BuildRunInput` so `ExecutorConfig.MaxParallelTools` honors any explicit TS RPC value while falling back to `16` when `nil`)
   22. `pre-stream-api-retry` (**2 verified `language_server.exe` patches** in `oneharness/internal/core/core.(*Machine).completeModelError`: guards retries on pre-stream `*r9 == 0` with NOP padding over the removed stack-offset check, and caps pre-stream retries at `2` via `cmp r13, 2`)
 
-  Exact 3-patch definition of `lgsvr-mods/context-1m.json` (ACP-only `cli/acp/server/server.(*Server).contextWindowSize` is omitted so `mod_apply()` succeeds atomically in `language_server.exe`):
-  ```json
-  {
-    "name": "context-1m",
-    "enabled": true,
-    "patches": [
-      {
-        "symbol": "google3/third_party/jetski/models/model_config/model_config.ModelDetailsToModelInfo",
-        "match_mode": "pattern",
-        "pattern": "8b 4c 24 ?? 89 48 14 8b 4c 24 ?? 89 48 70",
-        "patch_offset": 0,
-        "patch": "c7 40 14 40 42 0f 00"
-      },
-      {
-        "symbol": "google3/third_party/jetski/cortex/utils/utils.GetCheckpointConfig",
-        "match_mode": "pattern",
-        "pattern": "81 fa 00 e8 03 00 be 00 e8 03 00 0f 42 f2",
-        "patch_offset": 0,
-        "patch": "81 fa 40 42 0f 00 be 40 42 0f 00"
-      },
-      {
-        "symbol": "google3/third_party/jetski/cortex/chatconverters/chatconverters.(*TrajectoryChatConverter).TrajectoryToChatMessages",
-        "match_mode": "pattern",
-        "pattern": "48 8b 50 10 48 85 d2 74 26 4c 8b 92 b8 00 00 00",
-        "patch_offset": 7,
-        "patch": "eb"
-      }
-    ]
-  }
-  ```
 - **Single-Source-of-Truth C11-Schema Mod Validation (`assertDoorstopModsDir`, `assertDoorstopPreflight`, `assertDoorstopReady`)**:
   - `assertDoorstopModsDir(modsDir: string, options?: { exactSet?: boolean }): Record<RequiredModName, string>` in L1 `src/doorstop.ts`:
     - Walks every existing ancestor directory segment from the path root via `lstatSync` plus `modsDir` and every `.json` file inside it (rejecting symlinks with `doorstop_misconfigured`).
@@ -573,7 +543,7 @@ Imports **only** from L0 `src/types.ts`, L3 `src/runtime.ts`, `@earendil-works/p
 All checks and tests execute 100% offline against local fakes and `127.0.0.1` ephemeral sockets without real credentials, live network calls, or touching `~/.pi/agent/antigravity-lgsvr`:
 
 1. **TypeScript 7 Type Check & DAG Boundary Audit**: `npm run check` (`tsc --noEmit` with `strict`, `noUncheckedIndexedAccess`, `erasableSyntaxOnly`, `verbatimModuleSyntax`), verifying zero `@earendil-works/*` imports in L0–L3, zero `@earendil-works/pi-coding-agent` or `./catalog.ts` imports in L4, and zero deleted legacy exports.
-2. **Doorstop Build & C11 Native Unit Tests (Windows MinGW-w64)**: `npm run build:doorstop` and `npm run test:doorstop` (`doorstop/scripts/test.mjs` compiling `test_doorstop.c` + calling `assertDoorstopModsDir(modsDir, { exactSet: true })` across all **22** `lgsvr-mods/*.json` including 3-patch `context-1m.json`, 5-patch `no-tool-output-truncation.json`, and 2-patch `parallel-mcp-tools.json`).
+2. **Doorstop Build & C11 Native Unit Tests (Windows MinGW-w64)**: `npm run build:doorstop` and `npm run test:doorstop` (`doorstop/scripts/test.mjs` compiling `test_doorstop.c` + calling `assertDoorstopModsDir(modsDir, { exactSet: true })` across all **22** `lgsvr-mods/*.json` including 6-patch `context-1m.json`, 5-patch `no-tool-output-truncation.json`, and 2-patch `parallel-mcp-tools.json`).
 3. **Offline Connect-RPC + MCP Unit & Integration Suite** (`npm test` -> `node --test tests/*.test.mjs`):
    - `tests/fake-lgsvr.mjs`: Ephemeral HTTP Connect-RPC fake implementing all 12 RPCs with real `language_server.exe` wire semantics: `GetCascadeTrajectorySteps` 256-step page clamping + `stepOffset`, strict `0 <= stepIndex < steps.length - 1` `RevertToCascadeStep` bounds (`"step_index out of bounds"` when `stepIndex === steps.length - 1` or on non-terminal removed steps), 0-based inclusive `ForkConversation` (`{ newCascadeId, forkedAtStepIndex }`), `RefreshMcpServers({ shallow: true, serverName: 'host' })` in-place refresh vs non-shallow skip simulation, per-step `GetCascadeTrajectoryGeneratorMetadata`, `_meta["antigravity.google/conversation_id"]` injection on every MCP `tools/call`, and durable trajectory export/import across simulated restarts.
    - `tests/connect-client.test.mjs`: Unary JSON (`new ConnectClient`), 5-byte framed streaming across split TCP chunks, `onOpen` callback before first frame, 256-step multi-page `fetchAllTrajectorySteps` / `fetchTrajectoryStepsFrom` (`>=` loop + max-steps guard), 16 MiB frame cap, EndStream errors, abort, and canonical L0 `redactSecrets` (`ya29.*=`, `--csrf_token`, headers, Bearer, query params).

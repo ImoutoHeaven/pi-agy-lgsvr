@@ -28,6 +28,7 @@ import { getEnvCaseInsensitive, REQUIRED_MOD_NAMES } from '../src/types.ts'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const repoRoot = resolve(__dirname, '..')
+const DEFAULT_DLL_PATH = join(repoRoot, 'doorstop', 'build', 'dbghelp.dll')
 
 const REQUIRED_MOD_FILES = REQUIRED_MOD_NAMES.map((name) => `${name}.json`)
 const GO120_PCLNTAB_MAGIC = 0xfffffff1
@@ -661,7 +662,11 @@ function checkPinnedDir(destDir, env = process.env) {
   })
 }
 
-export function runPinLgsvr(argv = process.argv.slice(2), env = process.env) {
+export function runPinLgsvr(
+  argv = process.argv.slice(2),
+  env = process.env,
+  { defaultDllPath = DEFAULT_DLL_PATH } = {},
+) {
   const opts = parseArgs(argv)
   if (opts.help) {
     console.log(USAGE)
@@ -692,12 +697,14 @@ export function runPinLgsvr(argv = process.argv.slice(2), env = process.env) {
   assertDoorstopModsDir(modsSrcDir, { exactSet: true })
   const matchInfo = verifyModsAgainstPe64(exeInfo.data, modsSrcDir, sourceExe)
 
-  const dllSrc = opts.dll ? resolve(opts.dll) : join(repoRoot, 'doorstop', 'build', 'dbghelp.dll')
+  const dllSrc = opts.dll ? resolve(opts.dll) : resolve(defaultDllPath)
   assertNoSymlinkAncestors(dllSrc, 'source dbghelp.dll')
   if (!opts.dll && isDoorstopStale(dllSrc)) {
-    execFileSync(process.execPath, [join(repoRoot, 'doorstop', 'scripts', 'build.mjs')], {
-      stdio: 'inherit',
-    })
+    execFileSync(
+      process.execPath,
+      [join(repoRoot, 'doorstop', 'scripts', 'build.mjs'), '--out', dirname(dllSrc)],
+      { stdio: 'inherit' },
+    )
   }
   assertRealFile(dllSrc, 'source dbghelp.dll')
   assertNotSameFile(dllSrc, dllDest, 'dbghelp.dll')

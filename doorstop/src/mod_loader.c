@@ -304,6 +304,15 @@ static bool skip_value(JsonParser *jp, int depth) {
     return false;
 }
 
+static bool has_control_chars(const char *s) {
+    for (size_t i = 0; s[i] != '\0'; ++i) {
+        if ((unsigned char)s[i] < 0x20) {
+            return true;
+        }
+    }
+    return false;
+}
+
 typedef struct {
     bool has_symbol;
     bool has_offset;
@@ -322,6 +331,10 @@ static bool parse_patch_field(
     char tmp[1024];
     if (strcmp(key, "symbol") == 0) {
         if (!parse_string(jp, p->symbol, sizeof(p->symbol))) return false;
+        if (has_control_chars(p->symbol)) {
+            set_err(jp, "control character in string");
+            return false;
+        }
         seen->has_symbol = p->symbol[0] != '\0';
         return true;
     }
@@ -477,6 +490,10 @@ bool mod_parse_json(
 
             if (strcmp(key, "name") == 0) {
                 if (!parse_string(&jp, out_spec->name, sizeof(out_spec->name))) return false;
+                if (has_control_chars(out_spec->name)) {
+                    set_err(&jp, "control character in string");
+                    return false;
+                }
                 has_name = out_spec->name[0] != '\0';
             } else if (strcmp(key, "enabled") == 0) {
                 if (!parse_bool(&jp, &out_spec->enabled)) return false;
@@ -713,16 +730,39 @@ bool mod_apply(
                 resolved[i].patch_bytes,
                 resolved[i].patch_len
             )) {
+            size_t rolled_back = 0;
+            size_t rollback_failed = 0;
             for (size_t j = i; j > 0; --j) {
-                write_mem(
-                    (void *)(uintptr_t)resolved[j - 1].patch_va,
-                    originals[j - 1],
-                    resolved[j - 1].patch_len
-                );
+                if (write_mem(
+                        (void *)(uintptr_t)resolved[j - 1].patch_va,
+                        originals[j - 1],
+                        resolved[j - 1].patch_len
+                    )) {
+                    rolled_back++;
+                } else {
+                    rollback_failed++;
+                }
             }
             if (log_fn) {
-                snprintf(msg, sizeof(msg), "[ERROR] %s: memory write failed at 0x%llx (rolled back %zu patch%s)",
-                    spec->name, (unsigned long long)resolved[i].patch_va, i, i == 1 ? "" : "es");
+                if (rollback_failed > 0) {
+                    snprintf(
+                        msg, sizeof(msg),
+                        "[ERROR] %s: memory write failed at 0x%llx (rollback incomplete: rolled_back=%zu, rollback_failed=%zu)",
+                        spec->name,
+                        (unsigned long long)resolved[i].patch_va,
+                        rolled_back,
+                        rollback_failed
+                    );
+                } else {
+                    snprintf(
+                        msg, sizeof(msg),
+                        "[ERROR] %s: memory write failed at 0x%llx (rolled back %zu patch%s)",
+                        spec->name,
+                        (unsigned long long)resolved[i].patch_va,
+                        rolled_back,
+                        rolled_back == 1 ? "" : "es"
+                    );
+                }
                 log_fn(log_user, true, msg);
             }
             return false;

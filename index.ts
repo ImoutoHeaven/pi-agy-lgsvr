@@ -1076,7 +1076,7 @@ export default function agyLgsvrExtension(
           (m) =>
             m.id === activeModelId ||
             m.modelEnum === activeModelId ||
-            m.rawVariantsById?.[activeModelId] !== undefined ||
+            (m.rawVariantsById !== undefined && Object.hasOwn(m.rawVariantsById, activeModelId)) ||
             Object.values(m.effortVariants ?? {}).includes(activeModelId),
         );
         const canonicalModelId = matchedModel?.id ?? activeModelId;

@@ -1255,4 +1255,97 @@ describe('Persisted model catalog schema, sanitization & disk seeding (Cold-Star
     assert.equal(cache.isFresh(), false);
     assert.equal(cache.hasLiveSnapshot(), true);
   });
+
+  it('findCatalogModel guards rawVariantsById against Object.prototype keys, parsePersistedModelCatalog skips __proto__ keys, and groupEffortFamilies avoids ungrouped ID collisions', async () => {
+    const models = [
+      {
+        id: 'claude-sonnet',
+        modelEnum: 'MODEL_CLAUDE_SONNET_HIGH',
+        name: 'Claude Sonnet',
+        contextWindow: 1_000_000,
+        maxOutputTokens: 65_536,
+        supportsImages: true,
+        supportsThinking: true,
+        rawVariantsById: {
+          'claude-sonnet-high': { tier: 'high', modelEnum: 'MODEL_CLAUDE_SONNET_HIGH' },
+        },
+      },
+    ];
+    assert.equal(findCatalogModel(models, 'toString'), undefined);
+    assert.equal(findCatalogModel(models, 'constructor'), undefined);
+    assert.equal(findCatalogModel(models, 'claude-sonnet-high')?.id, 'claude-sonnet');
+
+    const tamperedJson = JSON.stringify({
+      version: 1,
+      savedAt: 1_700_000_000_000,
+      models: [
+        {
+          id: 'gemini-3-pro',
+          modelEnum: 'MODEL_GEMINI_3_PRO',
+          name: 'Gemini 3 Pro',
+          contextWindow: 1_048_576,
+          maxOutputTokens: 65_536,
+          supportsImages: true,
+          supportsThinking: true,
+          rawVariantsById: {
+            ['__proto__']: { tier: 'high', modelEnum: 'MODEL_HIJACK' },
+            constructor: { tier: 'low', modelEnum: 'MODEL_CTOR' },
+            prototype: { tier: 'medium', modelEnum: 'MODEL_PROTO' },
+            'gemini-3-pro-high': { tier: 'high', modelEnum: 'MODEL_GEMINI_3_PRO_HIGH' },
+          },
+        },
+      ],
+    });
+    assert.equal(tamperedJson.includes('"__proto__"'), true);
+    const parsed = parsePersistedModelCatalog(tamperedJson);
+    assert.ok(parsed);
+    assert.equal(parsed.length, 1);
+    const parsedRaw = parsed[0]?.rawVariantsById;
+    assert.ok(parsedRaw);
+    assert.equal(Object.getPrototypeOf(parsedRaw), Object.prototype);
+    assert.equal(Object.hasOwn(parsedRaw, '__proto__'), false);
+    assert.equal(Object.hasOwn(parsedRaw, 'constructor'), false);
+    assert.equal(Object.hasOwn(parsedRaw, 'prototype'), false);
+    assert.deepEqual(Object.keys(parsedRaw), ['gemini-3-pro-high']);
+
+    const collided = await fetchModelCatalog({
+      async getAvailableModels() {
+        return {
+          response: {
+            models: {
+              'claude-sonnet': {
+                displayName: 'Claude Sonnet Base',
+                model: 'MODEL_CLAUDE_SONNET_BASE',
+                maxTokens: 1_048_576,
+                maxOutputTokens: 65_536,
+                supportsImages: true,
+                supportsThinking: false,
+              },
+              'claude-sonnet-low': {
+                displayName: 'Claude Sonnet Low',
+                model: 'MODEL_CLAUDE_SONNET_LOW',
+                maxTokens: 1_048_576,
+                maxOutputTokens: 65_536,
+                supportsImages: true,
+                supportsThinking: true,
+                thinkingLevel: 'low',
+              },
+              'claude-sonnet-high': {
+                displayName: 'Claude Sonnet High',
+                model: 'MODEL_CLAUDE_SONNET_HIGH',
+                maxTokens: 1_048_576,
+                maxOutputTokens: 65_536,
+                supportsImages: true,
+                supportsThinking: true,
+                thinkingLevel: 'high',
+              },
+            },
+          },
+        };
+      },
+    });
+    const ids = collided.map((m) => m.id);
+    assert.equal(ids.filter((id) => id === 'claude-sonnet').length, 1);
+    assert.deepEqual(ids, ['claude-sonnet', 'claude-sonnet-low', 'claude-sonnet-high']);
+  });
 });
