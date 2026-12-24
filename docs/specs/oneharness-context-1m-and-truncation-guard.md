@@ -10,19 +10,19 @@
 
 ---
 
-## 2. Verified Binary & Wire Evidence (`language_server.exe`, `251,691,160` bytes, `sha256=2d697d32...`)
+## 2. Verified Binary & Wire Evidence (`language_server.exe`, `256,059,616` bytes, `sha256=4983d9bd...`)
 
 1. **OneHarness serializer pipeline**:
    - `PreparedTurn.BuildRunInput` copies `CheckpointConfig.MaxTokenLimit` (`[ckpt+0xc]`) into `RunInput.MaxContextTokens` (`[runInput+0xe0]`).
    - `core.(*Machine).advanceGenerate` forwards `[runInput+0xe0]` into `GenerateEffect` → `DefaultSerializer.Serialize` (`r10`, saved at `[rsp+0x500]`).
    - `DefaultSerializer.Serialize` passes `[rsp+0x500]` to:
-     - `DefaultSerializer.serialize` (`rsi`), where `rdx = rsi` (`maxContextTokens`, saved to `[rsp+0x210]`) and `rsi = max(0, rsi - r8)` (`maxMessageTokens`, saved to `[rsp+0x198]`). All 4 `finalizeHardTruncation` call sites in `.text` live inside `DefaultSerializer.serialize` and compare accumulated estimated tokens strictly against `[rsp+0x198]` or `[rsp+0x210]`; neither slot is used for buffer allocation. `serializers.finalizeTruncation` (`0x142d23320`) has 3 direct call sites in `.text`: 2 in `DefaultSerializer.serialize` (one budget-checked branch and one normal end-of-loop finalization path) and 1 inside `finalizeHardTruncation`.
-     - `DefaultSerializer.finalizeMCDI` (`[rsp+0x500]`), which compares `sum_tokens <= maxContextTokens` (`cmp r10, rdx; jge` at `0x142d1cacf`/`0x142d1cad2`, jumping to `0x142d1ccac`) and skips truncation when the `jge` branch is taken.
+     - `DefaultSerializer.serialize` (`rsi`), where `rdx = rsi` (`maxContextTokens`, saved to `[rsp+0x210]`) and `rsi = max(0, rsi - r8)` (`maxMessageTokens`, saved to `[rsp+0x198]`). All 4 `finalizeHardTruncation` call sites in `.text` live inside `DefaultSerializer.serialize` and compare accumulated estimated tokens strictly against `[rsp+0x198]` or `[rsp+0x210]`; neither slot is used for buffer allocation. `serializers.finalizeTruncation` (`0x142d9efa0`) has 3 direct call sites in `.text`: 2 in `DefaultSerializer.serialize` (one budget-checked branch and one normal end-of-loop finalization path) and 1 inside `finalizeHardTruncation`.
+     - `DefaultSerializer.finalizeMCDI` (`[rsp+0x500]`), which compares `sum_tokens <= maxContextTokens` (`cmp r10, rdx; jge` at `0x142d968cf`/`0x142d968d2`, jumping to `0x142d96aac`) and skips truncation when the `jge` branch is taken.
 2. **Remote override & `ModelInfo` interactions**:
-   - `config.applyCheckpointExperimentOverride` (`0x141b4ab80`) has a single direct caller (`config.applyFeatureProviderCheckpointOverrideConfig`) and zero indirect/pointer references in PE; it receives `base *CheckpointConfig` in `rax` and returns `*CheckpointConfig` in `rax` only. Returning (`c3`) at offset `0` returns `base` unchanged without stack frame setup.
-   - `model_config.ModelDetailsToModelInfo` (`0x141518ba0`) natively copies `ModelDetails.MaxTokens` (`[rcx+0x28]` → `[rax+0x14]`). Setting `[rax+0x14]` to `1,048,576` (`0x00100000`) unlocks 1 MiB for Jetski/Cortex internal model definitions that carry smaller legacy caps without downgrading native `1,048,576`-token models. `(*Server).GetAvailableModels` does not call `ModelDetailsToModelInfo`, so `src/catalog.ts` preserves real backend `contextWindow` for every model.
-   - `utils.GetCheckpointConfig` (`0x141ac7360`) computes `min(max(0, ModelInfo.MaxTokens - max(MaxOutputTokens, 40000)), cap)` for primary model families (with secondary branches for enum `0x143` and non-`{3,0x18,0x1a}` fallback when `MaxTokens <= 0`). With both `ModelDetailsToModelInfo` and `GetCheckpointConfig` at `1,048,576` (`0x00100000`), `MaxTokenLimit <= 1,008,576 <= ModelInfo.MaxTokens - MaxOutputTokens` holds across models, satisfying `utils.ClampCheckpointConfigForModelInfo` and `utils.ValidateCheckpointConfigForModelInfo` without error; Patches 5–6 independently eliminate `oneharness` truncation for all model families.
-3. **Exact `exa.cortex_pb` protojson schema** (from binary `DescriptorProto` `@0x55e1628` and Go struct tags `@0xbec899f`):
+   - `config.applyCheckpointExperimentOverride` (`0x141b78120`) has a single direct caller (`config.applyFeatureProviderCheckpointOverrideConfig`) and zero indirect/pointer references in PE; it receives `base *CheckpointConfig` in `rax` and returns `*CheckpointConfig` in `rax` only. Returning (`c3`) at offset `0` returns `base` unchanged without stack frame setup.
+   - `model_config.ModelDetailsToModelInfo` (`0x1415666a0`) natively copies `ModelDetails.MaxTokens` (`[rcx+0x28]` → `[rax+0x14]`). Setting `[rax+0x14]` to `1,048,576` (`0x00100000`) unlocks 1 MiB for Jetski/Cortex internal model definitions that carry smaller legacy caps without downgrading native `1,048,576`-token models. `(*Server).GetAvailableModels` does not call `ModelDetailsToModelInfo`, so `src/catalog.ts` preserves real backend `contextWindow` for every model.
+   - `utils.GetCheckpointConfig` (`0x141af39c0`) computes `min(max(0, ModelInfo.MaxTokens - max(MaxOutputTokens, 40000)), cap)` for primary model families (with secondary branches for enum `0x143` and non-`{3,0x18,0x1a}` fallback when `MaxTokens <= 0`). With both `ModelDetailsToModelInfo` and `GetCheckpointConfig` at `1,048,576` (`0x00100000`), `MaxTokenLimit <= 1,008,576 <= ModelInfo.MaxTokens - MaxOutputTokens` holds across models, satisfying `utils.ClampCheckpointConfigForModelInfo` and `utils.ValidateCheckpointConfigForModelInfo` without error; Patches 5–6 independently eliminate `oneharness` truncation for all model families.
+3. **Exact `exa.cortex_pb` protojson schema** (from binary `DescriptorProto` `@0x5777512` and Go struct tags `@0xbfcd493`):
    - `GeneratorMetadata.chatModel` (`chat_model`) → `chatStartMetadata` (`chat_start_metadata`):
      - `startStepIndex?: number` (`uint32`, proto3 default `0` / omitted)
      - `checkpointIndex?: number` (`int32`, proto3 default `0` omitted on wire under `EmitUnpopulated: false`; `oneharness` stores `-1` when no checkpoint was serialized and `>= 0` when a checkpoint step index exists)
@@ -37,7 +37,7 @@
 |---|---|---|
 | **FR1**: Preserve `1,048,576`-token `ModelInfo` & checkpoint defaults and block remote `512,000` checkpoint overrides | **DP1**: `lgsvr-mods/context-1m.json` Patches 1–2 (`0x00100000`) and Patch 3 (`config.applyCheckpointExperimentOverride` offset `0` → `c3`) | Doorstop (`lgsvr-mods/context-1m.json`) |
 | **FR2**: Prevent `oneharness` local hard-truncation and MCDI message slicing regardless of `MaxOutputTokens` deduction or `bytes/3` overestimation | **DP2**: `lgsvr-mods/context-1m.json` Patch 5 (`DefaultSerializer.serialize` budgets `0x01000000` for `rsi`/`rdx`), Patch 6 (`DefaultSerializer.finalizeMCDI` `0f 8d` → `90 e9`), and Patch 4 (`TrajectoryToChatMessages`) | Doorstop (`lgsvr-mods/context-1m.json`) |
-| **FR3**: Enforce C11/TS/pin verification of all 6 `context-1m` patches | **DP3**: `doorstop/tests/test_doorstop.c` asserts `patch_count == 6`, `doorstop/scripts/test.mjs` asserts `patchCount === 6` and all 6 symbol suffixes, and `scripts/pin-lgsvr.mjs` verifies all `48` patches against Go pclntab | Doorstop tests & `scripts/pin-lgsvr.mjs` |
+| **FR3**: Enforce C11/TS/pin verification of all 6 `context-1m` patches | **DP3**: `doorstop/tests/test_doorstop.c` asserts `patch_count == 6`, `doorstop/scripts/test.mjs` asserts `patchCount === 6` and all 6 symbol suffixes, and `scripts/pin-lgsvr.mjs` verifies all `22` required mods against Go pclntab | Doorstop tests & `scripts/pin-lgsvr.mjs` |
 | **FR4**: Represent `chatStartMetadata` / `contextWindowMetadata` wire fields and latched turn truncation status in L0 | **DP4**: `TruncationReason`, `ContextWindowMetadata`, `ChatStartMetadata`, and `ActiveTurnHandle.silentTruncationDetected` in `src/types.ts` | L0 (`src/types.ts`) |
 | **FR5**: Fail closed on upstream silent context truncation across `tool_use`, `done`, and `cancelAndSettle` without coupling to usage watermarks or masking as retryable errors | **DP5**: `detectSilentContextTruncation` and `isSilentContextTruncationError` in `src/turn-coordinator.ts`; `#silentTruncationDetected` latched across `#triggerToolBatchYield()`, `#settleIdle()`, and `cancelAndSettle()` slicing `allMeta.slice(this.#baselineMetaCount)` | L2 (`src/turn-coordinator.ts`) |
 | **FR6**: Invalidate pre-truncated persisted/forked cascades, calibrate post-fork `lastMetaCount`, evict and delete poisoned live cascades (including canceled/aborted/early-closed turns), and re-verify unsettled dirty turns | **DP6**: Pre-truncation check in `#computeTrajectoryVerification`; parallel post-fork metadata calibration in Step 4; `#evictPoisonedSession` + post-cancel cascade deletion across `#drainTurnWithContinuations`, `#settleInterruptedTurn`, and `#teardownParkedTurn`; `#clearSessionVerified` on unsettled dirty paths | L3 (`src/runtime.ts`) |
@@ -48,7 +48,7 @@
 
 ### 4.1 `lgsvr-mods/context-1m.json` (6 Patches)
 
-The canonical JSON definition lives in `lgsvr-mods/context-1m.json`. All 6 patterns match uniquely (`count === 1`) in `vendor/lgsvr/language_server.exe` (`251,691,160` bytes) with zero jump targets inside patched ranges and stay within `MOD_MAX_PATCHES = 8`:
+The canonical JSON definition lives in `lgsvr-mods/context-1m.json`. All 6 patterns match uniquely (`count === 1`) in `vendor/lgsvr/language_server.exe` with zero jump targets inside patched ranges and stay within `MOD_MAX_PATCHES = 8`:
 
 | # | Symbol (`google3/third_party/...`) | `match_mode` / Offset | Patched Bytes | Register & Control-Flow Invariant |
 |---|---|---|---|---|
@@ -130,8 +130,8 @@ Internal `parseOptionalFiniteNumber(value: unknown): number | undefined` accepts
 1. `doorstop/tests/test_doorstop.c` asserts `spec->patch_count == 6` for `"context-1m"`.
 2. `doorstop/scripts/test.mjs` asserts `patchCount: 6` and all 6 symbol suffixes (`model_config.ModelDetailsToModelInfo`, `utils.GetCheckpointConfig`, `config.applyCheckpointExperimentOverride`, `(*TrajectoryChatConverter).TrajectoryToChatMessages`, `serializers.DefaultSerializer.serialize`, `serializers.DefaultSerializer.finalizeMCDI`).
 3. `tests/doorstop.test.mjs` and `tests/pin-lgsvr.test.mjs` cover `(6 patches applied, ...)` log fixtures.
-4. `docs/specs/pi-agy-lgsvr-mva.md` links here from `context-1m` (total `48` patches across `22` mods); `AGENTS.md` and `README.md` include this file in the authoritative specification list.
-5. `npm run pin:lgsvr` stages `lgsvr-mods/context-1m.json` into `vendor/lgsvr/lgsvr-mods/context-1m.json` and verifies all `48` patches against `language_server.exe`'s Go pclntab; `src/daemon.ts` includes deployed `lgsvr-mods/*.json` in `buildHash` for automatic drain-and-restart.
+4. `docs/specs/pi-agy-lgsvr-mva.md` links here from `context-1m` (`6` patches); `AGENTS.md` and `README.md` include this file in the authoritative specification list.
+5. `npm run pin:lgsvr` stages `lgsvr-mods/context-1m.json` into `vendor/lgsvr/lgsvr-mods/context-1m.json` and verifies all `22` required mods against `language_server.exe`'s Go pclntab; `src/daemon.ts` includes deployed `lgsvr-mods/*.json` in `buildHash` for automatic drain-and-restart.
 
 ---
 
@@ -142,4 +142,4 @@ All checks execute offline against local fakes and ephemeral `127.0.0.1` sockets
 1. `npm run check` (`tsc --noEmit`)
 2. `npm run test:doorstop` (C11 doorstop unit tests, 22-mod parity validation, `dbghelp.dll` build)
 3. `npm test` (`tests/turn-coordinator.test.mjs`, `tests/runtime.test.mjs`, `tests/daemon.test.mjs`, `tests/pi-adapter.test.mjs`, `tests/doorstop.test.mjs`, `tests/pin-lgsvr.test.mjs`, and remaining offline unit/integration suites)
-4. `npm run pin:lgsvr` and `npm run pin:lgsvr -- --check` (`22/22` mods, `48` patches verified against Go pclntab)
+4. `npm run pin:lgsvr` and `npm run pin:lgsvr -- --check` (`22/22` mods verified against Go pclntab, including all `6` `context-1m` patches)

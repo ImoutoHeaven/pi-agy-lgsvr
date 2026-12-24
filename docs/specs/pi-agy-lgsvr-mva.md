@@ -215,14 +215,14 @@ Redundant wrappers, duplicate methods, and static placeholder catalogs are omitt
   - Windows x86_64 `dbghelp.dll` PE export-forwarding proxy (`dllmain.c`, `pclntab.c`, `mod_loader.c`, `gen_def.py`, `build.mjs`), built with MinGW-w64 (`x86_64-w64-mingw32-gcc`).
   - Resolves sibling `L"\\lgsvr-mods"`, honors `AGY_DOORSTOP_DISABLE` and `AGY_DOORSTOP_LOG`, and prefixes every `doorstop.log` line with `[pid=%lu] ` via `GetCurrentProcessId()`.
 - **22 Required `lgsvr-mods/*.json` (`REQUIRED_MOD_NAMES` in L0 `src/types.ts`)**:
-  `language_server.exe` reports `1048576` `maxTokens` in `GetAvailableModels`, while internal `ModelDetailsToModelInfo`, `GetCheckpointConfig`, remote checkpoint experiment overrides, `TrajectoryToChatMessages`, and `oneharness` `DefaultSerializer` token budgets (`serialize` and `finalizeMCDI`) clamp or truncate history unless patched in memory. `REQUIRED_MOD_NAMES` therefore contains **22** required mods (all **48** patches across all **22** mods match `language_server.exe`'s compiled x86_64 codegen with exact `count === 1`):
+  `language_server.exe` reports `1048576` `maxTokens` in `GetAvailableModels`, while internal `ModelDetailsToModelInfo`, `GetCheckpointConfig`, remote checkpoint experiment overrides, `TrajectoryToChatMessages`, and `oneharness` `DefaultSerializer` token budgets (`serialize` and `finalizeMCDI`) clamp or truncate history unless patched in memory. `REQUIRED_MOD_NAMES` therefore contains **22** required mods (all **47** patches across all **22** mods match `language_server.exe`'s compiled x86_64 codegen with exact `count === 1`):
   1. `allow-midturn-fork` (bypasses local-only `fork.requireForkAtTurnBoundary` so `ForkConversation` succeeds at completed mid-turn tool-batch anchors; see [`docs/specs/native-tree-and-midturn-anchors.md`](native-tree-and-midturn-anchors.md))
   2. `context-1m` (**6 verified `language_server.exe` patches**: aligns `ModelDetailsToModelInfo` and `GetCheckpointConfig` to `1,048,576` (`0x00100000`), returns early from `config.applyCheckpointExperimentOverride`, bypasses `(*TrajectoryChatConverter).TrajectoryToChatMessages`, sets `DefaultSerializer.serialize` budgets to `0x01000000`, and skips `DefaultSerializer.finalizeMCDI` slicing; see [`docs/specs/oneharness-context-1m-and-truncation-guard.md`](oneharness-context-1m-and-truncation-guard.md))
   3. `no-builtin-tools`
   4. `no-checkpoint`
   5. `no-customization-truncation`
   6. `no-default-prompt`
-  7. `no-dynamic-reminders`
+  7. `no-dynamic-reminders` (**3 verified `language_server.exe` symbols**: `prehooks.NewExplorationBudgetHook`, `prehooks.newDirectoryCustomizationsHook`, and `prehooks.newSteerFramingHook`)
   8. `no-fork-notice` (short-circuits `(*CascadeManager).appendForkNotice` at entry so native forks emit no synthetic fork-notice step; see [`docs/specs/fork-only-recovery.md`](fork-only-recovery.md))
   9. `no-lazy-mcp`
   10. `no-mcp-desc-prefix`

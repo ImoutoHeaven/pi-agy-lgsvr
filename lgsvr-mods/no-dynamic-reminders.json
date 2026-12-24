@@ -3,13 +3,6 @@
   "enabled": true,
   "patches": [
     {
-      "symbol": "google3/third_party/jetski/cortex/core/prehooks/prehooks.newWorkEfficientlyReminderHook",
-      "match_mode": "pattern",
-      "pattern": "48 8d 05 ?? ?? ?? ?? 31 db 31 c9 c3",
-      "patch_offset": 0,
-      "patch": "31 c0 31 db 31 c9 c3"
-    },
-    {
       "symbol": "google3/third_party/jetski/cortex/core/prehooks/prehooks.NewExplorationBudgetHook",
       "match_mode": "offset",
       "offset": 0,

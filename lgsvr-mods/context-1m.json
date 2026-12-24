@@ -26,7 +26,7 @@
     {
       "symbol": "google3/third_party/jetski/cortex/chatconverters/chatconverters.(*TrajectoryChatConverter).TrajectoryToChatMessages",
       "match_mode": "pattern",
-      "pattern": "48 8b 50 10 48 85 d2 74 26 4c 8b 92 b8 00 00 00",
+      "pattern": "48 8b 50 10 48 85 d2 74 26 4c 8b 92 ?? ?? 00 00",
       "patch_offset": 7,
       "patch": "eb"
     },
