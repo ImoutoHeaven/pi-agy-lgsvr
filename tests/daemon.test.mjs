@@ -189,7 +189,7 @@ function createInProcessDaemonHarness({
   fakeOptions,
   idleTimeoutMs = 60_000,
   drainGraceMs = 1_500,
-  maxToolsetDirs = 16,
+  maxToolsetDirs,
 } = {}) {
   const daemons = [];
   const fakesByToolsetKey = new Map();
@@ -1133,6 +1133,35 @@ describe('L3.5 Toolset-Sharded Shared Runtime Daemon (src/daemon.ts)', () => {
       assert.equal(existsSync(join(toolsetsDir, 'current-key')), true);
       assert.equal(existsSync(join(toolsetsDir, 'old-live-owner')), true);
       assert.equal(existsSync(join(toolsetsDir, 'fresh-grace')), true);
+
+      // Default production cap retains 128 toolset dirs and prunes only oldest excess.
+      const defaultRoot = makeTempDir('pi-agy-prune-default-');
+      const defaultToolsets = join(defaultRoot, 'toolsets');
+      mkdirSync(defaultToolsets, { recursive: true });
+      try {
+        const baseMs = Date.now() - 600_000;
+        const currDir = join(defaultToolsets, 'current-key');
+        mkdirSync(currDir, { recursive: true });
+        utimesSync(currDir, new Date(baseMs), new Date(baseMs));
+        for (let i = 0; i < 129; i += 1) {
+          const dir = join(defaultToolsets, `dead-${String(i).padStart(3, '0')}`);
+          mkdirSync(dir, { recursive: true });
+          const ts = new Date(baseMs + i * 1_000);
+          utimesSync(dir, ts, ts);
+        }
+
+        const defaultPruned = pruneInactiveToolsetDirs(defaultRoot, 'current-key', {
+          graceMs: 60_000,
+        });
+        assert.equal(defaultPruned, 2);
+        assert.equal(existsSync(join(defaultToolsets, 'dead-000')), false);
+        assert.equal(existsSync(join(defaultToolsets, 'dead-001')), false);
+        assert.equal(existsSync(join(defaultToolsets, 'dead-002')), true);
+        assert.equal(existsSync(join(defaultToolsets, 'dead-128')), true);
+        assert.equal(existsSync(currDir), true);
+      } finally {
+        rmSync(defaultRoot, { recursive: true, force: true });
+      }
     } finally {
       rmSync(rootHomeDir, { recursive: true, force: true });
     }

@@ -26,7 +26,7 @@
 - **No cross-plugin env-var handoff**: Skipped; `<rootHomeDir>/toolsets/<toolsetKey>/daemon.json` discovery works identically for `pi-subagent`, multi-terminal Pi, and any other host process with zero plugin coupling.
 - **No bidirectional reverse tool-call RPC**: Skipped; L3 already uses MCP Batch Parking (`runTurn` yields `tool_use` and resumes on the next `runTurn` with `toolResult`), so L3/L4 communication is strictly unidirectional request -> stream.
 - **No legacy `slots/slot-*` disk migration**: Skipped per clean refactor mandate (`shortcut: existing trajectories in legacy slots/slot-1..8/ are not auto-imported; users who want old slot DBs can move them manually or start fresh`).
-- **No public `daemonIdleTimeoutMs` or `maxToolsetDirs` config knobs**: Skipped; fixed `60_000 ms` idle exit and `MAX_TOOLSET_DIRS = 16` inactive directory LRU cap in production (internal test-only overrides for fast offline tests).
+- **No public `daemonIdleTimeoutMs` or `maxToolsetDirs` config knobs**: Skipped; fixed `60_000 ms` idle exit and `MAX_TOOLSET_DIRS = 128` inactive directory LRU cap in production (internal test-only overrides for fast offline tests).
 
 ---
 
@@ -128,7 +128,7 @@ The module DAG is strictly lower-triangular: `L0 -> L1 -> L2 -> L3 -> L3.5 -> L4
   - Inside `<rootHomeDir>/toolsets/<toolsetKey>/`: `daemon.json`, `daemon.lock`, `owner.lock`, `daemon-startup.err`, `sessions.json`, and `antigravity/`.
   - `EMPTY_TOOLSET_DIGEST = computeToolsDigest([])` and `EMPTY_TOOLSET_KEY = EMPTY_TOOLSET_DIGEST.slice(0, 16)` serve toolless turns (e.g., compaction/title calls) and fallback control-only calls when no other daemon is running.
 - **Discovery file**: `<toolsetDir>/daemon.json` (`DaemonDiscoveryRecord`, atomic temp-file + rename with `0o600` on POSIX, `assertSafePathNoSymlinks` on ancestors/leaf, and Windows NTFS `EPERM`/`EACCES`/`EBUSY` retry loops on read, rename, and unlink).
-- **Inactive toolset directory LRU pruning (`MAX_TOOLSET_DIRS = 16`)**:
+- **Inactive toolset directory LRU pruning (`MAX_TOOLSET_DIRS = 128`)**:
   - On daemon startup, scan `<rootHomeDir>/toolsets/*`; compute each candidate's recency as `Math.max(dirStat.mtimeMs, sessionsStat?.mtimeMs ?? 0, daemonStat?.mtimeMs ?? 0)` (working around Windows NTFS directory `mtimeMs` behavior).
   - Always skip the current `<toolsetKey>` and any directory whose recency is within a `60_000 ms` creation grace window (protecting concurrent `mkdirSync` -> `daemon.lock` elections).
   - For oldest candidates beyond `MAX_TOOLSET_DIRS`, acquire `<candidateDir>/daemon.lock` non-blockingly via `acquireExclusiveLockFile` (skip immediately if contended), re-verify no live `daemon.json` PID or live `owner.lock` holder exists and `assertSafePathNoSymlinks(candidateDir)`, then remove the directory (`rmSync(..., { recursive: true, force: true })`, ignoring transient errors).

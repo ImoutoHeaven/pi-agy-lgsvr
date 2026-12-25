@@ -5,7 +5,7 @@
     {
       "symbol": "google3/third_party/oneharness/internal/tooldecorators/tooldecorators.NewOutputTruncationDecorator",
       "match_mode": "pattern",
-      "pattern": "48 85 d2 74 09 48 8b 92 b8 00 00 00 eb 02 31 d2",
+      "pattern": "48 85 d2 74 09 48 8b 92 ?? ?? 00 00 eb 02 31 d2 48 89 54 24 ??",
       "patch_offset": 3,
       "patch": "eb"
     },
