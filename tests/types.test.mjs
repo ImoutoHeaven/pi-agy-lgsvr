@@ -307,4 +307,122 @@ describe('L0 types & shared helpers', () => {
     const escapedBackslash = redactSecrets('{"token":"abc\\\\","ok":1}');
     assert.equal(escapedBackslash, '{"token":"[REDACTED]","ok":1}');
   });
+
+  it('recognizes cross-reload and pre-brand LgsvrError instances via instanceof without accepting invalid, plain, hostile, or subclass mismatches', async (t) => {
+    const { LgsvrError: ReloadedLgsvrError } = await import('../src/types.ts?reload-check=1');
+    assert.notEqual(ReloadedLgsvrError, LgsvrError);
+
+    const reloadedErr = new ReloadedLgsvrError(
+      'unavailable',
+      'provider stopped with: malformed_response: upstream detail',
+      { httpStatus: 503, retryable: true },
+    );
+    const localErr = new LgsvrError('unavailable', 'local detail', { retryable: true });
+    assert.equal(reloadedErr instanceof LgsvrError, true);
+    assert.equal(localErr instanceof ReloadedLgsvrError, true);
+
+    // Real ReloadedLgsvrError with prototype stripped to Error.prototype uniquely verifies constructor branding + brand check.
+    const brandOnlyErr = new ReloadedLgsvrError('unavailable', 'branded only', { retryable: true });
+    Object.setPrototypeOf(brandOnlyErr, Error.prototype);
+    assert.equal(brandOnlyErr instanceof LgsvrError, true);
+
+    // Pre-brand legacy LgsvrError and named subclass (mirrors DaemonTransportResetError across a live /reload upgrade).
+    const makePreBrandClasses = () => {
+      class PreBrandBase extends Error {
+        constructor(code, message, retryable) {
+          super(message);
+          this.name = 'LgsvrError';
+          this.code = code;
+          this.httpStatus = undefined;
+          this.retryable = retryable;
+        }
+      }
+      Object.defineProperty(PreBrandBase, 'name', { value: 'LgsvrError' });
+      class PreBrandTransportResetError extends PreBrandBase {
+        constructor(message) {
+          super('unavailable', message, true);
+          this.name = 'DaemonTransportResetError';
+        }
+      }
+      return { PreBrandBase, PreBrandTransportResetError };
+    };
+    const { PreBrandBase, PreBrandTransportResetError } = makePreBrandClasses();
+    assert.equal(new PreBrandBase('unavailable', 'legacy base', true) instanceof LgsvrError, true);
+    assert.equal(
+      new PreBrandTransportResetError('legacy transport reset') instanceof LgsvrError,
+      true,
+    );
+
+    class SubLgsvrError extends LgsvrError {}
+    const subErr = new SubLgsvrError('internal', 'sub detail', { retryable: false });
+    assert.equal(subErr instanceof LgsvrError, true);
+    assert.equal(subErr instanceof SubLgsvrError, true);
+    assert.equal(localErr instanceof SubLgsvrError, false);
+    assert.equal(reloadedErr instanceof SubLgsvrError, false);
+
+    // Reject primitives, null, plain/null-proto objects (even carrying real constructor brand), unbranded plain Error, invalid fields, and hostile getters/proxies.
+    const brandedPlain = Object.setPrototypeOf(
+      new ReloadedLgsvrError('unavailable', 'spoofed plain', { retryable: true }),
+      Object.prototype,
+    );
+    const brandedNullProto = Object.setPrototypeOf(
+      new ReloadedLgsvrError('unavailable', 'spoofed null proto', { retryable: true }),
+      null,
+    );
+    const spoofedPlainError = Object.assign(new Error('spoofed error'), {
+      name: 'LgsvrError',
+      code: 'unavailable',
+      httpStatus: undefined,
+      retryable: true,
+    });
+    const throwingGetterErr = new ReloadedLgsvrError('unavailable', 'boom', { retryable: true });
+    Object.defineProperty(throwingGetterErr, 'code', {
+      get() {
+        throw new Error('hostile getter');
+      },
+    });
+    const throwingProxy = new Proxy(
+      {},
+      {
+        getPrototypeOf() {
+          throw new Error('hostile proxy');
+        },
+      },
+    );
+
+    assert.equal(undefined instanceof LgsvrError, false);
+    assert.equal('x' instanceof LgsvrError, false);
+    assert.equal(42 instanceof LgsvrError, false);
+    assert.equal(null instanceof LgsvrError, false);
+    assert.equal(new Error('plain') instanceof LgsvrError, false);
+    assert.equal(spoofedPlainError instanceof LgsvrError, false);
+    assert.equal(brandedPlain instanceof LgsvrError, false);
+    assert.equal(brandedNullProto instanceof LgsvrError, false);
+    assert.equal(throwingGetterErr instanceof LgsvrError, false);
+    assert.equal(throwingProxy instanceof LgsvrError, false);
+    assert.equal(
+      Object.assign(new ReloadedLgsvrError('unavailable', 'bad code', { retryable: true }), {
+        code: 'bogus',
+      }) instanceof LgsvrError,
+      false,
+    );
+    assert.equal(
+      Object.assign(new ReloadedLgsvrError('unavailable', 'bad retryable', { retryable: true }), {
+        retryable: 'yes',
+      }) instanceof LgsvrError,
+      false,
+    );
+    assert.equal(
+      Object.assign(new ReloadedLgsvrError('unavailable', 'bad status', { retryable: true }), {
+        httpStatus: 503.5,
+      }) instanceof LgsvrError,
+      false,
+    );
+
+    const log = t.mock.method(console, 'error', () => {});
+    reportError('reload', reloadedErr);
+    const logged = log.mock.calls.map(({ arguments: args }) => args.join(' ')).join('\n');
+    assert.match(logged, /reload: LgsvrError unavailable HTTP 503/);
+    assert.doesNotMatch(logged, /upstream detail/);
+  });
 });

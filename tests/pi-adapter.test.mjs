@@ -818,6 +818,64 @@ describe('L4 Pi 1.9.1 Adapter Unit & E2E Suite (100% offline)', () => {
     assert.match(safetyMsg, /content safety filters/);
   });
 
+  it('preserves retryable, overflow, and canceled classification for cross-reload LgsvrError instances in streamSimple', async () => {
+    const { LgsvrError: ReloadedLgsvrError } = await import('../src/types.ts?reload-adapter-test=1');
+    assert.notEqual(ReloadedLgsvrError, LgsvrError);
+
+    const model = makeModel('gemini-3-flash');
+    const context = normalizeContext({
+      systemPrompt: 'System',
+      messages: [{ role: 'user', content: 'Hi', timestamp: 1 }],
+    });
+
+    const malformedRes = await collectStream(
+      createStreamSimple({
+        async *runTurn() {
+          yield {
+            type: 'error',
+            error: new ReloadedLgsvrError(
+              'unavailable',
+              'provider stopped with: malformed_response: agent executor error: Malformed function call\nOutput retries exhausted after 0 attempts',
+              { retryable: true },
+            ),
+          };
+        },
+      })(model, context, { sessionId: 'sess-reload-malformed' }),
+    );
+    assert.equal(malformedRes.finalMessage.stopReason, 'error');
+    assert.equal(isRetryableAssistantError(malformedRes.finalMessage), true);
+    assert.equal(isContextOverflow(malformedRes.finalMessage), false);
+    assert.doesNotMatch(malformedRes.finalMessage.errorMessage ?? '', /provider halted with: invalid_payload/i);
+
+    const overflowRes = await collectStream(
+      createStreamSimple({
+        async *runTurn() {
+          yield {
+            type: 'error',
+            error: new ReloadedLgsvrError(
+              'invalid_argument',
+              'context window exceeded: prompt is too long',
+              { retryable: false },
+            ),
+          };
+        },
+      })(model, context, { sessionId: 'sess-reload-overflow' }),
+    );
+    assert.equal(overflowRes.finalMessage.stopReason, 'error');
+    assert.equal(isContextOverflow(overflowRes.finalMessage), true);
+    assert.equal(isRetryableAssistantError(overflowRes.finalMessage), false);
+
+    const canceledRes = await collectStream(
+      createStreamSimple({
+        async *runTurn() {
+          throw new ReloadedLgsvrError('canceled', 'Upstream turn canceled', { retryable: false });
+        },
+      })(model, context, { sessionId: 'sess-reload-cancel' }),
+    );
+    assert.equal(canceledRes.finalMessage.stopReason, 'aborted');
+    assert.equal(canceledRes.finalMessage.errorMessage, 'Upstream turn canceled');
+  });
+
   it('streams full thinking + text lifecycle and refreshes live catalog end-to-end against fake-lgsvr', async () => {
     const env = await setupExtensionWithFake({
       scenarioHandler: async (ctx) => {

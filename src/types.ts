@@ -25,6 +25,21 @@ const LGSVR_ERROR_CODES = [
   'unknown',
 ] as const;
 export type LgsvrErrorCode = (typeof LGSVR_ERROR_CODES)[number];
+const LGSVR_ERROR_CODE_SET: ReadonlySet<string> = new Set(LGSVR_ERROR_CODES);
+const LGSVR_ERROR_BRAND = Symbol.for('pi-agy-lgsvr.LgsvrError');
+const MAX_ERROR_PROTO_DEPTH = 8;
+
+function hasLgsvrErrorPrototype(value: Error): boolean {
+  let proto: unknown = Object.getPrototypeOf(value);
+  for (let depth = 0; depth < MAX_ERROR_PROTO_DEPTH && proto !== null && proto !== Error.prototype; depth += 1) {
+    const ctor = (proto as { constructor?: unknown }).constructor;
+    if (typeof ctor === 'function' && ctor.name === 'LgsvrError') {
+      return true;
+    }
+    proto = Object.getPrototypeOf(proto);
+  }
+  return false;
+}
 
 export interface LgsvrErrorOptions {
   httpStatus?: number;
@@ -44,6 +59,42 @@ export class LgsvrError extends Error {
     this.httpStatus = options?.httpStatus;
     this.retryable =
       options?.retryable ?? (code === 'unavailable' || code === 'resource_exhausted');
+    Object.defineProperty(this, LGSVR_ERROR_BRAND, {
+      value: true,
+      enumerable: false,
+    });
+  }
+
+  static override [Symbol.hasInstance](value: unknown): boolean {
+    if (typeof value !== 'object' || value === null) {
+      return false;
+    }
+    try {
+      if (Function.prototype[Symbol.hasInstance].call(this, value)) {
+        return true;
+      }
+      if (this !== LgsvrError || !(value instanceof Error)) {
+        return false;
+      }
+      const record = value as unknown as Record<PropertyKey, unknown>;
+      const code = record['code'];
+      const retryable = record['retryable'];
+      const httpStatus = record['httpStatus'];
+      const validShape =
+        typeof record['message'] === 'string' &&
+        typeof code === 'string' &&
+        LGSVR_ERROR_CODE_SET.has(code) &&
+        typeof retryable === 'boolean' &&
+        (httpStatus === undefined ||
+          (typeof httpStatus === 'number' && Number.isInteger(httpStatus)));
+      if (!validShape) {
+        return false;
+      }
+      // Retain compatibility with pre-brand LgsvrError/subclass instances across a live /reload upgrade.
+      return record[LGSVR_ERROR_BRAND] === true || hasLgsvrErrorPrototype(value);
+    } catch {
+      return false;
+    }
   }
 }
 
@@ -99,7 +150,7 @@ export function reportError(scope: string, error: unknown): void {
     if (error instanceof LgsvrError) {
       const { code, httpStatus } = error;
       if (code === 'canceled') return;
-      detail = LGSVR_ERROR_CODES.includes(code) ? 'LgsvrError ' + code : 'LgsvrError';
+      detail = LGSVR_ERROR_CODE_SET.has(code) ? 'LgsvrError ' + code : 'LgsvrError';
       if (httpStatus !== undefined && Number.isInteger(httpStatus) && httpStatus >= 100 && httpStatus <= 599) {
         detail += ' HTTP ' + httpStatus;
       }
