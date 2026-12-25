@@ -1834,6 +1834,251 @@ describe('TurnCoordinator (L2)', () => {
     assert.equal(ev[0].error.code, 'invalid_argument');
     assert.equal(ev[0].error.retryable, false);
     assert.match(ev[0].error.message, /^context window exceeded:/);
+
+    // language_server.exe user-facing network/capacity messages & Go transport errors
+    for (const transientInput of [
+      {
+        errorCode: 'UNKNOWN',
+        userErrorMessage: 'There was a network issue connecting to the server, please try again.',
+      },
+      {
+        errorCode: 'UNKNOWN',
+        userErrorMessage:
+          'Our servers are experiencing high traffic right now, please try again in a minute.',
+      },
+      {
+        errorCode: 'UNKNOWN',
+        shortError: 'upstream rejected with ERROR_REASON_MODEL_CAPACITY_EXHAUSTED',
+      },
+      {
+        errorCode: 'UNKNOWN',
+        shortError: 'upstream rejected with PREFILL_QUEUE_OVERLOADED',
+      },
+      {
+        errorCode: 'UNKNOWN',
+        shortError: 'network_error during RPC send',
+      },
+      {
+        errorCode: 'UNKNOWN',
+        shortError: 'connection aborted by peer',
+      },
+      {
+        errorCode: 'UNKNOWN',
+        shortError: 'connection dropped by peer',
+      },
+      {
+        errorCode: 'UNKNOWN',
+        shortError: 'http2: server sent GOAWAY',
+      },
+      {
+        errorCode: 'UNKNOWN',
+        shortError: 'http2: response body closed',
+      },
+      {
+        errorCode: 'UNKNOWN',
+        shortError: 'Client received GoAway with error code ENHANCE_YOUR_CALM',
+      },
+      {
+        errorCode: 'UNKNOWN',
+        shortError: 'stream error: stream ID 11; INTERNAL_ERROR',
+      },
+      {
+        errorCode: 'UNKNOWN',
+        shortError: 'remote error: tls: handshake failure',
+      },
+      {
+        errorCode: 'UNKNOWN',
+        shortError: 'write unix /tmp/sock: broken pipe',
+      },
+      {
+        errorCode: 'UNKNOWN',
+        shortError: 'lookup daily-cloudcode-pa.googleapis.com: no such host',
+      },
+      {
+        errorCode: 'UNKNOWN',
+        shortError: 'An existing connection was forcibly closed by the remote host.',
+      },
+      {
+        errorCode: 'UNKNOWN',
+        shortError: 'dial tcp6 [2607:f8b0::1]:443: i/o error',
+      },
+      {
+        errorCode: 'UNKNOWN',
+        shortError: 'read tcp4 10.0.0.2:54321->142.250.1.1:443: i/o error',
+      },
+      {
+        errorCode: 'UNKNOWN',
+        shortError: 'write tcp 10.0.0.2:54321->142.250.1.1:443: i/o error',
+      },
+      {
+        errorCode: 'UNKNOWN',
+        shortError: 'wsarecv: socket error 10054',
+      },
+      {
+        errorCode: 'UNKNOWN',
+        shortError: 'wsasend: socket error 10054',
+      },
+    ]) {
+      const err = classifyCascadeError(transientInput);
+      const label = transientInput.userErrorMessage ?? transientInput.shortError;
+      assert.equal(err.code, 'unavailable', label);
+      assert.equal(err.retryable, true, label);
+      assert.match(err.message, /^503 service unavailable:/, label);
+    }
+
+    // Explicit auth signals (HTTP 401, Connect EndStream unauthenticated fallback) override malformed/unavailable text regexes
+    for (const authOverrideCase of [
+      {
+        label: 'HTTP 401 over network issue text',
+        input: {
+          httpStatus: 401,
+          userErrorMessage: 'There was a network issue connecting to the server, please try again.',
+        },
+      },
+      {
+        label: 'EndStream unauthenticated fallback over network issue text',
+        input: new LgsvrError(
+          'unauthenticated',
+          'Connect stream StreamAgentStateUpdates error: There was a network issue connecting to the server, please try again.',
+          { retryable: false },
+        ),
+      },
+      {
+        label: 'EndStream unauthenticated fallback over empty model output text',
+        input: new LgsvrError(
+          'unauthenticated',
+          'Connect stream StreamAgentStateUpdates error: model output must contain either output text or tool calls, these cannot both be empty, please try again',
+          { retryable: false },
+        ),
+      },
+    ]) {
+      const authErr = classifyCascadeError(authOverrideCase.input);
+      assert.equal(authErr.code, 'unauthenticated', authOverrideCase.label);
+      assert.equal(authErr.retryable, false, authOverrideCase.label);
+    }
+
+    // Explicit permanent client codes (HTTP 400/404/412, gRPC 3/5/9/11, symbolic/fallback codes) override malformed/unavailable text regexes
+    for (const permanentClientCase of [
+      {
+        label: 'HTTP 400',
+        input: {
+          httpStatus: 400,
+          shortError: 'invalid field: network_error',
+        },
+        expectedCode: 'invalid_argument',
+      },
+      {
+        label: 'gRPC 3',
+        input: {
+          errorCode: 3,
+          shortError: 'invalid field: network_error',
+        },
+        expectedCode: 'invalid_argument',
+      },
+      {
+        label: 'gRPC 11',
+        input: {
+          errorCode: 11,
+          shortError: 'value out of range: broken pipe',
+        },
+        expectedCode: 'invalid_argument',
+      },
+      {
+        label: 'INVALID_ARGUMENT over empty model output text',
+        input: {
+          errorCode: 'INVALID_ARGUMENT',
+          shortError:
+            'model output must contain either output text or tool calls, these cannot both be empty, please try again',
+        },
+        expectedCode: 'invalid_argument',
+      },
+      {
+        label: 'OUT_OF_RANGE',
+        input: {
+          errorCode: 'OUT_OF_RANGE',
+          shortError: 'index out of range: no such host',
+        },
+        expectedCode: 'invalid_argument',
+      },
+      {
+        label: 'HTTP 404',
+        input: {
+          httpStatus: 404,
+          shortError: 'route lookup failed: dial tcp 127.0.0.1:443',
+        },
+        expectedCode: 'failed_precondition',
+      },
+      {
+        label: 'gRPC 5',
+        input: {
+          errorCode: 5,
+          shortError: 'entity missing: dial tcp 127.0.0.1:443',
+        },
+        expectedCode: 'failed_precondition',
+      },
+      {
+        label: 'gRPC 9',
+        input: {
+          errorCode: 9,
+          shortError: 'state mismatch: http2: server sent GOAWAY',
+        },
+        expectedCode: 'failed_precondition',
+      },
+      {
+        label: 'NOT_FOUND',
+        input: {
+          errorCode: 'NOT_FOUND',
+          shortError: 'missing resource: broken pipe',
+        },
+        expectedCode: 'failed_precondition',
+      },
+      {
+        label: 'FAILED_PRECONDITION',
+        input: {
+          errorCode: 'FAILED_PRECONDITION',
+          shortError: 'precondition failed: connection aborted by peer',
+        },
+        expectedCode: 'failed_precondition',
+      },
+      {
+        label: 'HTTP 412',
+        input: {
+          httpStatus: 412,
+          shortError: 'precondition failed: tls: handshake failure',
+        },
+        expectedCode: 'failed_precondition',
+      },
+      {
+        label: 'EndStream invalid_argument fallback',
+        input: new LgsvrError(
+          'invalid_argument',
+          'Connect EndStream invalid_argument: field mentions network_error',
+          { retryable: false },
+        ),
+        expectedCode: 'invalid_argument',
+      },
+      {
+        label: 'EndStream failed_precondition fallback',
+        input: new LgsvrError(
+          'failed_precondition',
+          'Connect EndStream failed_precondition: dial tcp 127.0.0.1:443',
+          { retryable: false },
+        ),
+        expectedCode: 'failed_precondition',
+      },
+    ]) {
+      const permanentErr = classifyCascadeError(permanentClientCase.input);
+      assert.equal(permanentErr.code, permanentClientCase.expectedCode, permanentClientCase.label);
+      assert.equal(permanentErr.retryable, false, permanentClientCase.label);
+    }
+
+    const modelAccessErr = classifyCascadeError({
+      errorCode: 'UNKNOWN',
+      userErrorMessage:
+        'The requested model was not found, or your project does not have access to it.',
+    });
+    assert.equal(modelAccessErr.code, 'unknown');
+    assert.equal(modelAccessErr.retryable, false);
   });
 
   it('unmasks generic Agent execution terminated placeholder, classifies OneHarness malformed/discarded output as retryable malformed_response, and catches unstreamed ERROR_MESSAGE in #settleIdle', async () => {
@@ -2016,6 +2261,17 @@ describe('TurnCoordinator (L2)', () => {
       assert.equal(authErr.code, 'unauthenticated');
       assert.equal(authErr.retryable, false);
     }
+
+    // 4e. Empty model output guidance from language_server.exe -> retryable malformed_response
+    const emptyModelOutErr = classifyCascadeError({
+      errorCode: 'UNKNOWN',
+      userErrorMessage: 'Agent execution terminated due to error.',
+      shortError:
+        'model output must contain either output text or tool calls, these cannot both be empty, please try again',
+    });
+    assert.equal(emptyModelOutErr.code, 'unavailable');
+    assert.equal(emptyModelOutErr.retryable, true);
+    assert.match(emptyModelOutErr.message, /^provider stopped with: malformed_response:/);
 
     // 5a. TurnCoordinator end-to-end: streamed CORTEX_STEP_TYPE_ERROR_MESSAGE with malformed function call
     const streamedStub = createStubClient();

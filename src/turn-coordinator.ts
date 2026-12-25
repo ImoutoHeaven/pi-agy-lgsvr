@@ -528,7 +528,7 @@ const TRANSIENT_RATE_LIMIT_RE =
   /\b(?:429|(?:user)?rate[ _-]?limit(?:ed|ing|s|exceeded)?|too many requests|throttl(?:ed|ing)|(?:requests?|tokens?|queries) per (?:minute|second)|slow[ _-]?down|rate increased too quickly|admission ceiling)\b/i;
 
 const TRANSIENT_UNAVAILABLE_RE =
-  /\b(?:overloaded|model is at capacity|at capacity|server_busy|servers are currently busy|currently experiencing high demand|service (?:is )?(?:temporarily )?unavailable|provider (?:is )?temporarily unavailable|temporarily unavailable|deadline[ _-]?exceeded|timed? out|timeout|ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|EPIPE|ENOTFOUND|EAI_AGAIN|socket hang up|socket connection was closed|connection (?:reset|closed|lost|refused)|other side closed|reset before headers|stream (?:was interrupted|disconnected|ended before)|http\/?2 stream failed|http2 request did not get a response|upstream (?:error|request failed|sse stream failed|stream_read_error|connect)|unable to forward upstream|fetch failed)\b/i;
+  /\b(?:overloaded|model is at capacity|at capacity|server_busy|servers are currently busy|currently experiencing high demand|experiencing high traffic|service (?:is )?(?:temporarily )?unavailable|provider (?:is )?temporarily unavailable|temporarily unavailable|deadline[ _-]?exceeded|timed? out|timeout|network issue|network[ _-]?error|ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|EPIPE|ENOTFOUND|EAI_AGAIN|socket hang up|socket connection was closed|connection (?:reset|closed|lost|refused|aborted|dropped)|other side closed|reset before headers|stream (?:was interrupted|disconnected|ended before)|http\/?2 stream failed|http2 request did not get a response|http2:\s*(?:server sent goaway|response body closed)|client received goaway|stream error:\s*stream id|upstream (?:error|request failed|sse stream failed|stream_read_error|connect)|unable to forward upstream|fetch failed|tls:? handshake|broken pipe|no such host|forcibly closed by the remote host|(?:dial|read|write) tcp[46]?|wsarecv|wsasend)\b|(?:\b|_)(?:model_capacity_exhausted|prefill_queue_overloaded)\b/i;
 
 const AUTH_FAILURE_RE =
   /\b(?:unauthenticated|unauthorized|permission[ _-]?denied|invalid[ _-]?(?:api[ _-]?key|credentials?|auth|oauth|access[ _-]?token)|expired[ _-]?(?:token|credentials?|oauth)|login required|not logged in)\b/i;
@@ -538,7 +538,7 @@ const GENERIC_AGENT_EXECUTION_ERROR_RE = /^agent execution terminated due to err
 const MALFORMED_RESPONSE_PREFIX_RE = /^provider stopped with:\s*malformed_response\b/i;
 
 const TRANSIENT_MALFORMED_RESPONSE_RE =
-  /\b(?:improperly formatted function call|malformed function call|discarded due to a generation error|discarded due to an unspecified provider stop reason|response stopped due to an unspecified|provider stopped with:\s*malformed_response)\b|(?:\b|_)malformed_function_call\b/i;
+  /\b(?:improperly formatted function call|malformed function call|discarded due to a generation error|discarded due to an unspecified provider stop reason|response stopped due to an unspecified|model output must contain either output text or tool calls|provider stopped with:\s*malformed_response)\b|(?:\b|_)malformed_function_call\b/i;
 
 const STACK_TRACE_MARKER_RE = /\r?\n(?:Wraps:\s*)?\(\d+\)\s+attached stack trace\b/i;
 const ECHOED_MALFORMED_CALL_RE =
@@ -735,10 +735,36 @@ export function classifyCascadeError(input: CascadeErrorInput | unknown): LgsvrE
     httpStatus === 403 ||
     upperCode?.includes('UNAUTHENTICATED') === true ||
     upperCode?.includes('PERMISSION_DENIED') === true ||
+    fallback === 'unauthenticated' ||
     AUTH_FAILURE_RE.test(combined);
 
+  const isExplicitInvalidArgument =
+    grpcCode === 3 ||
+    grpcCode === 11 ||
+    httpStatus === 400 ||
+    upperCode?.includes('INVALID_ARGUMENT') === true ||
+    upperCode?.includes('OUT_OF_RANGE') === true;
+
+  const isExplicitNotFoundOrPrecondition =
+    grpcCode === 5 ||
+    grpcCode === 9 ||
+    httpStatus === 404 ||
+    httpStatus === 412 ||
+    upperCode?.includes('NOT_FOUND') === true ||
+    upperCode?.includes('FAILED_PRECONDITION') === true;
+
+  const hasExplicitPermanentClientCode =
+    isExplicitInvalidArgument ||
+    isExplicitNotFoundOrPrecondition ||
+    fallback === 'invalid_argument' ||
+    fallback === 'failed_precondition';
+
   // 3b. Transient OneHarness malformed / discarded model output -> unavailable (retryable)
-  if (!hasExplicitAuthSignal && TRANSIENT_MALFORMED_RESPONSE_RE.test(combined)) {
+  if (
+    !hasExplicitAuthSignal &&
+    !hasExplicitPermanentClientCode &&
+    TRANSIENT_MALFORMED_RESPONSE_RE.test(combined)
+  ) {
     const message = MALFORMED_RESPONSE_PREFIX_RE.test(primaryDetail)
       ? primaryDetail
       : withNormalizedPrefix('provider stopped with: malformed_response:', primaryDetail);
@@ -770,6 +796,7 @@ export function classifyCascadeError(input: CascadeErrorInput | unknown): LgsvrE
     upperCode?.includes('DEADLINE_EXCEEDED') === true ||
     upperCode?.includes('OVERLOADED') === true ||
     (!hasExplicitAuthSignal &&
+      !hasExplicitPermanentClientCode &&
       (fallback === 'unavailable' || TRANSIENT_UNAVAILABLE_RE.test(combined)))
   ) {
     return new LgsvrError(
@@ -784,7 +811,7 @@ export function classifyCascadeError(input: CascadeErrorInput | unknown): LgsvrE
   }
 
   // 5. Auth / Permission (401 / 403 / gRPC 16 / 7)
-  if (hasExplicitAuthSignal || fallback === 'unauthenticated') {
+  if (hasExplicitAuthSignal) {
     return new LgsvrError('unauthenticated', primaryDetail, {
       httpStatus,
       retryable: false,
@@ -794,23 +821,12 @@ export function classifyCascadeError(input: CascadeErrorInput | unknown): LgsvrE
 
   // 6. Remaining non-retryable permanent errors
   let permanentCode: LgsvrErrorCode = fallback ?? 'internal';
-  if (
-    grpcCode === 3 ||
-    grpcCode === 11 ||
-    httpStatus === 400 ||
-    upperCode?.includes('INVALID_ARGUMENT') === true ||
-    upperCode?.includes('OUT_OF_RANGE') === true
-  ) {
+  if (isExplicitInvalidArgument) {
     permanentCode = 'invalid_argument';
   } else if (
-    grpcCode === 5 ||
-    grpcCode === 9 ||
+    isExplicitNotFoundOrPrecondition ||
     grpcCode === 10 ||
-    httpStatus === 404 ||
     httpStatus === 409 ||
-    httpStatus === 412 ||
-    upperCode?.includes('FAILED_PRECONDITION') === true ||
-    upperCode?.includes('NOT_FOUND') === true ||
     upperCode?.includes('ABORTED') === true
   ) {
     permanentCode = 'failed_precondition';
